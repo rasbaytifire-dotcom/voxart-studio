@@ -26,7 +26,15 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { exportAudioDataAsWav, triggerSafeDownload, triggerUrlSourceDownload } from '../utils/audioExport';
+import {
+  LibraryExportAudioFormat,
+  exportAudioDataAsM4a,
+  exportAudioDataAsMp3,
+  exportAudioDataAsWav,
+  triggerSafeDownload,
+  triggerUrlSourceDownload,
+} from '../utils/audioExport';
+import { LibraryExportDialogTarget, LibraryExportModal } from './LibraryExportModal';
 
 export interface LibraryAudioItem {
   id: number;
@@ -66,13 +74,23 @@ interface LibraryHubViewProps {
   onRenameProject: (oldName: string) => void;
   onDeleteProject: (projectName: string) => void;
   onExportProjectJson: (projectName: string, data: LibraryProjectData) => void;
-  onExportProjectZip: (projectName: string, data: LibraryProjectData) => void;
+  onExportProjectZip: (
+    projectName: string,
+    data: LibraryProjectData,
+    options?: {
+      exportFormat?: LibraryExportAudioFormat;
+      convertWavToM4a?: boolean;
+      onProgress?: (msg: string) => void;
+    }
+  ) => Promise<void> | void;
   onExportAllDatabaseJson: () => void;
   onImportProjectJson: (e: React.ChangeEvent<HTMLInputElement>) => void;
   onPlayAudio: (dataUrl: string) => Promise<void> | void;
   onRenameAudio: (projectName: string, idx: number) => void;
   onShareAudio: (dataUrl: string, filename: string) => Promise<void> | void;
   onExportAudioWav?: (dataUrl: string, filename: string) => Promise<void> | void;
+  onExportAudioM4a?: (dataUrl: string, filename: string) => Promise<void> | void;
+  onExportAudioMp3?: (dataUrl: string, filename: string) => Promise<void> | void;
   onDeleteAudio: (projectName: string, idx: number) => void;
   onEditRhythm: (itemName: string) => void;
   onUseAudioAsBackingTrack: (dataUrl: string, itemName: string) => void;
@@ -111,6 +129,8 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
   onRenameAudio,
   onShareAudio,
   onExportAudioWav,
+  onExportAudioM4a,
+  onExportAudioMp3,
   onDeleteAudio,
   onEditRhythm,
   onUseAudioAsBackingTrack,
@@ -142,6 +162,7 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
   const [selectedTextIdx, setSelectedTextIdx] = useState<number | null>(null);
   const [selectedVideoIdx, setSelectedVideoIdx] = useState<number | null>(null);
   const [exportingAudioId, setExportingAudioId] = useState<number | null>(null);
+  const [exportDialogTarget, setExportDialogTarget] = useState<LibraryExportDialogTarget | null>(null);
 
   const jsonInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
@@ -210,17 +231,81 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
       );
   }, [library, projectNames, hubSearchQuery, hubCategoryFilter]);
 
-  const handleExportAudioAsWav = async (audioId: number, dataUrl: string, filename: string) => {
-    setExportingAudioId(audioId);
-    try {
-      if (onExportAudioWav) {
-        await onExportAudioWav(dataUrl, filename);
+  const handleExportSingleAudioFromDialog = async ({
+    audioData,
+    audioName,
+    exportFormat,
+    convertWavToM4a,
+    onProgress,
+  }: {
+    audioData: string;
+    audioName: string;
+    exportFormat: LibraryExportAudioFormat;
+    convertWavToM4a: boolean;
+    onProgress: (msg: string) => void;
+  }) => {
+    if (exportFormat === 'mp3') {
+      onProgress(`Encodage MP3 de « ${audioName} » (192 kbps universel)...`);
+      if (onExportAudioMp3) {
+        await onExportAudioMp3(audioData, audioName);
       } else {
-        await exportAudioDataAsWav(dataUrl, filename);
+        await exportAudioDataAsMp3(audioData, audioName);
       }
-    } finally {
-      setExportingAudioId((prev) => (prev === audioId ? null : prev));
+      return;
     }
+
+    if (exportFormat === 'm4a' || convertWavToM4a) {
+      onProgress(`Conversion de « ${audioName} » en M4A (AAC 192 kbps)...`);
+      if (onExportAudioM4a) {
+        await onExportAudioM4a(audioData, audioName);
+      } else {
+        await exportAudioDataAsM4a(audioData, audioName);
+      }
+      return;
+    }
+
+    onProgress(`Préparation du fichier WAV « ${audioName} »...`);
+    if (onExportAudioWav) {
+      await onExportAudioWav(audioData, audioName);
+    } else {
+      await exportAudioDataAsWav(audioData, audioName);
+    }
+  };
+
+  const openAudioExportDialog = (item: LibraryAudioItem, projectName?: string) => {
+    setExportingAudioId(item.id);
+    setExportDialogTarget({
+      kind: 'audio',
+      title: projectName ? `${projectName} · Audio` : 'Export Audio',
+      audioName: item.name,
+      audioData: item.data,
+      projectName,
+    });
+    setExportingAudioId((prev) => (prev === item.id ? null : prev));
+  };
+
+  const openProjectZipExportDialog = (projectName: string, pData: LibraryProjectData) => {
+    const estimatedWavBytes = (pData.audios || []).reduce((acc, a) => {
+      const idx = (a.data || '').indexOf(',');
+      if (idx === -1) return acc;
+      return acc + Math.round(((a.data.length - idx - 1) * 3) / 4);
+    }, 0);
+
+    setExportDialogTarget({
+      kind: 'project_zip',
+      title: `Projet « ${projectName} »`,
+      projectName,
+      audioCount: pData.audios?.length || 0,
+      textCount: pData.texts?.length || 0,
+      estimatedWavBytes,
+      onExecute: async ({ exportFormat, convertWavToM4a, onProgress }) => {
+        await onExportProjectZip(projectName, pData, {
+          exportFormat,
+          convertWavToM4a,
+          onProgress,
+        });
+      },
+    });
   };
 
   const activeProjectData =
@@ -558,10 +643,10 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                         <div className="flex items-center gap-1.5 shrink-0">
                           <button
                             type="button"
-                            onClick={() => handleExportAudioAsWav(item.id, item.data, item.name)}
+                            onClick={() => openAudioExportDialog(item, selectedProject)}
                             disabled={exportingAudioId === item.id}
-                            aria-label={`Exporter ${item.name} en WAV`}
-                            title="Exporter en WAV"
+                            aria-label={`Exporter ${item.name}`}
+                            title="Options d'export (M4A AAC / WAV)"
                             className="min-h-[44px] px-2.5 sm:px-3 rounded-xl bg-[#181825] border border-[#a6e3a1]/35 hover:border-[#a6e3a1] hover:bg-[#a6e3a1]/15 text-[#a6e3a1] text-xs font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50 transition-colors"
                           >
                             {exportingAudioId === item.id ? (
@@ -569,7 +654,7 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                             ) : (
                               <Download className="w-3.5 h-3.5 shrink-0" />
                             )}
-                            <span className="whitespace-nowrap">Exporter WAV</span>
+                            <span className="whitespace-nowrap">Exporter</span>
                           </button>
 
                           <button
@@ -815,12 +900,12 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                   type="button"
                   onClick={() => {
                     setShowProjectActionsSheet(false);
-                    onExportProjectZip(selectedProject, activeProjectData);
+                    openProjectZipExportDialog(selectedProject, activeProjectData);
                   }}
                   className="w-full min-h-[48px] px-4 rounded-xl bg-[#181825] border border-[#313244] hover:border-[#89b4fa]/60 flex items-center gap-3 text-sm font-medium text-[#cdd6f4] cursor-pointer"
                 >
                   <Package className="w-4 h-4 text-[#89b4fa]" />
-                  <span>Exporter en archive ZIP</span>
+                  <span>Exporter en archive ZIP (M4A / WAV)</span>
                 </button>
 
                 <button
@@ -966,12 +1051,12 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                   onClick={() => {
                     const targetAudio = activeAudio;
                     setSelectedAudioIdx(null);
-                    handleExportAudioAsWav(targetAudio.id, targetAudio.data, targetAudio.name);
+                    openAudioExportDialog(targetAudio, selectedProject);
                   }}
                   className="w-full min-h-[48px] px-4 rounded-xl bg-[#181825] border border-[#313244] hover:border-[#a6e3a1]/60 flex items-center gap-3 text-sm font-medium text-[#a6e3a1] cursor-pointer"
                 >
                   <Download className="w-4 h-4" />
-                  <span>Exporter WAV</span>
+                  <span>Exporter l&apos;audio (M4A AAC / WAV)</span>
                 </button>
 
                 <button
@@ -1216,6 +1301,12 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
             </div>
           </div>
         )}
+
+        <LibraryExportModal
+          target={exportDialogTarget}
+          onClose={() => setExportDialogTarget(null)}
+          onExportSingleAudio={handleExportSingleAudioFromDialog}
+        />
       </div>
     );
   }

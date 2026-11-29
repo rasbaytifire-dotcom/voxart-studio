@@ -47,6 +47,7 @@ import {
 import {
   audioBufferToWavBlob,
   compressWavForUpload,
+  exportAudioBlobAsMp3,
   exportAudioBlobAsWav,
   exportAudioDataAsWav,
   presentReadyDownload,
@@ -555,8 +556,13 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
 
   // Render mixed WAV (Voice + Background Music with Broadcast EQ & Ducking)
   const buildMixedAudioBlob = async (): Promise<Blob | null> => {
-    if (!voiceBlob) return null;
-    if (!bgMusicUrl) return voiceBlob;
+    let effectiveVoiceBlob = voiceBlob;
+    if (!effectiveVoiceBlob && voiceAudioUrl) {
+      const { buffer, mimeType } = await readSourceUrlToArrayBuffer(voiceAudioUrl);
+      effectiveVoiceBlob = new Blob([buffer], { type: mimeType || 'audio/wav' });
+    }
+    if (!effectiveVoiceBlob) return null;
+    if (!bgMusicUrl) return effectiveVoiceBlob;
 
     const AudioCtx =
       window.AudioContext ||
@@ -565,7 +571,7 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
 
     const ctx = new AudioCtx();
     try {
-      const voiceArrayBuffer = await voiceBlob.arrayBuffer();
+      const voiceArrayBuffer = await effectiveVoiceBlob.arrayBuffer();
       const voiceBuffer = await ctx.decodeAudioData(voiceArrayBuffer.slice(0));
 
       const { buffer: bgArrayBuffer } = await readSourceUrlToArrayBuffer(bgMusicUrl);
@@ -623,20 +629,47 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       } else if (voiceAudioUrl) {
         await exportAudioDataAsWav(voiceAudioUrl, slug);
       }
-      addToast('Voix générée téléchargée en .WAV !', 'success');
+      addToast('Voix générée prête en .WAV !', 'success');
     } catch (err: any) {
       addToast(err?.message || 'Erreur lors du téléchargement WAV.', 'error');
     }
   };
 
-  // Mix Voice + Background Music & Download WAV
-  const handleMixAndDownloadWav = async () => {
-    if (!voiceBlob || !voiceAudioUrl) {
+  // Download generated voice as universal 192 kbps MP3 (compatible all Android/iPhone players)
+  const handleDownloadVoiceMp3 = async () => {
+    if (!voiceBlob && !voiceAudioUrl) {
+      addToast('Générez d’abord la voix off narrative.', 'info');
+      return;
+    }
+    setIsMixingAudio(true);
+    try {
+      const slug = `${sanitizeFileSlug(poemTitle)}_Voix`;
+      if (voiceBlob) {
+        await exportAudioBlobAsMp3(voiceBlob, slug);
+      } else if (voiceAudioUrl) {
+        const { buffer, mimeType } = await readSourceUrlToArrayBuffer(voiceAudioUrl);
+        await exportAudioBlobAsMp3(new Blob([buffer], { type: mimeType || 'audio/wav' }), slug);
+      }
+      addToast('Voix prête en .MP3 universel !', 'success');
+    } catch (err: any) {
+      addToast(err?.message || 'Erreur lors de la conversion MP3.', 'error');
+    } finally {
+      setIsMixingAudio(false);
+    }
+  };
+
+  // Mix Voice + Background Music & Download WAV or MP3
+  const handleMixAndDownload = async (format: 'wav' | 'mp3' = 'wav') => {
+    if (!voiceBlob && !voiceAudioUrl) {
       addToast('Générez d’abord la voix off narrative.', 'info');
       return;
     }
     if (!bgMusicUrl) {
-      await handleDownloadVoiceWav();
+      if (format === 'mp3') {
+        await handleDownloadVoiceMp3();
+      } else {
+        await handleDownloadVoiceWav();
+      }
       return;
     }
 
@@ -649,8 +682,13 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       setMixedBlob(resultBlob);
       setMixedAudioUrl(nextMixUrl);
 
-      triggerFileDownload(resultBlob, `${sanitizeFileSlug(poemTitle)}_Mix_Slam.wav`);
-      addToast('Mix (Voix + Musique de fond) compilé et téléchargé en .WAV !', 'success');
+      if (format === 'mp3') {
+        await exportAudioBlobAsMp3(resultBlob, `${sanitizeFileSlug(poemTitle)}_Mix_Slam`);
+        addToast('Mix (Voix + Musique) prêt en .MP3 universel !', 'success');
+      } else {
+        await triggerSafeDownload(resultBlob, `${sanitizeFileSlug(poemTitle)}_Mix_Slam.wav`);
+        addToast('Mix (Voix + Musique) prêt en .WAV !', 'success');
+      }
     } catch (err: any) {
       console.error('Slam mix download error:', err);
       addToast(err?.message || 'Erreur lors du mixage audio.', 'error');
@@ -658,6 +696,8 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       setIsMixingAudio(false);
     }
   };
+
+  const handleMixAndDownloadWav = () => handleMixAndDownload('wav');
 
   // Download SRT subtitles
   const handleDownloadSrt = () => {
@@ -1177,19 +1217,29 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                   </button>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadVoiceMp3()}
+                    disabled={isMixingAudio}
+                    className="min-h-[38px] px-3 py-2 rounded-lg bg-[#f59e0b] hover:bg-[#fbbf24] text-[#11111b] font-extrabold text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Voix (.MP3)</span>
+                  </button>
+
                   <button
                     type="button"
                     onClick={handleDownloadVoiceWav}
                     className="min-h-[38px] px-3 py-2 rounded-lg bg-[#89b4fa] hover:bg-[#b4befe] text-[#11111b] font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    <span>Télécharger Voix (WAV)</span>
+                    <span>Voix (.WAV)</span>
                   </button>
 
                   <button
                     type="button"
-                    onClick={handleMixAndDownloadWav}
+                    onClick={() => void handleMixAndDownload('mp3')}
                     disabled={isMixingAudio}
                     className="min-h-[38px] px-3 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-[#11111b] font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                   >
@@ -1200,8 +1250,8 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                     )}
                     <span>
                       {bgMusicUrl
-                        ? 'Mixer & Télécharger (WAV)'
-                        : 'Exporter Audio (WAV)'}
+                        ? 'Mix Final (.MP3)'
+                        : 'Exporter (.MP3)'}
                     </span>
                   </button>
                 </div>
@@ -1626,13 +1676,13 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
 
               <button
                 type="button"
-                onClick={bgMusicUrl ? handleMixAndDownloadWav : handleDownloadVoiceWav}
+                onClick={bgMusicUrl ? () => void handleMixAndDownload('mp3') : () => void handleDownloadVoiceMp3()}
                 disabled={!voiceAudioUrl || isMixingAudio}
                 className="px-2.5 py-1.5 rounded-lg bg-[#89b4fa] text-[#11111b] font-bold text-[11px] flex items-center gap-1 cursor-pointer disabled:opacity-40 shrink-0"
-                title="Télécharger l'audio WAV"
+                title="Télécharger l'audio MP3 universel"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>WAV</span>
+                <span>MP3</span>
               </button>
             </div>
           </div>
@@ -1643,20 +1693,20 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
               <Download className="w-4 h-4 text-[#89b4fa]" />
               <span>Export Audio, Sous-titres & Vidéo ({videoFormat})</span>
             </h3>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               <button
                 type="button"
-                onClick={handleDownloadVoiceWav}
-                disabled={!voiceAudioUrl}
-                className="min-h-[40px] px-3 py-2 rounded-xl bg-[#11111b] hover:bg-[#313244] border border-[#89b4fa]/40 text-[#89b4fa] text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45"
+                onClick={() => void handleDownloadVoiceMp3()}
+                disabled={!voiceAudioUrl || isMixingAudio}
+                className="min-h-[40px] px-3 py-2 rounded-xl bg-[#11111b] hover:bg-[#313244] border border-[#f59e0b]/45 text-[#fbbf24] text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>Voix (.WAV)</span>
+                <span>Voix (.MP3)</span>
               </button>
 
               <button
                 type="button"
-                onClick={handleMixAndDownloadWav}
+                onClick={() => void handleMixAndDownload('mp3')}
                 disabled={!voiceAudioUrl || isMixingAudio}
                 className="min-h-[40px] px-3 py-2 rounded-xl bg-[#11111b] hover:bg-[#313244] border border-emerald-500/40 text-emerald-300 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45"
               >
@@ -1665,7 +1715,17 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                 ) : (
                   <Sliders className="w-3.5 h-3.5" />
                 )}
-                <span>Mix Final (.WAV)</span>
+                <span>Mix Final (.MP3)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleMixAndDownloadWav}
+                disabled={!voiceAudioUrl || isMixingAudio}
+                className="min-h-[40px] px-3 py-2 rounded-xl bg-[#11111b] hover:bg-[#313244] border border-[#89b4fa]/40 text-[#89b4fa] text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Audio (.WAV)</span>
               </button>
 
               <button

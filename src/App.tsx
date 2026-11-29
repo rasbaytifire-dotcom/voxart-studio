@@ -45,12 +45,20 @@ import { PolyrhythmicEngine } from './components/PolyrhythmicEngine';
 import { AIAgentChat } from './components/AIAgentChat';
 import { RhythmComposition } from './types/rhythm';
 import studioLogo from './assets/images/voxart_logo_1791875178885.jpg';
-import { db, ensureAuth } from './firebase';
+import { db, ensureAuth, isCloudOnline } from './firebase';
 import { doc, setDoc, getDoc } from 'firebase/firestore';
 import {
+  LibraryExportAudioFormat,
   audioBufferToWavBlob,
+  convertAudioDataUrlToM4a,
+  convertAudioDataUrlToMp3,
+  exportAudioDataAsM4a,
+  exportAudioDataAsMp3,
   exportAudioDataAsWav,
+  getCleanAudioFilename,
+  getLibraryExportFormatPreference,
   readSourceUrlToArrayBuffer,
+  transcodeAudioBlobToMp3,
   triggerSafeDownload,
   triggerUrlSourceDownload,
 } from './utils/audioExport';
@@ -84,6 +92,7 @@ import {
 } from './utils/incomingShareStore';
 import { IncomingDestination, IncomingFileModal } from './components/IncomingFileModal';
 import { DownloadReadyModal } from './components/DownloadReadyModal';
+import { LibraryExportDialogTarget, LibraryExportModal } from './components/LibraryExportModal';
 import { isVoiceGuideEnabled, setVoiceGuideEnabled } from './utils/voiceGuide';
 import { VoiceGuideWrapper } from './components/VoiceGuideWrapper';
 
@@ -389,6 +398,7 @@ export default function App() {
   const [libNewProjectName, setLibNewProjectName] = useState('');
   const [classicLibSearch, setClassicLibSearch] = useState('');
   const [classicLibCategory, setClassicLibCategory] = useState<'all' | 'audios' | 'texts' | 'videos'>('all');
+  const [classicExportTarget, setClassicExportTarget] = useState<LibraryExportDialogTarget | null>(null);
 
   // Initialisation et proposition clé API si non encore configurée
   useEffect(() => {
@@ -1487,7 +1497,7 @@ export default function App() {
     }
 
     // 2. Sync from Firebase Cloud Firestore only when online
-    if (typeof navigator !== 'undefined' && navigator.onLine) {
+    if (isCloudOnline()) {
       ensureAuth().then(async () => {
         try {
           const docRef = doc(db, 'vox_library', 'main_library');
@@ -1495,9 +1505,46 @@ export default function App() {
           if (docSnap.exists()) {
             const cloudData = docSnap.data().library as Record<string, ProjectData>;
             if (cloudData && Object.keys(cloudData).length > 0) {
-              setLibrary(cloudData);
-              localStorage.setItem('voxart_library', JSON.stringify(cloudData));
-              saveProjectOffline({ id: 'main_library', library: cloudData }).catch(() => {});
+              setLibrary((prevLocal) => {
+                const merged: Record<string, ProjectData> = { ...cloudData };
+                Object.entries(prevLocal).forEach(([projName, localProj]) => {
+                  const cloudProj = merged[projName];
+                  if (!cloudProj) {
+                    merged[projName] = localProj;
+                    return;
+                  }
+                  const localAudioById = new Map(
+                    (localProj.audios || []).map((a) => [a.id, a])
+                  );
+                  const localVideoById = new Map(
+                    (localProj.videos || []).map((v) => [v.id, v])
+                  );
+                  merged[projName] = {
+                    ...cloudProj,
+                    audios: (cloudProj.audios || []).map((a) => {
+                      const localMatch = localAudioById.get(a.id);
+                      if ((!a.data || a.data === '__LOCAL_ONLY__') && localMatch?.data) {
+                        return localMatch;
+                      }
+                      return a;
+                    }),
+                    videos: (cloudProj.videos || []).map((v) => {
+                      const localMatch = localVideoById.get(v.id);
+                      if ((!v.data || v.data === '__LOCAL_ONLY__') && localMatch?.data) {
+                        return localMatch;
+                      }
+                      return v;
+                    }),
+                  };
+                });
+                try {
+                  localStorage.setItem('voxart_library', JSON.stringify(merged));
+                } catch {
+                  // ignore quota error
+                }
+                saveProjectOffline({ id: 'main_library', library: merged }).catch(() => {});
+                return merged;
+              });
             }
           }
         } catch (e) {
@@ -1528,6 +1575,37 @@ export default function App() {
     showToast("File d'attente automatique interrompue.", "info");
   };
 
+  const compactLibraryForCloudSync = (lib: Record<string, ProjectData>): Record<string, ProjectData> => {
+    const compacted: Record<string, ProjectData> = {};
+    let runningChars = 0;
+    const MAX_CLOUD_CHARS = 750_000;
+
+    for (const [projName, proj] of Object.entries(lib)) {
+      const safeAudios = (proj.audios || []).map((a) => {
+        const len = a.data?.length || 0;
+        if (len <= 60_000 && runningChars + len < MAX_CLOUD_CHARS) {
+          runningChars += len;
+          return a;
+        }
+        return { ...a, data: '__LOCAL_ONLY__' };
+      });
+      const safeVideos = (proj.videos || []).map((v) => {
+        const len = v.data?.length || 0;
+        if (len <= 60_000 && runningChars + len < MAX_CLOUD_CHARS) {
+          runningChars += len;
+          return v;
+        }
+        return { ...v, data: '__LOCAL_ONLY__' };
+      });
+      compacted[projName] = {
+        ...proj,
+        audios: safeAudios,
+        videos: safeVideos,
+      };
+    }
+    return compacted;
+  };
+
   const saveLibraryToStorage = async (lib: Record<string, ProjectData>) => {
     setLibrary(lib);
     // 1. Save immediately to LocalStorage and IndexedDB (Primary Offline-First Persistence)
@@ -1543,12 +1621,13 @@ export default function App() {
 
     await saveProjectOffline({ id: 'main_library', library: lib }).catch(() => {});
 
-    // 2. Sync to Firebase Cloud Firestore only if online
-    if (typeof navigator !== 'undefined' && navigator.onLine) {
+    // 2. Sync to Firebase Cloud Firestore only if online, keeping doc well under 1MB limit
+    if (isCloudOnline()) {
       try {
         await ensureAuth();
         const docRef = doc(db, 'vox_library', 'main_library');
-        await setDoc(docRef, { library: lib, updatedAt: new Date().toISOString() });
+        const cloudSafeLib = compactLibraryForCloudSync(lib);
+        await setDoc(docRef, { library: cloudSafeLib, updatedAt: new Date().toISOString() });
       } catch (e) {
         console.warn("Cloud sync save deferred (offline mode):", e);
       }
@@ -2258,9 +2337,14 @@ export default function App() {
       const fileName = (saveTitle.trim() || 'VoxArt_Studio_Pack').replace(/[^a-z0-9_-]/gi, '_');
       const folder = zip.folder(fileName) || zip;
 
-      // 1. Voice Blob
+      // 1. Voice Blob (universal MP3 when encodable)
       const voiceBlob = await getTrimmedAudioBlob();
-      folder.file(`01_Voix_Acapella_${fileName}.wav`, voiceBlob);
+      try {
+        const voiceMp3 = await transcodeAudioBlobToMp3(voiceBlob, `01_Voix_Acapella_${fileName}.mp3`);
+        folder.file(`01_Voix_Acapella_${fileName}.mp3`, voiceMp3);
+      } catch {
+        folder.file(`01_Voix_Acapella_${fileName}.wav`, voiceBlob);
+      }
 
       // 2. Mix with Ducking if backing track active
       if (activeBackingTrack && activeBackingTrack.url) {
@@ -2274,11 +2358,21 @@ export default function App() {
             enableCrossfade,
             crossfadeDuration
           );
-          folder.file(`02_Mix_Master_Ducked_${fileName}.wav`, mixBlob);
+          try {
+            const mixMp3 = await transcodeAudioBlobToMp3(mixBlob, `02_Mix_Master_Ducked_${fileName}.mp3`);
+            folder.file(`02_Mix_Master_Ducked_${fileName}.mp3`, mixMp3);
+          } catch {
+            folder.file(`02_Mix_Master_Ducked_${fileName}.wav`, mixBlob);
+          }
 
           const { buffer: backingBuf, mimeType: backingMime } = await readSourceUrlToArrayBuffer(activeBackingTrack.url);
           const backingBlob = new Blob([backingBuf], { type: backingMime || 'audio/wav' });
-          folder.file(`03_Fond_Sonore_Isole_${fileName}.wav`, backingBlob);
+          try {
+            const backingMp3 = await transcodeAudioBlobToMp3(backingBlob, `03_Fond_Sonore_Isole_${fileName}.mp3`);
+            folder.file(`03_Fond_Sonore_Isole_${fileName}.mp3`, backingMp3);
+          } catch {
+            folder.file(`03_Fond_Sonore_Isole_${fileName}.wav`, backingBlob);
+          }
         } catch (e) {
           console.warn("Could not generate mix for zip pack:", e);
         }
@@ -2425,14 +2519,67 @@ export default function App() {
     }
   };
 
-  const exportProjectAsZip = async (projectName: string, pData: ProjectData) => {
+  const exportProjectAsZip = async (
+    projectName: string,
+    pData: ProjectData,
+    options?: {
+      exportFormat?: LibraryExportAudioFormat;
+      convertWavToM4a?: boolean;
+      onProgress?: (msg: string) => void;
+    }
+  ) => {
+    const targetFormat: LibraryExportAudioFormat =
+      options?.exportFormat ??
+      (options?.convertWavToM4a === true
+        ? 'm4a'
+        : options?.convertWavToM4a === false
+          ? 'wav'
+          : getLibraryExportFormatPreference());
     try {
       const zip = new JSZip();
       const folder = zip.folder(projectName) || zip;
+      const usedNames = new Set<string>();
+      const makeUnique = (candidate: string) => {
+        if (!usedNames.has(candidate)) {
+          usedNames.add(candidate);
+          return candidate;
+        }
+        const dot = candidate.lastIndexOf('.');
+        const base = dot > 0 ? candidate.slice(0, dot) : candidate;
+        const ext = dot > 0 ? candidate.slice(dot) : '';
+        let counter = 2;
+        while (usedNames.has(`${base} (${counter})${ext}`)) counter++;
+        const unique = `${base} (${counter})${ext}`;
+        usedNames.add(unique);
+        return unique;
+      };
 
-      for (const audio of pData.audios) {
+      const totalAudios = pData.audios.length;
+      for (let i = 0; i < totalAudios; i++) {
+        const audio = pData.audios[i];
+        if (targetFormat === 'mp3') {
+          options?.onProgress?.(`Encodage MP3 (${i + 1}/${totalAudios}) : ${audio.name}...`);
+          try {
+            const { blob, filename } = await convertAudioDataUrlToMp3(audio.data, audio.name);
+            folder.file(makeUnique(filename), blob);
+            continue;
+          } catch (convErr) {
+            console.warn(`Fallback WAV dans ZIP pour "${audio.name}":`, convErr);
+          }
+        } else if (targetFormat === 'm4a') {
+          options?.onProgress?.(`Conversion M4A (${i + 1}/${totalAudios}) : ${audio.name}...`);
+          try {
+            const { blob, filename } = await convertAudioDataUrlToM4a(audio.data, audio.name);
+            folder.file(makeUnique(filename), blob);
+            continue;
+          } catch (convErr) {
+            console.warn(`Fallback WAV dans ZIP pour "${audio.name}":`, convErr);
+          }
+        }
         const base64Content = audio.data.split(',')[1] || audio.data;
-        folder.file(`${audio.name}.wav`, base64Content, { base64: true });
+        folder.file(makeUnique(getCleanAudioFilename(audio.name, 'wav')), base64Content, {
+          base64: true,
+        });
       }
 
       for (const txt of pData.texts) {
@@ -2441,8 +2588,16 @@ export default function App() {
         folder.file(`${txt.name.replace('_script', '')}.srt`, srt);
       }
 
+      options?.onProgress?.("Compression de l'archive ZIP...");
       const content = await zip.generateAsync({ type: 'blob' });
       await triggerSafeDownload(content, `${projectName.replace(/[^a-z0-9_-]/gi, '_')}_voxart_archive.zip`);
+      if (totalAudios > 0) {
+        if (targetFormat === 'mp3') {
+          showToast("Archive ZIP générée avec audios MP3 universels !", "success");
+        } else if (targetFormat === 'm4a') {
+          showToast("Archive ZIP générée avec audios convertis en M4A (AAC haute qualité) !", "success");
+        }
+      }
     } catch (e) {
       console.error("ZIP Export Error:", e);
       showToast("Erreur lors de la création de l'archive ZIP.", "error");
@@ -5100,6 +5255,26 @@ ${item.text}`;
                 showToast("Erreur lors de l'export WAV de ce fichier.", "error");
               }
             }}
+            onExportAudioM4a={async (dataUrl, filename) => {
+              try {
+                await exportAudioDataAsM4a(dataUrl, filename);
+                showToast(`Audio "${filename}" converti et exporté en M4A (AAC) !`, "success");
+              } catch (err: unknown) {
+                const msg = err instanceof Error && err.message ? err.message : "Erreur lors de la conversion M4A.";
+                showToast(msg, "error");
+                throw err;
+              }
+            }}
+            onExportAudioMp3={async (dataUrl, filename) => {
+              try {
+                await exportAudioDataAsMp3(dataUrl, filename);
+                showToast(`Audio "${filename}" exporté en .MP3 universel !`, "success");
+              } catch (err: unknown) {
+                const msg = err instanceof Error && err.message ? err.message : "Erreur lors de l'encodage MP3.";
+                showToast(msg, "error");
+                throw err;
+              }
+            }}
             onDeleteAudio={(proj, idx) => {
               const updated = { ...library };
               if (updated[proj]) {
@@ -5418,8 +5593,30 @@ ${item.text}`;
                             <span>Partager (JSON)</span>
                           </button>
                           <button
-                            onClick={() => exportProjectAsZip(proj, pData)}
-                            className="px-2.5 py-1 rounded bg-[#89b4fa] text-[#11111b] text-xs font-bold hover:bg-[#b4befe] flex items-center gap-1"
+                            type="button"
+                            onClick={() => {
+                              const estimatedWavBytes = (pData.audios || []).reduce((acc, a) => {
+                                const idx = (a.data || '').indexOf(',');
+                                return idx === -1 ? acc : acc + Math.round(((a.data.length - idx - 1) * 3) / 4);
+                              }, 0);
+                              setClassicExportTarget({
+                                kind: 'project_zip',
+                                title: `Projet « ${proj} »`,
+                                projectName: proj,
+                                audioCount: pData.audios?.length || 0,
+                                textCount: pData.texts?.length || 0,
+                                estimatedWavBytes,
+                                onExecute: async ({ exportFormat, convertWavToM4a, onProgress }) => {
+                                  await exportProjectAsZip(proj, pData, {
+                                    exportFormat,
+                                    convertWavToM4a,
+                                    onProgress,
+                                  });
+                                },
+                              });
+                            }}
+                            className="px-2.5 py-1 rounded bg-[#89b4fa] text-[#11111b] text-xs font-bold hover:bg-[#b4befe] flex items-center gap-1 cursor-pointer"
+                            title="Exporter l'archive ZIP (M4A AAC / WAV)"
                           >
                             <Package className="w-3.5 h-3.5" />
                             <span>ZIP</span>
@@ -5530,19 +5727,20 @@ ${item.text}`;
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={async () => {
-                                    try {
-                                      await exportAudioDataAsWav(item.data, item.name);
-                                      showToast(`Audio "${item.name}" exporté en WAV !`, "success");
-                                    } catch {
-                                      showToast("Erreur lors de l'export WAV de ce fichier.", "error");
-                                    }
-                                  }}
+                                  onClick={() =>
+                                    setClassicExportTarget({
+                                      kind: 'audio',
+                                      title: `${proj} · Audio`,
+                                      audioName: item.name,
+                                      audioData: item.data,
+                                      projectName: proj,
+                                    })
+                                  }
                                   className="px-2 py-1 bg-[#313244] hover:bg-[#45475a] text-[#a6e3a1] rounded text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
-                                  title="Exporter au format WAV"
+                                  title="Options d'export (M4A AAC / WAV)"
                                 >
                                   <Download className="w-3 h-3" />
-                                  <span>Exporter WAV</span>
+                                  <span>Exporter</span>
                                 </button>
                                 <button
                                   onClick={() => {
@@ -6415,7 +6613,28 @@ ${item.text}`;
         onSelectDestination={handleRouteIncomingDestination}
       />
 
-      {/* Modale mobile / APK d'export et partage natif (audio WAV/MP3, vidéo MP4, SRT, ZIP) */}
+      {/* Dialogue d'export de la bibliothèque (mode classique / lots) avec conversion MP3 / M4A / WAV */}
+      <LibraryExportModal
+        target={classicExportTarget}
+        onClose={() => setClassicExportTarget(null)}
+        onExportSingleAudio={async ({ audioData, audioName, exportFormat, convertWavToM4a, onProgress }) => {
+          if (exportFormat === 'mp3') {
+            onProgress(`Encodage MP3 de « ${audioName} » (192 kbps universel)...`);
+            await exportAudioDataAsMp3(audioData, audioName);
+            showToast(`Audio « ${audioName} » exporté en .MP3 universel !`, "success");
+          } else if (exportFormat === 'm4a' || convertWavToM4a) {
+            onProgress(`Conversion de « ${audioName} » en M4A (AAC 192 kbps)...`);
+            await exportAudioDataAsM4a(audioData, audioName);
+            showToast(`Audio « ${audioName} » exporté en M4A (AAC haute qualité) !`, "success");
+          } else {
+            onProgress(`Préparation du fichier WAV « ${audioName} »...`);
+            await exportAudioDataAsWav(audioData, audioName);
+            showToast(`Audio « ${audioName} » exporté en WAV !`, "success");
+          }
+        }}
+      />
+
+      {/* Modale mobile / APK d'export et partage natif (audio WAV/M4A/MP3, vidéo MP4, SRT, ZIP) */}
       <DownloadReadyModal onToast={showToast} />
     </div>
   );

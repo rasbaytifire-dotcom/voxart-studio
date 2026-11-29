@@ -19,7 +19,7 @@ import {
   playAfricanInstrument, renderCompositionToWav,
   createSafePanner, SafePanNode 
 } from '../utils/africanAudioEngine';
-import { triggerSafeDownload } from '../utils/audioExport';
+import { exportAudioBlobAsMp3, triggerSafeDownload } from '../utils/audioExport';
 
 interface AfricanRhythmStudioProps {
   onBackToStudio?: () => void;
@@ -626,7 +626,28 @@ export const AfricanRhythmStudio: React.FC<AfricanRhythmStudioProps> = ({
       setSaveSuccessMsg(`Fichier ${filename} généré en qualité Master (44.1kHz WAV) et téléchargé !`);
     } catch (err) {
       console.error("Export error:", err);
-      alert("Erreur lors de la génération audio WAV.");
+      setSaveSuccessMsg(null);
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  // Render universal 192 kbps MP3 (compatible Android APK, iOS, WhatsApp, CapCut)
+  const handleExportMp3 = async () => {
+    setIsExporting(true);
+    setSaveSuccessMsg(null);
+    try {
+      const wavBlob = await renderCompositionToWav(composition, exportLoopCount);
+      const url = URL.createObjectURL(wavBlob);
+      setRenderedAudioBlob(wavBlob);
+      setRenderedAudioUrl(url);
+
+      const rawName = exportFileName || 'Rythme_Africain';
+      await exportAudioBlobAsMp3(wavBlob, rawName);
+
+      setSaveSuccessMsg(`Fichier ${rawName}.mp3 encodé en MP3 universel (192 kbps) et prêt sur votre appareil !`);
+    } catch (err) {
+      console.error("MP3 export error:", err);
     } finally {
       setIsExporting(false);
     }
@@ -1506,23 +1527,36 @@ export const AfricanRhythmStudio: React.FC<AfricanRhythmStudioProps> = ({
                 </select>
               </div>
 
-              <button
-                onClick={handleExportWav}
-                disabled={isExporting}
-                className="w-full py-3 rounded-xl bg-gradient-to-r from-[#fbbf24] to-[#f59e0b] text-[#1c0f04] font-black text-sm shadow-lg hover:brightness-110 transition-all flex items-center justify-center gap-2 disabled:opacity-50"
-              >
-                {isExporting ? (
-                  <>
-                    <RefreshCw className="w-4 h-4 animate-spin" />
-                    <span>Rendu Master en cours...</span>
-                  </>
-                ) : (
-                  <>
-                    <Download className="w-4 h-4" />
-                    <span>⬇️ Télécharger le fichier WAV Master</span>
-                  </>
-                )}
-              </button>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleExportMp3()}
+                  disabled={isExporting}
+                  className="w-full py-3 px-3 rounded-xl bg-gradient-to-r from-[#fbbf24] to-[#f59e0b] text-[#1c0f04] font-black text-xs sm:text-sm shadow-lg hover:brightness-110 transition-all flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+                >
+                  {isExporting ? (
+                    <>
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                      <span>Encodage...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Download className="w-4 h-4" />
+                      <span>Télécharger en .MP3</span>
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleExportWav()}
+                  disabled={isExporting}
+                  className="w-full py-3 px-3 rounded-xl bg-[#140c06] border border-[#fbbf24]/45 text-[#fde68a] font-bold text-xs sm:text-sm hover:bg-[#fbbf24]/15 transition-all flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>WAV Master</span>
+                </button>
+              </div>
 
               {renderedAudioUrl && (
                 <div className="pt-2 border-t border-[#fbbf24]/20 space-y-1">

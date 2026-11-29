@@ -1,4 +1,4 @@
-import { db, ensureAuth } from '../firebase';
+import { db, ensureAuth, isCloudOnline } from '../firebase';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { BaseGeminiVoiceId, CustomVoiceProfile, VoicePace } from '../types/voiceProfile';
 
@@ -142,6 +142,7 @@ export function saveLocalCustomVoices(profiles: CustomVoiceProfile[]): void {
 }
 
 export async function syncCustomVoicesFromCloud(): Promise<CustomVoiceProfile[] | null> {
+  if (!isCloudOnline()) return null;
   try {
     await ensureAuth();
     const ref = doc(db, 'vox_library', FIRESTORE_DOC_ID);
@@ -159,6 +160,7 @@ export async function syncCustomVoicesFromCloud(): Promise<CustomVoiceProfile[] 
 }
 
 export async function syncCustomVoicesToCloud(profiles: CustomVoiceProfile[]): Promise<void> {
+  if (!isCloudOnline()) return;
   try {
     await ensureAuth();
     const ref = doc(db, 'vox_library', FIRESTORE_DOC_ID);

@@ -1252,11 +1252,14 @@ RÈGLES SRT STRICTES :
 
         const outOpts = [
           `-map ${videoMap}`,
-          ...(audioMap ? [`-map ${audioMap}`, '-c:a aac', '-b:a 192k', '-ar 44100', '-ac 2'] : ['-an']),
+          ...(audioMap ? [`-map ${audioMap}`, '-c:a aac', '-b:a 160k', '-ar 44100', '-ac 2'] : ['-an']),
           '-c:v libx264',
-          '-profile:v main',
+          '-profile:v baseline',
           '-level 4.0',
           '-pix_fmt yuv420p',
+          '-color_primaries bt709',
+          '-color_trc bt709',
+          '-colorspace bt709',
           '-vsync cfr',
           '-preset veryfast',
           '-crf 23',
@@ -1462,15 +1465,20 @@ RÈGLES SRT STRICTES :
             '-map [vout]',
             '-map 1:a',
             '-c:v libx264',
-            '-profile:v main',
-            '-level 4.0',
+            '-profile:v baseline',
+            '-level 3.1',
             '-pix_fmt yuv420p',
-            '-r 30',
+            '-color_primaries bt709',
+            '-color_trc bt709',
+            '-colorspace bt709',
+            '-r 24',
+            '-g 48',
             '-vsync cfr',
             '-preset veryfast',
-            '-crf 22',
+            '-tune stillimage',
+            '-crf 24',
             '-c:a aac',
-            '-b:a 192k',
+            '-b:a 160k',
             '-ar 44100',
             '-ac 2',
             `-t ${totalDur.toFixed(3)}`,
@@ -1551,6 +1559,112 @@ RÈGLES SRT STRICTES :
     return `/api/download/${dlId}/${encodeURIComponent(cleanedName)}`;
   }
 
+  app.post("/api/convert-mp3", videoExportUpload.single('file'), async (req, res) => {
+    const fs = (await import('fs')).default;
+    const path = (await import('path')).default;
+    const ffmpeg = (await import('fluent-ffmpeg')).default;
+    const os = (await import('os')).default;
+
+    const file = req.file;
+    if (!file || !file.buffer || file.buffer.length === 0) {
+      return res.status(400).json({ error: "Fichier audio manquant pour la conversion MP3." });
+    }
+
+    const tid = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const ext = path.extname(file.originalname || '').toLowerCase() || '.wav';
+    const inPath = path.join(os.tmpdir(), `mp3-in-${tid}${ext}`);
+    const outPath = path.join(os.tmpdir(), `mp3-out-${tid}.mp3`);
+
+    try {
+      fs.writeFileSync(inPath, file.buffer);
+      await new Promise<void>((resolve, reject) => {
+        ffmpeg(inPath)
+          .noVideo()
+          .audioCodec('libmp3lame')
+          .audioBitrate('192k')
+          .audioFrequency(44100)
+          .audioChannels(2)
+          .toFormat('mp3')
+          .on('end', () => resolve())
+          .on('error', (err) => reject(err))
+          .save(outPath);
+      });
+      const mp3Buffer = fs.readFileSync(outPath);
+      const rawName = String(req.body?.filename || 'VoxArt_Audio.mp3').replace(/[\\/:*?"<>|\r\n]+/g, '_');
+      const finalName = rawName.toLowerCase().endsWith('.mp3') ? rawName : `${rawName}.mp3`;
+      res.setHeader('Content-Type', 'audio/mpeg');
+      res.setHeader('Content-Length', String(mp3Buffer.length));
+      res.setHeader('Content-Disposition', `attachment; filename="${finalName}"`);
+      return res.send(mp3Buffer);
+    } catch (err: any) {
+      console.error('MP3 conversion error:', err);
+      return res.status(500).json({ error: err?.message || "Erreur lors de la conversion MP3." });
+    } finally {
+      if (fs.existsSync(inPath)) try { fs.unlinkSync(inPath); } catch {}
+      if (fs.existsSync(outPath)) try { fs.unlinkSync(outPath); } catch {}
+    }
+  });
+
+  app.post("/api/convert-m4a", videoExportUpload.single('file'), async (req, res) => {
+    const fs = (await import('fs')).default;
+    const path = (await import('path')).default;
+    const ffmpeg = (await import('fluent-ffmpeg')).default;
+    const os = (await import('os')).default;
+
+    const file = req.file;
+    if (!file || !file.buffer || file.buffer.length === 0) {
+      return res.status(400).json({ error: "Fichier audio manquant pour la conversion M4A." });
+    }
+
+    const mimeLower = String(file.mimetype || '').toLowerCase();
+    let ext = path.extname(file.originalname || '').toLowerCase();
+    if (!ext || ext === '.bin') {
+      if (mimeLower.includes('webm')) ext = '.webm';
+      else if (mimeLower.includes('ogg')) ext = '.ogg';
+      else if (mimeLower.includes('mpeg') || mimeLower.includes('mp3')) ext = '.mp3';
+      else if (mimeLower.includes('mp4') || mimeLower.includes('m4a') || mimeLower.includes('aac')) ext = '.m4a';
+      else ext = '.wav';
+    }
+
+    const tid = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const inPath = path.join(os.tmpdir(), `m4a-in-${tid}${ext}`);
+    const outPath = path.join(os.tmpdir(), `m4a-out-${tid}.m4a`);
+
+    try {
+      fs.writeFileSync(inPath, file.buffer);
+      await new Promise<void>((resolve, reject) => {
+        ffmpeg(inPath)
+          .noVideo()
+          .audioCodec('aac')
+          .outputOptions([
+            '-profile:a aac_low',
+            '-b:a 192k',
+            '-ar 44100',
+            '-ac 2',
+            '-movflags +faststart',
+          ])
+          .toFormat('ipod')
+          .on('end', () => resolve())
+          .on('error', (err) => reject(err))
+          .save(outPath);
+      });
+      const m4aBuffer = fs.readFileSync(outPath);
+      const rawName = String(req.body?.filename || 'VoxArt_Audio.m4a').replace(/[\\/:*?"<>|\r\n]+/g, '_');
+      const baseWithoutExt = rawName.replace(/\.(wav|mp3|ogg|webm|m4a|aac|bin)$/i, '');
+      const finalName = `${baseWithoutExt || 'VoxArt_Audio'}.m4a`;
+      res.setHeader('Content-Type', 'audio/mp4');
+      res.setHeader('Content-Length', String(m4aBuffer.length));
+      res.setHeader('Content-Disposition', `attachment; filename="${finalName}"`);
+      return res.send(m4aBuffer);
+    } catch (err: any) {
+      console.error('M4A conversion error:', err);
+      return res.status(500).json({ error: err?.message || "Erreur lors de la conversion M4A (AAC)." });
+    } finally {
+      if (fs.existsSync(inPath)) try { fs.unlinkSync(inPath); } catch {}
+      if (fs.existsSync(outPath)) try { fs.unlinkSync(outPath); } catch {}
+    }
+  });
+
   app.post("/api/prepare-download", videoExportUpload.single('file'), async (req, res) => {
     try {
       const file = req.file;
@@ -1560,7 +1674,8 @@ RÈGLES SRT STRICTES :
       const rawFilename = String(req.body?.filename || file.originalname || 'VoxArt_File.wav');
       let outBuffer = file.buffer;
       let outMime = String(req.body?.mimeType || file.mimetype || '').trim();
-      const wantsMp3 = req.body?.convertToMp3 === 'true' || rawFilename.toLowerCase().endsWith('.mp3');
+      const wantsM4a = req.body?.convertToM4a === 'true' || rawFilename.toLowerCase().endsWith('.m4a');
+      const wantsMp3 = !wantsM4a && (req.body?.convertToMp3 === 'true' || rawFilename.toLowerCase().endsWith('.mp3'));
 
       const hasRiff =
         outBuffer.length >= 12 &&
@@ -1569,7 +1684,33 @@ RÈGLES SRT STRICTES :
         outBuffer[2] === 0x46 &&
         outBuffer[3] === 0x46;
 
-      if (wantsMp3 && hasRiff) {
+      if (wantsM4a && hasRiff) {
+        const fs = (await import('fs')).default;
+        const path = (await import('path')).default;
+        const ffmpeg = (await import('fluent-ffmpeg')).default;
+        const os = (await import('os')).default;
+        const tid = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const inPath = path.join(os.tmpdir(), `dl-in-${tid}.wav`);
+        const outPath = path.join(os.tmpdir(), `dl-out-${tid}.m4a`);
+        try {
+          fs.writeFileSync(inPath, outBuffer);
+          await new Promise<void>((resolve, reject) => {
+            ffmpeg(inPath)
+              .noVideo()
+              .audioCodec('aac')
+              .outputOptions(['-profile:a aac_low', '-b:a 192k', '-ar 44100', '-ac 2', '-movflags +faststart'])
+              .toFormat('ipod')
+              .on('end', () => resolve())
+              .on('error', (err) => reject(err))
+              .save(outPath);
+          });
+          outBuffer = fs.readFileSync(outPath);
+          outMime = 'audio/mp4';
+        } finally {
+          if (fs.existsSync(inPath)) try { fs.unlinkSync(inPath); } catch {}
+          if (fs.existsSync(outPath)) try { fs.unlinkSync(outPath); } catch {}
+        }
+      } else if (wantsMp3 && hasRiff) {
         const fs = (await import('fs')).default;
         const path = (await import('path')).default;
         const ffmpeg = (await import('fluent-ffmpeg')).default;
@@ -1599,6 +1740,7 @@ RÈGLES SRT STRICTES :
       } else if (!outMime || outMime === 'application/octet-stream') {
         const lower = rawFilename.toLowerCase();
         if (lower.endsWith('.wav')) outMime = 'audio/wav';
+        else if (lower.endsWith('.m4a')) outMime = 'audio/mp4';
         else if (lower.endsWith('.mp3')) outMime = 'audio/mpeg';
         else if (lower.endsWith('.mp4')) outMime = 'video/mp4';
         else if (lower.endsWith('.srt')) outMime = 'application/x-subrip; charset=utf-8';

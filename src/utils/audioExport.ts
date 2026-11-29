@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { Mp3Encoder } from '@breezystack/lamejs';
+
 /**
  * Encodes an AudioBuffer into a standard 16-bit PCM WAV Blob.
  */
@@ -76,13 +78,59 @@ export function audioBufferToWavBlob(buffer: AudioBuffer): Blob {
   return new Blob([arrayBuffer], { type: 'audio/wav' });
 }
 
-function buildCleanWavFilename(rawName: string): string {
+export type LibraryExportAudioFormat = 'mp3' | 'm4a' | 'wav';
+
+export const LIBRARY_AUTO_M4A_STORAGE_KEY = 'voxart_library_auto_m4a';
+export const LIBRARY_EXPORT_FORMAT_STORAGE_KEY = 'voxart_library_export_format';
+
+export function getLibraryExportFormatPreference(): LibraryExportAudioFormat {
+  if (typeof window === 'undefined') return 'mp3';
+  try {
+    const rawFormat = localStorage.getItem(LIBRARY_EXPORT_FORMAT_STORAGE_KEY);
+    if (rawFormat === 'mp3' || rawFormat === 'm4a' || rawFormat === 'wav') {
+      return rawFormat;
+    }
+    const legacyM4a = localStorage.getItem(LIBRARY_AUTO_M4A_STORAGE_KEY);
+    if (legacyM4a === 'false') return 'wav';
+    return 'mp3';
+  } catch {
+    return 'mp3';
+  }
+}
+
+export function setLibraryExportFormatPreference(format: LibraryExportAudioFormat): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(LIBRARY_EXPORT_FORMAT_STORAGE_KEY, format);
+    localStorage.setItem(LIBRARY_AUTO_M4A_STORAGE_KEY, format === 'm4a' ? 'true' : 'false');
+  } catch {
+    // ignore storage limits
+  }
+}
+
+export function getLibraryAutoM4aPreference(): boolean {
+  return getLibraryExportFormatPreference() === 'm4a';
+}
+
+export function setLibraryAutoM4aPreference(enabled: boolean): void {
+  setLibraryExportFormatPreference(enabled ? 'm4a' : 'wav');
+}
+
+export function getCleanAudioFilename(rawName: string, ext: 'wav' | 'mp3' | 'm4a' = 'wav'): string {
   const trimmed = (rawName || '').trim();
   const isUuidOrBin = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.bin)?$/i.test(trimmed) || trimmed.endsWith('.bin');
   const base = isUuidOrBin || !trimmed ? `VoxArt_Audio_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '_')}` : trimmed;
   const stripped = base.replace(/\.(wav|mp3|ogg|webm|m4a|aac|bin)$/i, '');
   const safe = stripped.replace(/[\\/:*?"<>|]+/g, '_').trim();
-  return `${safe || 'VoxArt_Audio'}.wav`;
+  return `${safe || 'VoxArt_Audio'}.${ext}`;
+}
+
+function buildCleanAudioFilename(rawName: string, ext: 'wav' | 'mp3' | 'm4a' = 'wav'): string {
+  return getCleanAudioFilename(rawName, ext);
+}
+
+function buildCleanWavFilename(rawName: string): string {
+  return buildCleanAudioFilename(rawName, 'wav');
 }
 
 function hasRiffWaveHeader(bytes: Uint8Array): boolean {
@@ -99,9 +147,23 @@ function hasRiffWaveHeader(bytes: Uint8Array): boolean {
   );
 }
 
-function inferMimeFromFilename(filename: string, fallbackType?: string): string {
-  const lower = filename.toLowerCase();
+function hasMp3HeaderOrSync(bytes: Uint8Array): boolean {
+  if (bytes.length < 4) return false;
+  // ID3v2 tag header ("ID3")
+  if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+    return true;
+  }
+  // MPEG Audio frame sync (0xFF followed by 0xE0 mask & valid layer)
+  if (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0 && (bytes[1] & 0x06) !== 0) {
+    return true;
+  }
+  return false;
+}
+
+export function inferMimeFromFilename(filename: string, fallbackType?: string): string {
+  const lower = (filename || '').toLowerCase();
   if (lower.endsWith('.wav')) return 'audio/wav';
+  if (lower.endsWith('.m4a')) return 'audio/mp4';
   if (lower.endsWith('.mp3')) return 'audio/mpeg';
   if (lower.endsWith('.mp4')) return 'video/mp4';
   if (lower.endsWith('.srt')) return 'application/x-subrip; charset=utf-8';
@@ -113,6 +175,139 @@ function inferMimeFromFilename(filename: string, fallbackType?: string): string 
   return fallbackType && fallbackType !== 'application/octet-stream'
     ? fallbackType
     : 'application/octet-stream';
+}
+
+export function sanitizeNativeMimeType(filename: string, mimeType?: string): string {
+  const lower = (filename || '').toLowerCase();
+  if (lower.endsWith('.mp3')) return 'audio/mpeg';
+  if (lower.endsWith('.m4a')) return 'audio/mp4';
+  if (lower.endsWith('.wav')) return 'audio/wav';
+  if (lower.endsWith('.ogg')) return 'audio/ogg';
+  if (lower.endsWith('.mp4')) return 'video/mp4';
+  if (lower.endsWith('.webm')) return 'video/webm';
+  if (lower.endsWith('.zip')) return 'application/zip';
+  if (lower.endsWith('.srt') || lower.endsWith('.vtt') || lower.endsWith('.txt')) return 'text/plain';
+  if (lower.endsWith('.json')) return 'application/json';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  const base = (mimeType || '').split(';')[0].trim().toLowerCase();
+  return base || 'application/octet-stream';
+}
+
+export interface AndroidBlobDownloaderBridge {
+  saveBase64?: (base64Data: string, fileName: string, mimeType: string) => void;
+  setPendingDownloadInfo?: (fileName: string, mimeType: string) => void;
+  beginChunkedSave?: (transferId: string, fileName: string, mimeType: string) => boolean;
+  appendChunkedSave?: (transferId: string, base64Chunk: string) => boolean;
+  finishChunkedSave?: (transferId: string) => boolean;
+}
+
+export function getAndroidBlobDownloader(): AndroidBlobDownloaderBridge | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as { AndroidBlobDownloader?: AndroidBlobDownloaderBridge };
+  if (w.AndroidBlobDownloader && typeof w.AndroidBlobDownloader.saveBase64 === 'function') {
+    return w.AndroidBlobDownloader;
+  }
+  return null;
+}
+
+export function isAndroidApkEnvironment(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (getAndroidBlobDownloader()) return true;
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+  return (
+    /; wv\b|\bWebView\b/i.test(ua) ||
+    document.referrer?.startsWith('android-app://')
+  );
+}
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    parts.push(String.fromCharCode(...slice));
+  }
+  return btoa(parts.join(''));
+}
+
+export function blobToBase64DataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string' && reader.result.length > 0) {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Conversion Base64 vide.'));
+      }
+    };
+    reader.onerror = () => reject(new Error('Impossible de lire les données du fichier.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+/**
+ * Saves a Blob directly into Android's Downloads/VoxArt folder via the native WebView
+ * JavascriptInterface, completely bypassing Android DownloadListener's `.bin` URLUtil fallback.
+ */
+export async function saveBlobViaAndroidBridge(
+  blob: Blob,
+  filename: string,
+  mimeType?: string
+): Promise<boolean> {
+  const bridge = getAndroidBlobDownloader();
+  if (!bridge) return false;
+
+  const safeName =
+    (filename || 'VoxArt_Export.mp3').replace(/[\\/:*?"<>|\r\n]+/g, '_').trim() ||
+    'VoxArt_Export.mp3';
+  const cleanMime = sanitizeNativeMimeType(safeName, mimeType || blob.type);
+
+  try {
+    bridge.setPendingDownloadInfo?.(safeName, cleanMime);
+  } catch {
+    // older APK versions do not expose setPendingDownloadInfo
+  }
+
+  // Prefer chunked transfer when available (handles large MP4 videos without JNI string bloat)
+  if (
+    typeof bridge.beginChunkedSave === 'function' &&
+    typeof bridge.appendChunkedSave === 'function' &&
+    typeof bridge.finishChunkedSave === 'function'
+  ) {
+    try {
+      const ab = await blob.arrayBuffer();
+      const bytes = new Uint8Array(ab);
+      const transferId = `vx-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const started = bridge.beginChunkedSave(transferId, safeName, cleanMime);
+      if (started) {
+        // Multiple of 3 bytes (768 KB) so each chunk encodes cleanly without padding mid-stream
+        const chunkBytesSize = 786432;
+        let ok = true;
+        for (let offset = 0; offset < bytes.length; offset += chunkBytesSize) {
+          const slice = bytes.subarray(offset, offset + chunkBytesSize);
+          const b64Chunk = uint8ArrayToBase64(slice);
+          if (!bridge.appendChunkedSave(transferId, b64Chunk)) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok && bridge.finishChunkedSave(transferId)) {
+          return true;
+        }
+      }
+    } catch (chunkErr) {
+      console.warn('Chunked APK save fallback to direct saveBase64:', chunkErr);
+    }
+  }
+
+  if (typeof bridge.saveBase64 === 'function') {
+    const dataUrl = await blobToBase64DataUrl(blob);
+    bridge.saveBase64(dataUrl, safeName, cleanMime);
+    return true;
+  }
+
+  return false;
 }
 
 export const VOXART_DOWNLOAD_READY_EVENT = 'voxart:download-ready';
@@ -128,6 +323,7 @@ export interface DownloadReadyPayload {
 
 export function isMobileOrStandaloneEnvironment(): boolean {
   if (typeof window === 'undefined') return false;
+  if (isAndroidApkEnvironment()) return true;
   const isStandalone =
     window.matchMedia?.('(display-mode: standalone)')?.matches ||
     (window.navigator as unknown as { standalone?: boolean }).standalone === true ||
@@ -136,7 +332,11 @@ export function isMobileOrStandaloneEnvironment(): boolean {
     /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|wv|WebView/i.test(
       navigator.userAgent || ''
     );
-  return Boolean(isStandalone || isMobileUa);
+  const isCoarseTouch =
+    window.matchMedia?.('(pointer: coarse)')?.matches &&
+    typeof window.innerWidth === 'number' &&
+    window.innerWidth <= 920;
+  return Boolean(isStandalone || isMobileUa || isCoarseTouch);
 }
 
 export function emitDownloadReady(payload: Omit<DownloadReadyPayload, 'id'>): void {
@@ -178,6 +378,15 @@ export async function presentReadyDownload(
   const mime = inferMimeFromFilename(safeName, blob.type);
   const typedBlob = blob.type === mime ? blob : new Blob([blob], { type: mime });
 
+  try {
+    getAndroidBlobDownloader()?.setPendingDownloadInfo?.(
+      safeName,
+      sanitizeNativeMimeType(safeName, mime)
+    );
+  } catch {
+    // ignore optional method
+  }
+
   if (isMobileOrStandaloneEnvironment()) {
     emitDownloadReady({
       filename: safeName,
@@ -204,6 +413,203 @@ export async function presentReadyDownload(
   setTimeout(() => URL.revokeObjectURL(url), 15000);
 }
 
+const VALID_MPEG_SAMPLE_RATES = new Set([
+  8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000,
+]);
+
+function float32ToInt16(float32: Float32Array): Int16Array {
+  const out = new Int16Array(float32.length);
+  for (let i = 0; i < float32.length; i++) {
+    const s = Math.max(-1, Math.min(1, float32[i]));
+    out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  return out;
+}
+
+/**
+ * Encodes any browser-decodable audio Blob (e.g. WAV mix) into a genuine MP3 Blob
+ * purely in JavaScript, eliminating huge uploads and _aistudio-iframe fetch errors.
+ */
+async function encodeAudioBlobToMp3Locally(blob: Blob, kbps = 192): Promise<Blob> {
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) {
+    throw new Error('AudioContext non disponible pour encodage MP3 local.');
+  }
+
+  const audioCtx = new AudioCtx();
+  try {
+    const arrayBuffer = await blob.arrayBuffer();
+    let decoded = await audioCtx.decodeAudioData(arrayBuffer.slice(0));
+
+    if (!VALID_MPEG_SAMPLE_RATES.has(decoded.sampleRate)) {
+      const targetRate = 44100;
+      const outFrames = Math.max(1, Math.ceil(decoded.duration * targetRate));
+      const offline = new OfflineAudioContext(
+        Math.min(2, decoded.numberOfChannels),
+        outFrames,
+        targetRate
+      );
+      const src = offline.createBufferSource();
+      src.buffer = decoded;
+      src.connect(offline.destination);
+      src.start(0);
+      decoded = await offline.startRendering();
+    }
+
+    const channels = decoded.numberOfChannels >= 2 ? 2 : 1;
+    const leftInt16 = float32ToInt16(decoded.getChannelData(0));
+    const rightInt16 =
+      channels === 2 ? float32ToInt16(decoded.getChannelData(1)) : undefined;
+
+    const encoder = new Mp3Encoder(channels, decoded.sampleRate, kbps);
+    const chunkSize = 1152;
+    const mp3Parts: Uint8Array[] = [];
+
+    for (let i = 0; i < leftInt16.length; i += chunkSize) {
+      const leftChunk = leftInt16.subarray(i, i + chunkSize);
+      const encoded =
+        channels === 2 && rightInt16
+          ? encoder.encodeBuffer(leftChunk, rightInt16.subarray(i, i + chunkSize))
+          : encoder.encodeBuffer(leftChunk);
+      if (encoded.length > 0) {
+        mp3Parts.push(new Uint8Array(encoded));
+      }
+    }
+
+    const flushed = encoder.flush();
+    if (flushed.length > 0) {
+      mp3Parts.push(new Uint8Array(flushed));
+    }
+
+    const mp3Blob = new Blob(mp3Parts as BlobPart[], { type: 'audio/mpeg' });
+    if (mp3Blob.size === 0) {
+      throw new Error('Encodage MP3 local vide.');
+    }
+    return mp3Blob;
+  } finally {
+    audioCtx.close().catch(() => {});
+  }
+}
+
+async function postFormDataForArrayBuffer(
+  url: string,
+  buildFormData: () => FormData
+): Promise<{ ok: boolean; status: number; buffer: ArrayBuffer; contentType: string }> {
+  const sendViaXhr = () =>
+    new Promise<{ ok: boolean; status: number; buffer: ArrayBuffer; contentType: string }>(
+      (resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', url, true);
+        xhr.responseType = 'arraybuffer';
+        xhr.onload = () => {
+          resolve({
+            ok: xhr.status >= 200 && xhr.status < 300,
+            status: xhr.status,
+            buffer: (xhr.response as ArrayBuffer) || new ArrayBuffer(0),
+            contentType: xhr.getResponseHeader('content-type') || '',
+          });
+        };
+        xhr.onerror = () => reject(new Error('Connexion réseau interrompue pendant le transfert.'));
+        xhr.ontimeout = () => reject(new Error('Délai dépassé pendant le transfert audio.'));
+        xhr.send(buildFormData());
+      }
+    );
+
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      body: buildFormData(),
+    });
+    const buffer = await res.arrayBuffer();
+    return {
+      ok: res.ok,
+      status: res.status,
+      buffer,
+      contentType: res.headers.get('content-type') || '',
+    };
+  } catch (err) {
+    // Bypass _aistudio-iframe.js fetch wrapper or transient mobile disconnect with XHR
+    try {
+      return await sendViaXhr();
+    } catch {
+      throw err;
+    }
+  }
+}
+
+export async function transcodeAudioBlobToMp3(blob: Blob, filename: string): Promise<Blob> {
+  // 0. If input is already a genuine MP3 stream, preserve exact MP3 bytes with audio/mpeg MIME
+  try {
+    const headerBuf = await blob.slice(0, 16).arrayBuffer();
+    if (hasMp3HeaderOrSync(new Uint8Array(headerBuf))) {
+      return blob.type === 'audio/mpeg' ? blob : new Blob([blob], { type: 'audio/mpeg' });
+    }
+  } catch {
+    // proceed to decode/encode
+  }
+
+  // 1. Prefer instant, lossless-upload-free local JS MP3 encoding (avoids Cloud Run 32MB limit & _aistudio-iframe fetch errors)
+  try {
+    return await encodeAudioBlobToMp3Locally(blob, 192);
+  } catch (localErr) {
+    console.warn('Local MP3 encoding fallback to server:', localErr);
+  }
+
+  // 2. Fallback to server FFmpeg with size guard + XHR transport bypass
+  const uploadBlob =
+    blob.size > 12 * 1024 * 1024
+      ? await compressWavForUpload(blob, 22050, 12 * 1024 * 1024)
+      : blob;
+  const uploadName = buildCleanAudioFilename(filename, 'wav');
+
+  const res = await postFormDataForArrayBuffer('/api/convert-mp3', () => {
+    const formData = new FormData();
+    formData.append('file', uploadBlob, uploadName);
+    formData.append('filename', filename);
+    return formData;
+  });
+
+  if (!res.ok || !res.buffer || res.buffer.byteLength === 0) {
+    throw new Error('Conversion MP3 impossible. Vérifiez votre connexion et réessayez.');
+  }
+  return new Blob([res.buffer], { type: 'audio/mpeg' });
+}
+
+export async function transcodeAudioBlobToM4a(blob: Blob, filename: string): Promise<Blob> {
+  const uploadBlob =
+    blob.size > 14 * 1024 * 1024
+      ? await compressWavForUpload(blob, 22050, 14 * 1024 * 1024)
+      : blob;
+  const uploadName = buildCleanAudioFilename(filename, 'wav');
+
+  const res = await postFormDataForArrayBuffer('/api/convert-m4a', () => {
+    const formData = new FormData();
+    formData.append('file', uploadBlob, uploadName);
+    formData.append('filename', buildCleanAudioFilename(filename, 'm4a'));
+    return formData;
+  });
+
+  if (!res.ok) {
+    let errDetail = 'Conversion M4A (AAC) impossible sur le serveur.';
+    try {
+      const txt = new TextDecoder().decode(res.buffer);
+      if (txt && !txt.trim().startsWith('<')) {
+        const parsed = JSON.parse(txt);
+        if (parsed?.error) errDetail = parsed.error;
+      }
+    } catch {
+      // ignore parse fallback
+    }
+    throw new Error(errDetail);
+  }
+  if (!res.buffer || res.buffer.byteLength === 0) {
+    throw new Error('Fichier M4A généré vide.');
+  }
+  return new Blob([res.buffer], { type: 'audio/mp4' });
+}
+
 /**
  * Relays client Blob through /api/prepare-download so browsers receive real HTTP
  * Content-Type + Content-Disposition headers, and on Mobile/Android APK opens
@@ -214,47 +620,55 @@ export async function triggerSafeDownload(
   filename: string,
   options?: { convertToMp3?: boolean }
 ): Promise<void> {
-  const safeName = (filename || 'VoxArt_Export.wav').replace(/[\\/:*?"<>|\r\n]+/g, '_').trim() || 'VoxArt_Export.wav';
+  let safeName = (filename || 'VoxArt_Export.wav').replace(/[\\/:*?"<>|\r\n]+/g, '_').trim() || 'VoxArt_Export.wav';
   let mime = inferMimeFromFilename(safeName, blob.type);
   let finalBlob = blob.type === mime ? blob : new Blob([blob], { type: mime });
   let relayUrl: string | null = null;
 
-  try {
-    const formData = new FormData();
-    formData.append('file', finalBlob, safeName);
-    formData.append('filename', safeName);
-    formData.append('mimeType', mime);
-    if (options?.convertToMp3) {
-      formData.append('convertToMp3', 'true');
+  // Convert WAV/audio to genuine 192 kbps stereo MP3 first so both mobile Share Sheet
+  // and local WebView/APK downloads receive true MP3 bytes (never WAV bytes renamed .mp3).
+  if (options?.convertToMp3) {
+    if (!safeName.toLowerCase().endsWith('.mp3')) {
+      safeName = buildCleanAudioFilename(safeName, 'mp3');
     }
+    finalBlob = await transcodeAudioBlobToMp3(finalBlob, safeName);
+    mime = 'audio/mpeg';
+  }
 
-    const res = await fetch('/api/prepare-download', {
-      method: 'POST',
-      body: formData,
-    });
+  try {
+    getAndroidBlobDownloader()?.setPendingDownloadInfo?.(
+      safeName,
+      sanitizeNativeMimeType(safeName, mime)
+    );
+  } catch {
+    // ignore optional method
+  }
 
-    if (res.ok) {
-      const raw = await res.text();
-      if (raw && !raw.trim().startsWith('<')) {
-        const parsed = JSON.parse(raw);
-        if (parsed?.url) {
-          relayUrl = parsed.url;
-          // If server transcoded WAV -> real MP3 and we're on mobile/APK, hydrate the MP3 blob
-          // so Android native Share Sheet shares genuine MP3 bytes.
-          if (options?.convertToMp3 && isMobileOrStandaloneEnvironment()) {
-            try {
-              const mp3Data = await readSourceUrlToArrayBuffer(parsed.url);
-              mime = 'audio/mpeg';
-              finalBlob = new Blob([mp3Data.buffer], { type: 'audio/mpeg' });
-            } catch {
-              // Keep existing blob fallback
-            }
+  // Only relay through server when NOT inside an isolated Android APK WebView
+  // (DownloadManager on APK frequently strips Cloud Run session cookies -> <uuid>.bin)
+  const inAndroidApk = isAndroidApkEnvironment();
+  if (!inAndroidApk && finalBlob.size > 0 && finalBlob.size <= 18 * 1024 * 1024) {
+    try {
+      const relayRes = await postFormDataForArrayBuffer('/api/prepare-download', () => {
+        const formData = new FormData();
+        formData.append('file', finalBlob, safeName);
+        formData.append('filename', safeName);
+        formData.append('mimeType', mime);
+        return formData;
+      });
+
+      if (relayRes.ok && relayRes.buffer.byteLength > 0) {
+        const raw = new TextDecoder().decode(relayRes.buffer);
+        if (raw && !raw.trim().startsWith('<')) {
+          const parsed = JSON.parse(raw);
+          if (parsed?.url) {
+            relayUrl = parsed.url;
           }
         }
       }
+    } catch (err) {
+      console.warn('Relay download fallback to local blob URL:', err);
     }
-  } catch (err) {
-    console.warn('Relay download fallback to local blob URL:', err);
   }
 
   if (isMobileOrStandaloneEnvironment()) {
@@ -281,6 +695,72 @@ export async function triggerSafeDownload(
   a.click();
   document.body.removeChild(a);
   setTimeout(() => URL.revokeObjectURL(url), 15000);
+}
+
+/**
+ * Converts a local audio Blob into a real 192 kbps MP3 file without triggering download.
+ */
+export async function convertAudioBlobToMp3(
+  sourceBlob: Blob,
+  rawName: string
+): Promise<{ blob: Blob; filename: string }> {
+  const mp3Name = buildCleanAudioFilename(rawName, 'mp3');
+  const mp3Blob = await transcodeAudioBlobToMp3(sourceBlob, mp3Name);
+  return { blob: mp3Blob, filename: mp3Name };
+}
+
+export async function convertAudioDataUrlToMp3(
+  sourceUrl: string,
+  rawName: string
+): Promise<{ blob: Blob; filename: string }> {
+  const { buffer, mimeType } = await readSourceUrlToArrayBuffer(sourceUrl);
+  const sourceBlob = new Blob([buffer], { type: mimeType || 'audio/wav' });
+  return convertAudioBlobToMp3(sourceBlob, rawName);
+}
+
+/**
+ * Converts a local audio Blob into a real 192 kbps MP3 file and triggers download/mobile save.
+ */
+export async function exportAudioBlobAsMp3(sourceBlob: Blob, rawName: string): Promise<void> {
+  const { blob, filename } = await convertAudioBlobToMp3(sourceBlob, rawName);
+  await triggerSafeDownload(blob, filename);
+}
+
+export async function exportAudioDataAsMp3(sourceUrl: string, rawName: string): Promise<void> {
+  const { blob, filename } = await convertAudioDataUrlToMp3(sourceUrl, rawName);
+  await triggerSafeDownload(blob, filename);
+}
+
+/**
+ * Converts a local audio Blob into a high-quality 192 kbps M4A (AAC-LC) file
+ * optimized for native iOS & Android playback with ~7x smaller file size than WAV.
+ */
+export async function convertAudioBlobToM4a(
+  sourceBlob: Blob,
+  rawName: string
+): Promise<{ blob: Blob; filename: string }> {
+  const m4aName = buildCleanAudioFilename(rawName, 'm4a');
+  const m4aBlob = await transcodeAudioBlobToM4a(sourceBlob, m4aName);
+  return { blob: m4aBlob, filename: m4aName };
+}
+
+export async function convertAudioDataUrlToM4a(
+  sourceUrl: string,
+  rawName: string
+): Promise<{ blob: Blob; filename: string }> {
+  const { buffer, mimeType } = await readSourceUrlToArrayBuffer(sourceUrl);
+  const wavOrRawBlob = await normalizeAudioBufferToWavOrSourceBlob(buffer, mimeType);
+  return convertAudioBlobToM4a(wavOrRawBlob, rawName);
+}
+
+export async function exportAudioBlobAsM4a(sourceBlob: Blob, rawName: string): Promise<void> {
+  const { blob, filename } = await convertAudioBlobToM4a(sourceBlob, rawName);
+  await triggerSafeDownload(blob, filename);
+}
+
+export async function exportAudioDataAsM4a(sourceUrl: string, rawName: string): Promise<void> {
+  const { blob, filename } = await convertAudioDataUrlToM4a(sourceUrl, rawName);
+  await triggerSafeDownload(blob, filename);
 }
 
 export function triggerBlobDownload(blob: Blob, filename: string): void {
@@ -390,6 +870,33 @@ export async function triggerUrlSourceDownload(
   await triggerSafeDownload(blob, filename, options);
 }
 
+async function normalizeAudioBufferToWavOrSourceBlob(
+  arrayBuffer: ArrayBuffer,
+  mimeType?: string
+): Promise<Blob> {
+  const headerBytes = new Uint8Array(arrayBuffer.slice(0, 12));
+  if (hasRiffWaveHeader(headerBytes)) {
+    return new Blob([arrayBuffer], { type: 'audio/wav' });
+  }
+
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) {
+    return new Blob([arrayBuffer], { type: mimeType || 'audio/wav' });
+  }
+
+  const audioCtx = new AudioCtx();
+  try {
+    const decodedBuffer = await audioCtx.decodeAudioData(arrayBuffer.slice(0));
+    return audioBufferToWavBlob(decodedBuffer);
+  } catch {
+    return new Blob([arrayBuffer], { type: mimeType || 'audio/wav' });
+  } finally {
+    audioCtx.close().catch(() => {});
+  }
+}
+
 /**
  * Converts a local Blob to a clean 16-bit PCM WAV file (if not already RIFF/WAVE)
  * and downloads it directly without doing any fetch(blob:...) round-trip.
@@ -397,30 +904,8 @@ export async function triggerUrlSourceDownload(
 export async function exportAudioBlobAsWav(sourceBlob: Blob, rawName: string): Promise<void> {
   const downloadName = buildCleanWavFilename(rawName);
   const arrayBuffer = await sourceBlob.arrayBuffer();
-  const headerBytes = new Uint8Array(arrayBuffer.slice(0, 12));
-
-  if (hasRiffWaveHeader(headerBytes)) {
-    const wavBlob = new Blob([arrayBuffer], { type: 'audio/wav' });
-    await triggerSafeDownload(wavBlob, downloadName);
-    return;
-  }
-
-  const AudioCtx =
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  if (!AudioCtx) {
-    await triggerSafeDownload(new Blob([arrayBuffer], { type: 'audio/wav' }), downloadName);
-    return;
-  }
-
-  const audioCtx = new AudioCtx();
-  try {
-    const decodedBuffer = await audioCtx.decodeAudioData(arrayBuffer.slice(0));
-    const wavBlob = audioBufferToWavBlob(decodedBuffer);
-    await triggerSafeDownload(wavBlob, downloadName);
-  } finally {
-    audioCtx.close().catch(() => {});
-  }
+  const wavBlob = await normalizeAudioBufferToWavOrSourceBlob(arrayBuffer, sourceBlob.type || 'audio/wav');
+  await triggerSafeDownload(wavBlob, downloadName);
 }
 
 /**

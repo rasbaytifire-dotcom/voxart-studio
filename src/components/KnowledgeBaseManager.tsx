@@ -8,8 +8,8 @@ import {
   BookOpen, Upload, Trash2, RefreshCw, Sparkles, FileText, 
   CheckCircle2, AlertCircle, Search, Database, Cpu, Layers 
 } from 'lucide-react';
-import { db, ensureAuth } from '../firebase';
-import { collection, addDoc, getDocs, deleteDoc, doc, query, orderBy } from 'firebase/firestore';
+import { db, ensureAuth, isCloudOnline } from '../firebase';
+import { collection, addDoc, getDocs, deleteDoc, doc, query } from 'firebase/firestore';
 import { cosineSimilarity } from '../utils/vector';
 import { apiAuthStore, authFetch, safeJsonResponse } from '../services/apiAuth';
 
@@ -43,6 +43,9 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
   const fetchKnowledgeChunks = async () => {
     setIsLoading(true);
     try {
+      if (!isCloudOnline()) {
+        throw new Error('offline');
+      }
       await ensureAuth();
       const q = query(collection(db, 'knowledge_chunks'));
       const snapshot = await getDocs(q);

@@ -1,5 +1,5 @@
 import { doc, getDoc, setDoc } from 'firebase/firestore';
-import { auth, db, ensureAuth } from '../firebase';
+import { auth, db, ensureAuth, isCloudOnline } from '../firebase';
 
 export type ArtworkCategory = 'visuel' | 'son' | 'video';
 
@@ -201,13 +201,21 @@ export async function syncPortfolioToCloud(
   artworks: PortfolioArtwork[],
   customWritings: PortfolioWriting[]
 ) {
+  if (!isCloudOnline()) return;
   const path = `${FIRESTORE_COLLECTION}/${FIRESTORE_DOC_ID}`;
   try {
     await ensureAuth();
+    const compactArtworks = artworks.slice(0, 20).map((art) => ({
+      ...art,
+      imageUrl:
+        art.imageUrl && art.imageUrl.length > 120_000
+          ? ''
+          : art.imageUrl,
+    }));
     await setDoc(
       doc(db, FIRESTORE_COLLECTION, FIRESTORE_DOC_ID),
       {
-        artworks: artworks.slice(0, 20),
+        artworks: compactArtworks,
         customWritings: customWritings.slice(0, 30),
         updatedAt: Date.now(),
       },
@@ -222,6 +230,7 @@ export async function fetchPortfolioFromCloud(): Promise<{
   artworks?: PortfolioArtwork[];
   customWritings?: PortfolioWriting[];
 } | null> {
+  if (!isCloudOnline()) return null;
   const path = `${FIRESTORE_COLLECTION}/${FIRESTORE_DOC_ID}`;
   try {
     await ensureAuth();

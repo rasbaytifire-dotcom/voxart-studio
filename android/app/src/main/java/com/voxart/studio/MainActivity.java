@@ -136,28 +136,42 @@ public class MainActivity extends AppCompatActivity {
         webView.setDownloadListener(new DownloadListener() {
             @Override
             public void onDownloadStart(String url, String userAgent, String contentDisposition, String mimetype, long contentLength) {
+                String resolvedMime = cleanBaseMime(mimetype);
+                String pendingName = BlobDownloadInterface.consumePendingFileName();
+                String guessedName = pendingName != null && !pendingName.isEmpty()
+                        ? pendingName
+                        : ensureNonBinFileName(URLUtil.guessFileName(url, contentDisposition, resolvedMime), resolvedMime);
+
                 if (url.startsWith("blob:") || url.startsWith("data:")) {
-                    String fileName = URLUtil.guessFileName(url, contentDisposition, mimetype);
-                    String safeName = fileName.replace("'", "");
-                    String safeMime = (mimetype != null ? mimetype : "application/octet-stream").replace("'", "");
+                    String safeName = guessedName.replace("'", "").replace("\"", "");
+                    String safeMime = resolvedMime.replace("'", "").replace("\"", "");
+                    if (url.startsWith("data:")) {
+                        BlobDownloadInterface.saveDataUrlStatic(MainActivity.this, url, safeName, safeMime);
+                        return;
+                    }
                     String js = "(function(){" +
                             "fetch('" + url + "').then(function(r){return r.blob();}).then(function(b){" +
                             "var rd=new FileReader();rd.onloadend=function(){" +
-                            "AndroidBlobDownloader.saveBase64(rd.result,'" + safeName + "','" + safeMime + "');" +
+                            "if(window.AndroidBlobDownloader){AndroidBlobDownloader.saveBase64(rd.result,'" + safeName + "','" + safeMime + "');}" +
                             "};rd.readAsDataURL(b);});})();";
                     webView.evaluateJavascript(js, null);
                 } else {
                     try {
                         DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
-                        req.setMimeType(mimetype);
+                        if (!"application/octet-stream".equals(resolvedMime)) {
+                            req.setMimeType(resolvedMime);
+                        }
                         req.addRequestHeader("User-Agent", userAgent);
-                        String fileName = URLUtil.guessFileName(url, contentDisposition, mimetype);
+                        String cookies = CookieManager.getInstance().getCookie(url);
+                        if (cookies != null && !cookies.isEmpty()) {
+                            req.addRequestHeader("Cookie", cookies);
+                        }
                         req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-                        req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
+                        req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "VoxArt/" + guessedName);
                         DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
                         if (dm != null) {
                             dm.enqueue(req);
-                            Toast.makeText(MainActivity.this, "Téléchargement démarré : " + fileName, Toast.LENGTH_SHORT).show();
+                            Toast.makeText(MainActivity.this, "Téléchargement démarré : " + guessedName, Toast.LENGTH_SHORT).show();
                         }
                     } catch (Exception e) {
                         Toast.makeText(MainActivity.this, "Erreur de téléchargement", Toast.LENGTH_SHORT).show();
@@ -167,11 +181,127 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
+    private static String cleanBaseMime(String mimeType) {
+        if (mimeType == null || mimeType.trim().isEmpty()) {
+            return "application/octet-stream";
+        }
+        int semi = mimeType.indexOf(';');
+        String base = (semi >= 0 ? mimeType.substring(0, semi) : mimeType).trim().toLowerCase();
+        return base.isEmpty() ? "application/octet-stream" : base;
+    }
+
+    private static String extensionFromMime(String mimeType) {
+        String base = cleanBaseMime(mimeType);
+        if ("audio/mpeg".equals(base) || "audio/mp3".equals(base)) return ".mp3";
+        if ("audio/mp4".equals(base) || "audio/aac".equals(base) || "audio/x-m4a".equals(base)) return ".m4a";
+        if ("audio/wav".equals(base) || "audio/x-wav".equals(base) || "audio/wave".equals(base)) return ".wav";
+        if ("audio/ogg".equals(base)) return ".ogg";
+        if ("video/mp4".equals(base)) return ".mp4";
+        if ("video/webm".equals(base)) return ".webm";
+        if ("application/zip".equals(base)) return ".zip";
+        if ("application/json".equals(base)) return ".json";
+        if ("application/x-subrip".equals(base)) return ".srt";
+        if ("text/vtt".equals(base)) return ".vtt";
+        if ("text/plain".equals(base)) return ".txt";
+        if ("image/png".equals(base)) return ".png";
+        if ("image/jpeg".equals(base)) return ".jpg";
+        return "";
+    }
+
+    private static String mimeFromExtension(String fileName, String fallbackMime) {
+        String lower = fileName != null ? fileName.toLowerCase() : "";
+        if (lower.endsWith(".mp3")) return "audio/mpeg";
+        if (lower.endsWith(".m4a")) return "audio/mp4";
+        if (lower.endsWith(".wav")) return "audio/wav";
+        if (lower.endsWith(".ogg")) return "audio/ogg";
+        if (lower.endsWith(".mp4")) return "video/mp4";
+        if (lower.endsWith(".webm")) return "video/webm";
+        if (lower.endsWith(".zip")) return "application/zip";
+        if (lower.endsWith(".json")) return "application/json";
+        if (lower.endsWith(".srt")) return "application/x-subrip";
+        if (lower.endsWith(".vtt")) return "text/vtt";
+        if (lower.endsWith(".txt")) return "text/plain";
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        return cleanBaseMime(fallbackMime);
+    }
+
+    private static String ensureNonBinFileName(String rawName, String mimeType) {
+        String safe = (rawName == null ? "" : rawName).replaceAll("[\\\\/:*?\"<>|\\r\\n]+", "_").trim();
+        if (safe.isEmpty() || "downloadfile.bin".equalsIgnoreCase(safe) || safe.toLowerCase().endsWith(".bin")) {
+            String ext = extensionFromMime(mimeType);
+            if (ext.isEmpty()) ext = ".mp3";
+            String base = safe.replaceFirst("(?i)\\.bin$", "").trim();
+            if (base.isEmpty() || "downloadfile".equalsIgnoreCase(base)) {
+                base = "VoxArt_" + System.currentTimeMillis();
+            }
+            return base + ext;
+        }
+        return safe;
+    }
+
     public static class BlobDownloadInterface {
         private final Context context;
+        private static String pendingFileName = null;
+        private static long pendingTimestamp = 0L;
+        private final java.util.Map<String, File> activeChunks = new java.util.concurrent.ConcurrentHashMap<>();
+        private final java.util.Map<String, String> activeNames = new java.util.concurrent.ConcurrentHashMap<>();
+        private final java.util.Map<String, String> activeMimes = new java.util.concurrent.ConcurrentHashMap<>();
 
         BlobDownloadInterface(Context context) {
             this.context = context;
+        }
+
+        static String consumePendingFileName() {
+            if (pendingFileName != null && (System.currentTimeMillis() - pendingTimestamp) < 15000L) {
+                String res = pendingFileName;
+                pendingFileName = null;
+                return res;
+            }
+            return null;
+        }
+
+        @JavascriptInterface
+        public void setPendingDownloadInfo(String fileName, String mimeType) {
+            pendingFileName = ensureNonBinFileName(fileName, mimeType);
+            pendingTimestamp = System.currentTimeMillis();
+        }
+
+        static void saveDataUrlStatic(Context context, String dataUrl, String fileName, String mimeType) {
+            new BlobDownloadInterface(context).saveBase64(dataUrl, fileName, mimeType);
+        }
+
+        private void writeBytesToDownloads(byte[] bytes, String fileName, String mimeType) throws Exception {
+            String cleanMime = mimeFromExtension(fileName, mimeType);
+            String finalName = ensureNonBinFileName(fileName, cleanMime);
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Downloads.DISPLAY_NAME, finalName);
+                values.put(MediaStore.Downloads.MIME_TYPE, cleanMime);
+                values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/VoxArt");
+                Uri uri = context.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (uri != null) {
+                    try (OutputStream os = context.getContentResolver().openOutputStream(uri)) {
+                        if (os != null) {
+                            os.write(bytes);
+                        }
+                    }
+                }
+            } else {
+                File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "VoxArt");
+                if (!dir.exists()) {
+                    dir.mkdirs();
+                }
+                File outFile = new File(dir, finalName);
+                try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                    fos.write(bytes);
+                }
+            }
+
+            ((Activity) context).runOnUiThread(() ->
+                    Toast.makeText(context, "Enregistré dans Téléchargements/VoxArt : " + finalName, Toast.LENGTH_LONG).show()
+            );
         }
 
         @JavascriptInterface
@@ -183,38 +313,95 @@ public class MainActivity extends AppCompatActivity {
                     cleanBase64 = base64Data.substring(commaIdx + 1);
                 }
                 byte[] bytes = Base64.decode(cleanBase64, Base64.DEFAULT);
+                writeBytesToDownloads(bytes, fileName, mimeType);
+            } catch (Exception e) {
+                ((Activity) context).runOnUiThread(() ->
+                        Toast.makeText(context, "Impossible d'enregistrer le fichier", Toast.LENGTH_SHORT).show()
+                );
+            }
+        }
 
+        @JavascriptInterface
+        public boolean beginChunkedSave(String transferId, String fileName, String mimeType) {
+            try {
+                String cleanMime = mimeFromExtension(fileName, mimeType);
+                String finalName = ensureNonBinFileName(fileName, cleanMime);
+                File tmp = new File(context.getCacheDir(), "dl_" + transferId.replaceAll("[^a-zA-Z0-9_-]", "_") + ".tmp");
+                if (tmp.exists()) {
+                    tmp.delete();
+                }
+                activeChunks.put(transferId, tmp);
+                activeNames.put(transferId, finalName);
+                activeMimes.put(transferId, cleanMime);
+                return true;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean appendChunkedSave(String transferId, String base64Chunk) {
+            File tmp = activeChunks.get(transferId);
+            if (tmp == null) return false;
+            try {
+                byte[] chunkBytes = Base64.decode(base64Chunk, Base64.DEFAULT);
+                try (FileOutputStream fos = new FileOutputStream(tmp, true)) {
+                    fos.write(chunkBytes);
+                }
+                return true;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean finishChunkedSave(String transferId) {
+            File tmp = activeChunks.remove(transferId);
+            String finalName = activeNames.remove(transferId);
+            String cleanMime = activeMimes.remove(transferId);
+            if (tmp == null || !tmp.exists()) return false;
+            try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     ContentValues values = new ContentValues();
-                    values.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
-                    values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
+                    values.put(MediaStore.Downloads.DISPLAY_NAME, finalName != null ? finalName : "VoxArt_Export.mp4");
+                    values.put(MediaStore.Downloads.MIME_TYPE, cleanMime != null ? cleanMime : "application/octet-stream");
                     values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/VoxArt");
                     Uri uri = context.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
                     if (uri != null) {
-                        try (OutputStream os = context.getContentResolver().openOutputStream(uri)) {
-                            if (os != null) {
-                                os.write(bytes);
+                        try (OutputStream os = context.getContentResolver().openOutputStream(uri);
+                             java.io.FileInputStream fis = new java.io.FileInputStream(tmp)) {
+                            byte[] buf = new byte[65536];
+                            int read;
+                            while ((read = fis.read(buf)) != -1) {
+                                if (os != null) os.write(buf, 0, read);
                             }
                         }
                     }
                 } else {
                     File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "VoxArt");
-                    if (!dir.exists()) {
-                        dir.mkdirs();
-                    }
-                    File outFile = new File(dir, fileName);
-                    try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                        fos.write(bytes);
+                    if (!dir.exists()) dir.mkdirs();
+                    File outFile = new File(dir, finalName != null ? finalName : "VoxArt_Export.mp4");
+                    try (FileOutputStream fos = new FileOutputStream(outFile);
+                         java.io.FileInputStream fis = new java.io.FileInputStream(tmp)) {
+                        byte[] buf = new byte[65536];
+                        int read;
+                        while ((read = fis.read(buf)) != -1) {
+                            fos.write(buf, 0, read);
+                        }
                     }
                 }
-
+                tmp.delete();
+                final String shownName = finalName != null ? finalName : "fichier";
                 ((Activity) context).runOnUiThread(() ->
-                        Toast.makeText(context, "Enregistré dans Téléchargements/VoxArt : " + fileName, Toast.LENGTH_LONG).show()
+                        Toast.makeText(context, "Enregistré dans Téléchargements/VoxArt : " + shownName, Toast.LENGTH_LONG).show()
                 );
+                return true;
             } catch (Exception e) {
+                tmp.delete();
                 ((Activity) context).runOnUiThread(() ->
-                        Toast.makeText(context, "Impossible d'enregistrer le fichier", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "Erreur d'enregistrement vidéo", Toast.LENGTH_SHORT).show()
                 );
+                return false;
             }
         }
     }

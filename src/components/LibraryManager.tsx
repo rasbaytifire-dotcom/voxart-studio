@@ -12,7 +12,17 @@ import {
 } from 'lucide-react';
 import JSZip from 'jszip';
 import { copyTextToClipboard } from '../utils/clipboard';
-import { exportAudioDataAsWav, triggerSafeDownload } from '../utils/audioExport';
+import {
+  LibraryExportAudioFormat,
+  convertAudioDataUrlToM4a,
+  convertAudioDataUrlToMp3,
+  exportAudioDataAsM4a,
+  exportAudioDataAsMp3,
+  exportAudioDataAsWav,
+  getCleanAudioFilename,
+  triggerSafeDownload,
+} from '../utils/audioExport';
+import { LibraryExportDialogTarget, LibraryExportModal } from './LibraryExportModal';
 
 export interface SavedAudioItem {
   id: number;
@@ -52,7 +62,15 @@ interface LibraryManagerProps {
   onPlayAudio: (data: string) => void;
   onUseScriptInStudio: (content: string) => void;
   onSetActiveBackingTrack: (track: { url: string; title: string }) => void;
-  onExportZip: (projName: string, projData: ProjectData) => void;
+  onExportZip: (
+    projName: string,
+    projData: ProjectData,
+    options?: {
+      exportFormat?: LibraryExportAudioFormat;
+      convertWavToM4a?: boolean;
+      onProgress?: (msg: string) => void;
+    }
+  ) => Promise<void> | void;
   onExportJson: (projName: string, projData: ProjectData) => void;
   onImportJson: (e: React.ChangeEvent<HTMLInputElement>) => void;
   setStudioComposition?: (comp: any) => void;
@@ -128,6 +146,7 @@ export const LibraryManager: React.FC<LibraryManagerProps> = ({
   const [targetDestinationFolder, setTargetDestinationFolder] = useState<string>('');
 
   const [copiedScriptId, setCopiedScriptId] = useState<string | number | null>(null);
+  const [exportDialogTarget, setExportDialogTarget] = useState<LibraryExportDialogTarget | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const saveCustomFolders = (folders: string[]) => {
@@ -513,48 +532,115 @@ export const LibraryManager: React.FC<LibraryManagerProps> = ({
     );
   };
 
-  // Export entire folder as ZIP
-  const handleExportFolderAsZip = async (folderPath: string) => {
-    try {
-      const norm = normalizePath(folderPath) || 'Bibliotheque';
-      const zip = new JSZip();
-      let hasFiles = false;
+  // Export entire folder as ZIP (with optional automatic WAV -> M4A AAC conversion)
+  const handleExportFolderAsZip = (folderPath: string) => {
+    const norm = normalizePath(folderPath) || 'Bibliotheque';
+    const matchedProjects: Array<[string, ProjectData]> = [];
+    let audioCount = 0;
+    let textCount = 0;
+    let estimatedWavBytes = 0;
 
-      Object.entries(library).forEach(([projName, pData]) => {
-        const pFolder = normalizePath(pData.folderPath || '');
-        const isInside = norm === 'Bibliotheque' || pFolder === norm || pFolder.startsWith(`${norm}/`);
+    Object.entries(library).forEach(([projName, pData]) => {
+      const pFolder = normalizePath(pData.folderPath || '');
+      const isInside = norm === 'Bibliotheque' || pFolder === norm || pFolder.startsWith(`${norm}/`);
+      if (isInside) {
+        matchedProjects.push([projName, pData]);
+        audioCount += pData.audios?.length || 0;
+        textCount += pData.texts?.length || 0;
+        (pData.audios || []).forEach((a) => {
+          const commaIdx = (a.data || '').indexOf(',');
+          if (commaIdx !== -1) {
+            estimatedWavBytes += Math.round(((a.data.length - commaIdx - 1) * 3) / 4);
+          }
+        });
+      }
+    });
 
-        if (isInside) {
-          hasFiles = true;
+    if (matchedProjects.length === 0) {
+      showToast("Aucun fichier à exporter dans ce dossier.", "info");
+      return;
+    }
+
+    setExportDialogTarget({
+      kind: 'folder_zip',
+      title: `Dossier « ${norm} »`,
+      folderLabel: norm,
+      projectCount: matchedProjects.length,
+      audioCount,
+      textCount,
+      estimatedWavBytes,
+      onExecute: async ({ exportFormat, convertWavToM4a, onProgress }) => {
+        const zip = new JSZip();
+        let processedAudio = 0;
+
+        for (const [projName, pData] of matchedProjects) {
+          const pFolder = normalizePath(pData.folderPath || '');
           const relativeFolder = pFolder.replace(norm, '').replace(/^\/+/, '');
           const projDir = zip.folder(relativeFolder ? `${relativeFolder}/${projName}` : projName) || zip;
+          const usedNames = new Set<string>();
 
-          pData.audios?.forEach(audio => {
+          const makeUnique = (candidate: string) => {
+            if (!usedNames.has(candidate)) {
+              usedNames.add(candidate);
+              return candidate;
+            }
+            const dot = candidate.lastIndexOf('.');
+            const base = dot > 0 ? candidate.slice(0, dot) : candidate;
+            const ext = dot > 0 ? candidate.slice(dot) : '';
+            let counter = 2;
+            while (usedNames.has(`${base} (${counter})${ext}`)) counter++;
+            const unique = `${base} (${counter})${ext}`;
+            usedNames.add(unique);
+            return unique;
+          };
+
+          for (const audio of pData.audios || []) {
+            processedAudio++;
+            if (exportFormat === 'mp3') {
+              onProgress(`Encodage MP3 (${processedAudio}/${audioCount}) : ${audio.name}...`);
+              try {
+                const { blob, filename } = await convertAudioDataUrlToMp3(audio.data, audio.name);
+                projDir.file(makeUnique(filename), blob);
+                continue;
+              } catch (convErr) {
+                console.warn(`Fallback WAV dans archive pour "${audio.name}":`, convErr);
+              }
+            } else if (exportFormat === 'm4a' || convertWavToM4a) {
+              onProgress(`Conversion M4A (${processedAudio}/${audioCount}) : ${audio.name}...`);
+              try {
+                const { blob, filename } = await convertAudioDataUrlToM4a(audio.data, audio.name);
+                projDir.file(makeUnique(filename), blob);
+                continue;
+              } catch (convErr) {
+                console.warn(`Fallback WAV dans archive pour "${audio.name}":`, convErr);
+              }
+            }
             const base64Content = audio.data.split(',')[1] || audio.data;
-            projDir.file(`${audio.name}.wav`, base64Content, { base64: true });
-          });
+            projDir.file(makeUnique(getCleanAudioFilename(audio.name, 'wav')), base64Content, {
+              base64: true,
+            });
+          }
 
-          pData.texts?.forEach(txt => {
+          (pData.texts || []).forEach((txt) => {
             projDir.file(`${txt.name}.txt`, txt.content);
             const srt = generateSRT(txt.content);
             projDir.file(`${txt.name.replace('_script', '')}.srt`, srt);
           });
         }
-      });
 
-      if (!hasFiles) {
-        showToast("Aucun fichier à exporter dans ce dossier.", "info");
-        return;
-      }
-
-      showToast("Génération de l'archive ZIP du dossier...", "info");
-      const content = await zip.generateAsync({ type: 'blob' });
-      await triggerSafeDownload(content, `${norm.replace(/[^a-z0-9_-]/gi, '_')}_archive_complete.zip`);
-      showToast("Archive ZIP téléchargée !", "success");
-    } catch (e) {
-      console.error(e);
-      showToast("Erreur lors de l'export ZIP du dossier.", "error");
-    }
+        onProgress("Compression de l'archive ZIP...");
+        const content = await zip.generateAsync({ type: 'blob' });
+        await triggerSafeDownload(content, `${norm.replace(/[^a-z0-9_-]/gi, '_')}_archive_complete.zip`);
+        showToast(
+          exportFormat === 'mp3'
+            ? "Archive ZIP téléchargée avec audios MP3 universels !"
+            : exportFormat === 'm4a' || convertWavToM4a
+              ? "Archive ZIP téléchargée avec audios M4A (AAC) !"
+              : "Archive ZIP téléchargée !",
+          "success"
+        );
+      },
+    });
   };
 
   return (
@@ -1116,6 +1202,25 @@ export const LibraryManager: React.FC<LibraryManagerProps> = ({
           </div>
         </div>
       )}
+      <LibraryExportModal
+        target={exportDialogTarget}
+        onClose={() => setExportDialogTarget(null)}
+        onExportSingleAudio={async ({ audioData, audioName, exportFormat, convertWavToM4a, onProgress }) => {
+          if (exportFormat === 'mp3') {
+            onProgress(`Encodage MP3 de « ${audioName} » (192 kbps universel)...`);
+            await exportAudioDataAsMp3(audioData, audioName);
+            showToast(`Audio « ${audioName} » exporté en .MP3 universel !`, "success");
+          } else if (exportFormat === 'm4a' || convertWavToM4a) {
+            onProgress(`Conversion de « ${audioName} » en M4A (AAC 192 kbps)...`);
+            await exportAudioDataAsM4a(audioData, audioName);
+            showToast(`Audio « ${audioName} » exporté en M4A (AAC) !`, "success");
+          } else {
+            onProgress(`Préparation du fichier WAV « ${audioName} »...`);
+            await exportAudioDataAsWav(audioData, audioName);
+            showToast(`Audio « ${audioName} » exporté en WAV !`, "success");
+          }
+        }}
+      />
     </div>
   );
 
@@ -1248,9 +1353,25 @@ export const LibraryManager: React.FC<LibraryManagerProps> = ({
 
             {/* Export ZIP */}
             <button
-              onClick={() => onExportZip(proj, pData)}
+              onClick={() => {
+                const estimatedWavBytes = (pData.audios || []).reduce((acc, a) => {
+                  const idx = (a.data || '').indexOf(',');
+                  return idx === -1 ? acc : acc + Math.round(((a.data.length - idx - 1) * 3) / 4);
+                }, 0);
+                setExportDialogTarget({
+                  kind: 'project_zip',
+                  title: `Projet « ${proj} »`,
+                  projectName: proj,
+                  audioCount: pData.audios?.length || 0,
+                  textCount: pData.texts?.length || 0,
+                  estimatedWavBytes,
+                  onExecute: async ({ exportFormat, convertWavToM4a, onProgress }) => {
+                    await onExportZip(proj, pData, { exportFormat, convertWavToM4a, onProgress });
+                  },
+                });
+              }}
               className="px-2.5 py-1 rounded bg-[#89b4fa] text-[#11111b] text-xs font-bold hover:bg-[#b4befe] flex items-center gap-1 shadow-sm"
-              title="Télécharger l'archive ZIP complète"
+              title="Exporter l'archive ZIP complète (M4A / WAV)"
             >
               <Package className="w-3.5 h-3.5" />
               <span>ZIP</span>
@@ -1349,19 +1470,20 @@ export const LibraryManager: React.FC<LibraryManagerProps> = ({
 
                       <button
                         type="button"
-                        onClick={async () => {
-                          try {
-                            await exportAudioDataAsWav(item.data, item.name);
-                            showToast(`Audio "${item.name}" exporté en WAV !`, "success");
-                          } catch {
-                            showToast("Erreur lors de l'export WAV.", "error");
-                          }
-                        }}
+                        onClick={() =>
+                          setExportDialogTarget({
+                            kind: 'audio',
+                            title: `${proj} · Audio`,
+                            audioName: item.name,
+                            audioData: item.data,
+                            projectName: proj,
+                          })
+                        }
                         className="px-2 py-0.5 rounded bg-[#313244] hover:bg-[#45475a] text-[#a6e3a1] text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
-                        title="Exporter en WAV"
+                        title="Options d'export (M4A AAC / WAV)"
                       >
                         <Download className="w-3 h-3" />
-                        <span>Exporter WAV</span>
+                        <span>Exporter</span>
                       </button>
 
                       <button
