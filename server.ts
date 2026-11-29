@@ -1559,6 +1559,39 @@ RÈGLES SRT STRICTES :
     return `/api/download/${dlId}/${encodeURIComponent(cleanedName)}`;
   }
 
+  function buildServerFfmpegMetadataOptions(reqBody: any, fallbackFilename: string): string[] {
+    let parsed: any = {};
+    try {
+      if (typeof reqBody?.metadata === 'string' && reqBody.metadata.trim()) {
+        parsed = JSON.parse(reqBody.metadata);
+      }
+    } catch {
+      parsed = {};
+    }
+    const cleanBase = String(fallbackFilename || 'VoxArt_Audio')
+      .replace(/\.(wav|mp3|ogg|webm|m4a|aac|bin)$/i, '')
+      .replace(/[_]+/g, ' ')
+      .trim() || 'VoxArt Audio';
+    const sanitizeMeta = (val: unknown, fallback: string) =>
+      String(val || fallback).replace(/[\r\n]+/g, ' ').trim() || fallback;
+
+    const title = sanitizeMeta(parsed.title, cleanBase);
+    const artist = sanitizeMeta(parsed.artist, 'VoxArt Studio');
+    const album = sanitizeMeta(parsed.album, 'VoxArt Studio');
+    const genre = sanitizeMeta(parsed.genre, 'Voix Off & Studio');
+    const comment = sanitizeMeta(parsed.comment, '#VoxArt');
+    const year = sanitizeMeta(parsed.year, String(new Date().getFullYear()));
+
+    return [
+      '-metadata', `title=${title}`,
+      '-metadata', `artist=${artist}`,
+      '-metadata', `album=${album}`,
+      '-metadata', `genre=${genre}`,
+      '-metadata', `comment=${comment}`,
+      '-metadata', `date=${year}`,
+    ];
+  }
+
   app.post("/api/convert-mp3", videoExportUpload.single('file'), async (req, res) => {
     const fs = (await import('fs')).default;
     const path = (await import('path')).default;
@@ -1574,6 +1607,8 @@ RÈGLES SRT STRICTES :
     const ext = path.extname(file.originalname || '').toLowerCase() || '.wav';
     const inPath = path.join(os.tmpdir(), `mp3-in-${tid}${ext}`);
     const outPath = path.join(os.tmpdir(), `mp3-out-${tid}.mp3`);
+    const rawName = String(req.body?.filename || 'VoxArt_Audio.mp3').replace(/[\\/:*?"<>|\r\n]+/g, '_');
+    const metaOpts = buildServerFfmpegMetadataOptions(req.body, rawName);
 
     try {
       fs.writeFileSync(inPath, file.buffer);
@@ -1584,13 +1619,13 @@ RÈGLES SRT STRICTES :
           .audioBitrate('192k')
           .audioFrequency(44100)
           .audioChannels(2)
+          .outputOptions(['-id3v2_version', '3', '-write_id3v1', '1', ...metaOpts])
           .toFormat('mp3')
           .on('end', () => resolve())
           .on('error', (err) => reject(err))
           .save(outPath);
       });
       const mp3Buffer = fs.readFileSync(outPath);
-      const rawName = String(req.body?.filename || 'VoxArt_Audio.mp3').replace(/[\\/:*?"<>|\r\n]+/g, '_');
       const finalName = rawName.toLowerCase().endsWith('.mp3') ? rawName : `${rawName}.mp3`;
       res.setHeader('Content-Type', 'audio/mpeg');
       res.setHeader('Content-Length', String(mp3Buffer.length));
@@ -1629,6 +1664,8 @@ RÈGLES SRT STRICTES :
     const tid = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const inPath = path.join(os.tmpdir(), `m4a-in-${tid}${ext}`);
     const outPath = path.join(os.tmpdir(), `m4a-out-${tid}.m4a`);
+    const rawName = String(req.body?.filename || 'VoxArt_Audio.m4a').replace(/[\\/:*?"<>|\r\n]+/g, '_');
+    const metaOpts = buildServerFfmpegMetadataOptions(req.body, rawName);
 
     try {
       fs.writeFileSync(inPath, file.buffer);
@@ -1642,6 +1679,7 @@ RÈGLES SRT STRICTES :
             '-ar 44100',
             '-ac 2',
             '-movflags +faststart',
+            ...metaOpts,
           ])
           .toFormat('ipod')
           .on('end', () => resolve())
@@ -1649,7 +1687,6 @@ RÈGLES SRT STRICTES :
           .save(outPath);
       });
       const m4aBuffer = fs.readFileSync(outPath);
-      const rawName = String(req.body?.filename || 'VoxArt_Audio.m4a').replace(/[\\/:*?"<>|\r\n]+/g, '_');
       const baseWithoutExt = rawName.replace(/\.(wav|mp3|ogg|webm|m4a|aac|bin)$/i, '');
       const finalName = `${baseWithoutExt || 'VoxArt_Audio'}.m4a`;
       res.setHeader('Content-Type', 'audio/mp4');

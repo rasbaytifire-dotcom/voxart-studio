@@ -4,7 +4,7 @@ import {
   Play, Pause, Music, Video, FileText, Check, Copy, Edit2,
   Subtitles, Eye, ArrowRight, Sparkles, Volume2, Clock, Film,
   Sliders, CheckCircle2, Wand2, Square, ArrowLeft, Plus, Save, Folder,
-  AlertCircle
+  AlertCircle, Image as ImageIcon, Smartphone, Monitor, Square as SquareIcon
 } from 'lucide-react';
 import JSZip from 'jszip';
 import { authFetch, apiAuthStore, safeJsonResponse } from '../services/apiAuth';
@@ -15,6 +15,7 @@ import {
 import { cleanTextForSpeech } from '../utils/textCleaner';
 import {
   audioBufferToWavBlob,
+  compressWavForUpload,
   presentReadyDownload,
   readSourceUrlToArrayBuffer,
   triggerSafeDownload,
@@ -53,6 +54,7 @@ export interface TranscriptionStudioProps {
     name: string,
     data: string
   ) => void;
+  onCreateProject?: (projectName: string) => void;
   onBackToProject?: () => void;
 }
 
@@ -111,6 +113,205 @@ function blobToDataUrl(blob: Blob): Promise<string> {
     reader.onerror = () => reject(new Error('Impossible de convertir le fichier'));
     reader.readAsDataURL(blob);
   });
+}
+
+function dataUrlToBlob(dataUrl: string): Blob {
+  const parts = dataUrl.split(',');
+  const header = parts[0] || 'data:image/png;base64';
+  const mimeMatch = header.match(/data:([^;]+)/);
+  const mime = mimeMatch ? mimeMatch[1] : 'image/png';
+  const binary = atob(parts[1] || '');
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mime });
+}
+
+function generateCoverArtworkDataUrl(
+  title: string,
+  prompt: string,
+  width = 720,
+  height = 1280
+): string {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return '';
+
+  const seed = (title + prompt + 'ridialart').split('').reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+  const palettes = [
+    ['#0f172a', '#312e81', '#f59e0b'],
+    ['#1c0f04', '#7c2d12', '#fbbf24'],
+    ['#11111b', '#1e1b4b', '#38bdf8'],
+    ['#090d16', '#3b0764', '#f472b6'],
+  ];
+  const [c1, c2, c3] = palettes[seed % palettes.length];
+
+  const grad = ctx.createLinearGradient(0, 0, canvas.width, canvas.height);
+  grad.addColorStop(0, c1);
+  grad.addColorStop(0.55, c2);
+  grad.addColorStop(1, '#09090b');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  for (let i = 0; i < 6; i++) {
+    const x = ((seed * (i + 3) * 137) % Math.max(200, width - 160)) + 80;
+    const y = ((seed * (i + 5) * 89) % Math.max(200, height - 160)) + 80;
+    const r = 140 + ((seed + i * 47) % 190);
+    const orb = ctx.createRadialGradient(x, y, 8, x, y, r);
+    orb.addColorStop(0, i % 2 === 0 ? `${c3}55` : '#89b4fa44');
+    orb.addColorStop(1, 'transparent');
+    ctx.fillStyle = orb;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.strokeStyle = `${c3}30`;
+  ctx.lineWidth = 2;
+  for (let ring = 1; ring <= 6; ring++) {
+    ctx.beginPath();
+    ctx.arc(canvas.width / 2, canvas.height / 2, ring * Math.min(width, height) * 0.085, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  return canvas.toDataURL('image/png');
+}
+
+function drawImageCover(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement,
+  canvasW: number,
+  canvasH: number,
+  zoom = 1
+) {
+  const imgRatio = (img.naturalWidth || img.width || 1) / (img.naturalHeight || img.height || 1);
+  const canvasRatio = canvasW / canvasH;
+  let drawW = canvasW;
+  let drawH = canvasH;
+  if (imgRatio > canvasRatio) {
+    drawH = canvasH * zoom;
+    drawW = drawH * imgRatio;
+  } else {
+    drawW = canvasW * zoom;
+    drawH = drawW / imgRatio;
+  }
+  const dx = (canvasW - drawW) / 2;
+  const dy = (canvasH - drawH) / 2;
+  ctx.drawImage(img, dx, dy, drawW, drawH);
+}
+
+function wrapCanvasLines(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number
+): string[] {
+  const words = (text || '').trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [];
+  const lines: string[] = [];
+  let current = '';
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (ctx.measureText(candidate).width > maxWidth && current) {
+      lines.push(current);
+      current = word;
+    } else {
+      current = candidate;
+    }
+  }
+  if (current) lines.push(current);
+  return lines;
+}
+
+async function mixAudioStemsToWavBlob(
+  stems: Array<{ blob: Blob; volume: number; delaySec?: number; loop?: boolean }>,
+  minDurationSec = 3
+): Promise<{ wavBlob: Blob; durationSec: number }> {
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) {
+    throw new Error('AudioContext non supporté sur cet appareil.');
+  }
+
+  const decodeCtx = new AudioCtx();
+  try {
+    const decodedStems: Array<{
+      buffer: AudioBuffer;
+      volume: number;
+      delaySec: number;
+      loop: boolean;
+    }> = [];
+
+    for (const stem of stems) {
+      if (!stem.blob || stem.volume <= 0) continue;
+      const ab = await stem.blob.arrayBuffer();
+      const decoded = await decodeCtx.decodeAudioData(ab.slice(0));
+      decodedStems.push({
+        buffer: decoded,
+        volume: stem.volume,
+        delaySec: Math.max(0, stem.delaySec || 0),
+        loop: Boolean(stem.loop),
+      });
+    }
+
+    if (decodedStems.length === 0) {
+      throw new Error('Aucune piste audio active avec un volume supérieur à 0%.');
+    }
+
+    const nonLoopEnd = decodedStems
+      .filter((s) => !s.loop)
+      .reduce((max, s) => Math.max(max, s.delaySec + s.buffer.duration), 0);
+    const fallbackMusicEnd = decodedStems.reduce(
+      (max, s) => Math.max(max, s.delaySec + s.buffer.duration),
+      0
+    );
+    const totalDur = Math.max(
+      2,
+      minDurationSec,
+      nonLoopEnd > 0 ? nonLoopEnd : fallbackMusicEnd
+    );
+
+    const sampleRate = totalDur > 180 ? 22050 : 44100;
+    const totalFrames = Math.max(1, Math.ceil(totalDur * sampleRate));
+    const offline = new OfflineAudioContext(2, totalFrames, sampleRate);
+
+    const compressor = offline.createDynamicsCompressor();
+    compressor.threshold.setValueAtTime(-2, 0);
+    compressor.knee.setValueAtTime(6, 0);
+    compressor.ratio.setValueAtTime(4, 0);
+    compressor.attack.setValueAtTime(0.005, 0);
+    compressor.release.setValueAtTime(0.15, 0);
+    compressor.connect(offline.destination);
+
+    for (const stem of decodedStems) {
+      const src = offline.createBufferSource();
+      src.buffer = stem.buffer;
+      src.loop = stem.loop;
+      const gain = offline.createGain();
+      gain.gain.setValueAtTime(Math.max(0, Math.min(2, stem.volume)), 0);
+      if (stem.loop && totalDur > 0.6) {
+        gain.gain.setValueAtTime(Math.max(0, Math.min(2, stem.volume)), Math.max(0, totalDur - 0.5));
+        gain.gain.linearRampToValueAtTime(0, totalDur);
+      }
+      src.connect(gain);
+      gain.connect(compressor);
+      src.start(stem.delaySec);
+      if (stem.loop) {
+        src.stop(totalDur);
+      }
+    }
+
+    const rendered = await offline.startRendering();
+    return {
+      wavBlob: audioBufferToWavBlob(rendered),
+      durationSec: rendered.duration || totalDur,
+    };
+  } finally {
+    decodeCtx.close().catch(() => {});
+  }
 }
 
 async function measureAudioBlobDuration(blob: Blob): Promise<number> {
@@ -177,6 +378,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   customVoices = [],
   launchContext,
   onSaveAssetToProject,
+  onCreateProject,
   onBackToProject,
 }) => {
   const projectNames = useMemo(() => (library ? Object.keys(library) : []), [library]);
@@ -184,6 +386,8 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   const [activeProjectName, setActiveProjectName] = useState<string>(
     () => launchContext?.projectName || projectNames[0] || ''
   );
+  const [showInlineNewProject, setShowInlineNewProject] = useState<boolean>(false);
+  const [inlineNewProjectName, setInlineNewProjectName] = useState<string>('');
 
   const [file, setFile] = useState<File | null>(null);
   const [fileUrl, setFileUrl] = useState<string | null>(null);
@@ -252,11 +456,21 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   const [isPreparingMusic, setIsPreparingMusic] = useState<boolean>(false);
   const [customMusicName, setCustomMusicName] = useState<string | null>(null);
 
+  // Cover Visual / Artwork & Output Aspect Ratio State (for Audio + Voiceover + Image + Subtitles Video)
+  const [coverImageUrl, setCoverImageUrl] = useState<string | null>(null);
+  const [coverImageBlob, setCoverImageBlob] = useState<Blob | null>(null);
+  const [coverImageLabel, setCoverImageLabel] = useState<string | null>(null);
+  const [coverImagePrompt, setCoverImagePrompt] = useState<string>('');
+  const [isGeneratingCoverImage, setIsGeneratingCoverImage] = useState<boolean>(false);
+  const [videoAspectFormat, setVideoAspectFormat] = useState<'9:16' | '16:9' | '1:1'>('9:16');
+
   const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null);
   const voiceoverAudioRef = useRef<HTMLAudioElement | null>(null);
   const musicAudioRef = useRef<HTMLAudioElement | null>(null);
   const customMusicInputRef = useRef<HTMLInputElement | null>(null);
   const voiceoverFileInputRef = useRef<HTMLInputElement | null>(null);
+  const coverImageInputRef = useRef<HTMLInputElement | null>(null);
+  const standaloneRafRef = useRef<number | null>(null);
   const voiceoverSectionRef = useRef<HTMLDivElement | null>(null);
   const subtitlesSectionRef = useRef<HTMLDivElement | null>(null);
 
@@ -360,11 +574,12 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
     }
   }, [rawText, voiceoverDuration]);
 
-  // Cleanup mic resources on unmount
+  // Cleanup mic & preview animation resources on unmount
   useEffect(() => {
     return () => {
       if (micTimerRef.current) window.clearInterval(micTimerRef.current);
       if (micAnimFrameRef.current) cancelAnimationFrame(micAnimFrameRef.current);
+      if (standaloneRafRef.current) cancelAnimationFrame(standaloneRafRef.current);
       if (micStreamRef.current) {
         micStreamRef.current.getTracks().forEach((t) => t.stop());
       }
@@ -680,12 +895,41 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
     ).join('\n');
   };
 
+  const ensureTargetProjectName = (): string => {
+    if (activeProjectName && activeProjectName.trim()) {
+      return activeProjectName.trim();
+    }
+    const defaultProj = projectNames[0] || 'Doublage_Video';
+    onCreateProject?.(defaultProj);
+    setActiveProjectName(defaultProj);
+    return defaultProj;
+  };
+
+  const handleConfirmInlineNewProject = () => {
+    const trimmed = inlineNewProjectName.trim();
+    if (!trimmed) {
+      addToast('Saisissez un nom pour le nouveau projet.', 'info');
+      return;
+    }
+    onCreateProject?.(trimmed);
+    setActiveProjectName(trimmed);
+    setInlineNewProjectName('');
+    setShowInlineNewProject(false);
+    addToast(`Projet « ${trimmed} » créé et sélectionné !`, 'success');
+  };
+
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
       const f = e.target.files[0];
       setFile(f);
       const isVid = f.type.startsWith('video/') || /\.(mp4|webm|mov|mkv|avi|m4v)$/i.test(f.name);
       setIsVideo(isVid);
+      // When importing an audio track (e.g. instrumental/song), keep its mix level audible by default
+      if (!isVid && originalAudioVolume <= 0.25) {
+        setOriginalAudioVolume(0.9);
+      } else if (isVid && originalAudioVolume >= 0.85) {
+        setOriginalAudioVolume(0.15);
+      }
 
       if (fileUrl) URL.revokeObjectURL(fileUrl);
       if (exportedVideoUrl) URL.revokeObjectURL(exportedVideoUrl);
@@ -697,6 +941,78 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       setExportedVideoUrl(null);
       setExportedVideoBlob(null);
       addToast(`Fichier ${isVid ? 'vidéo' : 'audio'} prêt pour le montage`, 'info');
+    }
+  };
+
+  const handleLoadProjectAudioAsSource = async (audItem: { id: number; name: string; data: string }) => {
+    try {
+      const { buffer, mimeType } = await readSourceUrlToArrayBuffer(audItem.data);
+      const mime = mimeType || 'audio/wav';
+      const blob = new Blob([buffer], { type: mime });
+      const ext = mime.includes('mpeg') || mime.includes('mp3') ? '.mp3' : mime.includes('mp4') || mime.includes('m4a') ? '.m4a' : '.wav';
+      const loadedFile = new File([blob], `${audItem.name}${ext}`, { type: mime });
+      setFile(loadedFile);
+      setIsVideo(false);
+      if (originalAudioVolume <= 0.25) {
+        setOriginalAudioVolume(0.9);
+      }
+      if (fileUrl) URL.revokeObjectURL(fileUrl);
+      setFileUrl(URL.createObjectURL(loadedFile));
+      setCurrentTime(0);
+      setIsPlaying(false);
+      setExportedVideoUrl(null);
+      setExportedVideoBlob(null);
+      addToast(`Morceau "${audItem.name}" chargé comme piste source !`, 'success');
+    } catch {
+      addToast('Impossible de charger cet audio du projet.', 'error');
+    }
+  };
+
+  const handleUploadCoverImage = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const imgFile = e.target.files?.[0];
+    if (!imgFile) return;
+    if (!imgFile.type.startsWith('image/')) {
+      addToast('Veuillez sélectionner une image valide (.jpg, .png, .webp).', 'error');
+      e.target.value = '';
+      return;
+    }
+    if (coverImageUrl?.startsWith('blob:')) URL.revokeObjectURL(coverImageUrl);
+    const nextUrl = URL.createObjectURL(imgFile);
+    setCoverImageUrl(nextUrl);
+    setCoverImageBlob(imgFile);
+    setCoverImageLabel(imgFile.name);
+    if (exportedVideoUrl) {
+      URL.revokeObjectURL(exportedVideoUrl);
+      setExportedVideoUrl(null);
+      setExportedVideoBlob(null);
+    }
+    addToast(`Image "${imgFile.name}" chargée pour la vidéo !`, 'success');
+    e.target.value = '';
+  };
+
+  const handleGenerateCoverArtwork = () => {
+    setIsGeneratingCoverImage(true);
+    try {
+      const w = videoAspectFormat === '9:16' ? 720 : videoAspectFormat === '1:1' ? 1080 : 1280;
+      const h = videoAspectFormat === '9:16' ? 1280 : videoAspectFormat === '1:1' ? 1080 : 720;
+      const titleSeed = file?.name?.replace(/\.[^/.]+$/, '') || activeProjectName || 'VoxArt';
+      const promptSeed = coverImagePrompt.trim() || rawText.slice(0, 120) || 'RidiaLArt Studio';
+      const dataUrl = generateCoverArtworkDataUrl(titleSeed, promptSeed, w, h);
+      const blob = dataUrlToBlob(dataUrl);
+      if (coverImageUrl?.startsWith('blob:')) URL.revokeObjectURL(coverImageUrl);
+      setCoverImageUrl(dataUrl);
+      setCoverImageBlob(blob);
+      setCoverImageLabel(`Visuel RidiaLArt (${videoAspectFormat})`);
+      if (exportedVideoUrl) {
+        URL.revokeObjectURL(exportedVideoUrl);
+        setExportedVideoUrl(null);
+        setExportedVideoBlob(null);
+      }
+      addToast(`Visuel artistique généré (${videoAspectFormat}) !`, 'success');
+    } catch {
+      addToast('Erreur lors de la génération du visuel.', 'error');
+    } finally {
+      setIsGeneratingCoverImage(false);
     }
   };
 
@@ -1232,24 +1548,25 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   };
 
   const handleSaveVoiceoverToProject = async () => {
-    if (!voiceoverAudioBlob || !onSaveAssetToProject || !activeProjectName) {
-      addToast('Sélectionnez un projet cible et enregistrez/générez une voix off d’abord.', 'info');
+    if (!voiceoverAudioBlob || !onSaveAssetToProject) {
+      addToast('Enregistrez, importez ou générez une voix off d’abord.', 'info');
       return;
     }
     try {
+      const targetProject = ensureTargetProjectName();
       const dataUrl = await blobToDataUrl(voiceoverAudioBlob);
       const safeLabel = (voiceoverLabel || `VoixOff_${new Date().toISOString().slice(11, 19).replace(/:/g, '-')}`)
         .replace(/\.[^/.]+$/, '');
-      onSaveAssetToProject(activeProjectName, 'audios', safeLabel, dataUrl);
-      addToast(`Voix off "${safeLabel}" sauvegardée dans le projet "${activeProjectName}" !`, 'success');
+      onSaveAssetToProject(targetProject, 'audios', safeLabel, dataUrl);
+      addToast(`Voix off "${safeLabel}" sauvegardée dans le projet "${targetProject}" !`, 'success');
     } catch {
       addToast('Erreur lors de la sauvegarde de la voix off dans le projet.', 'error');
     }
   };
 
   const handleSaveSubtitlesToProject = () => {
-    if (!onSaveAssetToProject || !activeProjectName) {
-      addToast('Sélectionnez un projet cible pour sauvegarder les sous-titres.', 'info');
+    if (!onSaveAssetToProject) {
+      addToast('Sauvegarde projet indisponible.', 'error');
       return;
     }
     const srt = getCombinedSRTString();
@@ -1257,35 +1574,88 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       addToast('Aucun sous-titre généré à sauvegarder.', 'info');
       return;
     }
-    const baseName = (file?.name || 'Sous_titres').replace(/\.[^/.]+$/, '');
+    const targetProject = ensureTargetProjectName();
+    const baseName = (file?.name || voiceoverLabel || targetProject || 'Sous_titres').replace(/\.[^/.]+$/, '');
     const itemName = `${baseName}_sous_titres.srt`;
-    onSaveAssetToProject(activeProjectName, 'texts', itemName, srt);
-    addToast(`Sous-titres "${itemName}" enregistrés dans "${activeProjectName}" !`, 'success');
+    onSaveAssetToProject(targetProject, 'texts', itemName, srt);
+    addToast(`Sous-titres "${itemName}" enregistrés dans "${targetProject}" !`, 'success');
   };
 
   const handleSaveExportedVideoToProject = async () => {
-    if (!exportedVideoBlob || !onSaveAssetToProject || !activeProjectName) return;
+    if (!exportedVideoBlob || !onSaveAssetToProject) return;
     if (exportedVideoBlob.size > 25 * 1024 * 1024) {
       addToast('Vidéo supérieure à 25 Mo : utilisez le téléchargement MP4 direct.', 'info');
       return;
     }
     try {
+      const targetProject = ensureTargetProjectName();
       const dataUrl = await blobToDataUrl(exportedVideoBlob);
-      const baseName = (file?.name || 'Video_VoxArt').replace(/\.[^/.]+$/, '');
-      onSaveAssetToProject(activeProjectName, 'videos', `${baseName}_montage`, dataUrl);
-      addToast(`Vidéo finale sauvegardée dans le projet "${activeProjectName}" !`, 'success');
+      const baseName = (file?.name || voiceoverLabel || targetProject || 'Video_VoxArt').replace(/\.[^/.]+$/, '');
+      onSaveAssetToProject(targetProject, 'videos', `${baseName}_montage`, dataUrl);
+      addToast(`Vidéo finale sauvegardée dans le projet "${targetProject}" !`, 'success');
     } catch {
       addToast('Erreur lors de la sauvegarde vidéo dans le projet.', 'error');
     }
   };
 
-  const togglePlay = () => {
-    if (!mediaRef.current) return;
-    if (mediaRef.current.paused) {
-      mediaRef.current.play();
-    } else {
-      mediaRef.current.pause();
+  const stopStandalonePlayback = () => {
+    if (standaloneRafRef.current) {
+      cancelAnimationFrame(standaloneRafRef.current);
+      standaloneRafRef.current = null;
     }
+    if (voiceoverAudioRef.current) voiceoverAudioRef.current.pause();
+    if (musicAudioRef.current) musicAudioRef.current.pause();
+    setIsPlaying(false);
+  };
+
+  const togglePlay = () => {
+    if (mediaRef.current && fileUrl) {
+      if (mediaRef.current.paused) {
+        mediaRef.current.volume = Math.max(0, Math.min(1, originalAudioVolume));
+        mediaRef.current.play().catch(() => {});
+      } else {
+        mediaRef.current.pause();
+      }
+      return;
+    }
+
+    // Standalone audio/image preview playback when only voiceover or music is loaded (without primary fileUrl)
+    if (!voiceoverAudioUrl && !musicAudioUrl) {
+      addToast('Importez un morceau audio ou une voix off pour lancer la lecture.', 'info');
+      return;
+    }
+
+    if (isPlaying) {
+      stopStandalonePlayback();
+      return;
+    }
+
+    const lastSegEnd = segments.length > 0 ? segments[segments.length - 1].end : 0;
+    const targetSpan = Math.max(
+      duration || 0,
+      voiceoverDuration > 0 ? voiceDelaySeconds + voiceoverDuration : 0,
+      lastSegEnd,
+      musicAudioRef.current?.duration || 0,
+      5
+    );
+    if (duration <= 0) setDuration(targetSpan);
+
+    setIsPlaying(true);
+    const startClock = performance.now() - currentTime * 1000;
+    syncAuxiliaryTracksToTime(currentTime, true);
+
+    const tick = () => {
+      const nextTime = (performance.now() - startClock) / 1000;
+      if (nextTime >= targetSpan) {
+        setCurrentTime(0);
+        stopStandalonePlayback();
+        return;
+      }
+      setCurrentTime(nextTime);
+      syncAuxiliaryTracksToTime(nextTime, true);
+      standaloneRafRef.current = requestAnimationFrame(tick);
+    };
+    standaloneRafRef.current = requestAnimationFrame(tick);
   };
 
   const handleUpdateSegment = (idx: number, patch: Partial<Segment>) => {
@@ -1410,55 +1780,242 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
     e.target.value = '';
   };
 
-  // Render & Export final assembled MP4 video with Voiceover + Burned Subtitles + Background Music
+  // Render & Export final assembled MP4 video:
+  // - If primary file is a video -> /api/export-video (dubbing + mix + hardsub)
+  // - Otherwise -> Audio Track + Voiceover + Music + Generated/Imported Image + Burned Subtitles -> /api/compile-slam-video
   const handleExportEditedVideo = async () => {
-    if (!file || !isVideo) {
-      addToast("Veuillez sélectionner un fichier vidéo d'abord.", 'error');
+    const hasCustomMusic = Boolean(musicAudioBlob && selectedMusicId !== '__NONE__');
+    const hasAnyAudioOrVideo = Boolean((file && fileUrl) || voiceoverAudioBlob || hasCustomMusic);
+
+    if (!hasAnyAudioOrVideo) {
+      addToast("Importez un morceau audio, une vidéo ou une voix off pour créer votre vidéo.", 'error');
       return;
     }
 
+    // Ensure subtitles exist if user entered script text without generating SRT yet
+    let exportSegments = segments;
+    if (exportSegments.length === 0 && rawText.trim()) {
+      const { segments: autoSegs } = buildVoiceSynchronizedSRT(
+        rawText,
+        voiceoverDuration || duration || 0,
+        voiceDelaySeconds
+      );
+      if (autoSegs.length > 0) {
+        exportSegments = autoSegs;
+        setSegments(autoSegs);
+      }
+    }
+
     setIsExportingVideo(true);
-    setExportProgressMsg('Assemblage vidéo, voix off, musique & sous-titres...');
+    setExportProgressMsg(
+      isVideo
+        ? 'Assemblage vidéo, voix off, musique & sous-titres...'
+        : 'Mixage du morceau, de la voix off et préparation visuelle...'
+    );
 
     try {
-      const srtString = getCombinedSRTString();
-      const formData = new FormData();
-      formData.append('video', file);
+      const srtString = exportSegments
+        .map(
+          (seg, idx) =>
+            `${idx + 1}\n${secondsToSRT(seg.start)} --> ${secondsToSRT(seg.end)}\n${seg.text}\n`
+        )
+        .join('\n');
 
+      if (file && isVideo) {
+        const formData = new FormData();
+        formData.append('video', file);
+
+        if (voiceoverAudioBlob) {
+          const ext = voiceoverAudioBlob.type.includes('wav')
+            ? 'wav'
+            : voiceoverAudioBlob.type.includes('webm')
+              ? 'webm'
+              : voiceoverAudioBlob.type.includes('ogg')
+                ? 'ogg'
+                : 'mp3';
+          formData.append('voice', voiceoverAudioBlob, `voiceover.${ext}`);
+          formData.append('voiceDelaySeconds', voiceDelaySeconds.toString());
+        }
+
+        if (hasCustomMusic && musicAudioBlob) {
+          const mExt = musicAudioBlob.type.includes('mp3') || musicAudioBlob.type.includes('mpeg') ? 'mp3' : 'wav';
+          formData.append('music', musicAudioBlob, `music.${mExt}`);
+          formData.append('musicVolume', musicVolume.toString());
+        }
+
+        const baseName = file.name.replace(/\.[^/.]+$/, '');
+        const downloadName = `${baseName}_voxart_subtitled.mp4`;
+        formData.append('outputFilename', downloadName);
+        formData.append('srtContent', srtString);
+        formData.append('burnSubtitles', burnSubtitlesInExport ? 'true' : 'false');
+        formData.append('originalAudioVolume', originalAudioVolume.toString());
+        formData.append('voiceVolume', voiceVolume.toString());
+        formData.append('subtitleStyle', subtitleStyle);
+        formData.append('subtitlePosition', subtitlePosition);
+        formData.append('subtitleFontSize', subtitleFontSize.toString());
+
+        const response = await authFetch('/api/export-video', {
+          method: 'POST',
+          body: formData
+        });
+
+        if (!response.ok) {
+          const errJson = await safeJsonResponse<any>(response, "de l'assemblage vidéo").catch((e) => ({ error: e?.message }));
+          throw new Error(errJson.error || "Erreur lors de l'assemblage de la vidéo");
+        }
+
+        const rawBuffer = await response.arrayBuffer();
+        const blob = new Blob([rawBuffer], { type: 'video/mp4' });
+        if (exportedVideoUrl) URL.revokeObjectURL(exportedVideoUrl);
+        const outputUrl = URL.createObjectURL(blob);
+        setExportedVideoUrl(outputUrl);
+        setExportedVideoBlob(blob);
+
+        const historyEntry: HistoryItem = {
+          id: Date.now().toString(),
+          name: downloadName,
+          type: 'video',
+          transcription: rawText || exportSegments.map((s) => s.text).join(' '),
+          srtContent: srtString,
+          date: new Date().toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+        };
+        setHistory((prev) => [historyEntry, ...prev]);
+
+        const serverDownloadUrl = response.headers.get('X-Download-Url');
+        await presentReadyDownload(blob, downloadName, serverDownloadUrl);
+        addToast('Vidéo MP4 (H.264/AAC) prête à enregistrer sur votre appareil !', 'success');
+        return;
+      }
+
+      // NON-VIDEO FLOW: Audio Track + Voiceover + Music + Imported/Generated Image + Burned Subtitles -> MP4
+      const stems: Array<{ blob: Blob; volume: number; delaySec?: number; loop?: boolean }> = [];
+      if (file && !isVideo) {
+        stems.push({
+          blob: file,
+          volume: originalAudioVolume > 0 ? originalAudioVolume : 0.01,
+          delaySec: 0,
+          loop: false,
+        });
+      }
       if (voiceoverAudioBlob) {
-        const ext = voiceoverAudioBlob.type.includes('wav')
-          ? 'wav'
-          : voiceoverAudioBlob.type.includes('webm')
-            ? 'webm'
-            : voiceoverAudioBlob.type.includes('ogg')
-              ? 'ogg'
-              : 'mp3';
-        formData.append('voice', voiceoverAudioBlob, `voiceover.${ext}`);
-        formData.append('voiceDelaySeconds', voiceDelaySeconds.toString());
+        stems.push({
+          blob: voiceoverAudioBlob,
+          volume: voiceVolume > 0 ? voiceVolume : 0.01,
+          delaySec: voiceDelaySeconds,
+          loop: false,
+        });
+      }
+      if (hasCustomMusic && musicAudioBlob) {
+        stems.push({
+          blob: musicAudioBlob,
+          volume: musicVolume > 0 ? musicVolume : 0.25,
+          delaySec: 0,
+          loop: stems.length > 0,
+        });
       }
 
-      if (musicAudioBlob && selectedMusicId !== '__NONE__') {
-        const mExt = musicAudioBlob.type.includes('mp3') || musicAudioBlob.type.includes('mpeg') ? 'mp3' : 'wav';
-        formData.append('music', musicAudioBlob, `music.${mExt}`);
-        formData.append('musicVolume', musicVolume.toString());
+      if (stems.length === 0) {
+        throw new Error('Ajoutez au moins un morceau audio ou une voix off.');
       }
 
-      formData.append('srtContent', srtString);
-      formData.append('burnSubtitles', burnSubtitlesInExport ? 'true' : 'false');
-      formData.append('originalAudioVolume', originalAudioVolume.toString());
-      formData.append('voiceVolume', voiceVolume.toString());
-      formData.append('subtitleStyle', subtitleStyle);
+      const lastSegEnd = exportSegments.length > 0 ? exportSegments[exportSegments.length - 1].end : 0;
+      const minDur = Math.max(duration || 0, voiceoverDuration > 0 ? voiceDelaySeconds + voiceoverDuration : 0, lastSegEnd, 3);
+      const { wavBlob: mixedWavBlob, durationSec: totalAudioDur } = await mixAudioStemsToWavBlob(stems, minDur);
+
+      setExportProgressMsg('Préparation du visuel & compression audio...');
+      const uploadAudioBlob = await compressWavForUpload(mixedWavBlob, 22050);
+
+      const width = videoAspectFormat === '9:16' ? 720 : videoAspectFormat === '1:1' ? 1080 : 1280;
+      const height = videoAspectFormat === '9:16' ? 1280 : videoAspectFormat === '1:1' ? 1080 : 720;
+      const isVertical = videoAspectFormat === '9:16';
+
+      const activeImgSrc =
+        coverImageUrl ||
+        generateCoverArtworkDataUrl(
+          file?.name?.replace(/\.[^/.]+$/, '') || activeProjectName || 'VoxArt',
+          coverImagePrompt.trim() || rawText.slice(0, 120) || 'RidiaLArt',
+          width,
+          height
+        );
+
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Canvas 2D indisponible.');
+
+      const bgImg = await new Promise<HTMLImageElement | null>((resolve) => {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => resolve(img);
+        img.onerror = () => resolve(null);
+        img.src = activeImgSrc;
+      });
+
+      if (bgImg) {
+        drawImageCover(ctx, bgImg, width, height, 1.0);
+        // Subtle scrim so burned subtitles remain readable over any photo
+        ctx.fillStyle = 'rgba(10, 10, 18, 0.24)';
+        ctx.fillRect(0, 0, width, height);
+      } else {
+        const g = ctx.createLinearGradient(0, 0, width, height);
+        g.addColorStop(0, '#1e1b4b');
+        g.addColorStop(0.5, '#181825');
+        g.addColorStop(1, '#09090b');
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, width, height);
+      }
+
+      const fontPx =
+        subtitleFontSize <= 15
+          ? isVertical ? 30 : 32
+          : subtitleFontSize >= 22
+          ? isVertical ? 42 : 46
+          : isVertical ? 36 : 40;
+
+      ctx.font = `bold ${fontPx}px sans-serif`;
+      const maxTextWidth = width - (isVertical ? 100 : 180);
+      const wrappedSegments = burnSubtitlesInExport
+        ? exportSegments.map((seg) => ({
+            start: seg.start,
+            end: seg.end,
+            text: wrapCanvasLines(ctx, seg.text, maxTextWidth).join('\n') || seg.text,
+          }))
+        : [];
+
+      const backdropBlob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.92)
+      );
+
+      const rawBaseName = (file?.name || voiceoverLabel || activeProjectName || 'Creation_VoxArt')
+        .replace(/\.[^/.]+$/, '')
+        .replace(/[\\/:*?"<>|]+/g, '_');
+      const downloadName = `${rawBaseName}_${videoAspectFormat.replace(':', 'x')}_subtitled.mp4`;
+
+      setExportProgressMsg('Encodage vidéo MP4 (H.264/AAC) & sous-titres...');
+      const formData = new FormData();
+      const audioExt = uploadAudioBlob.type.includes('mp3') || uploadAudioBlob.type.includes('mpeg') ? 'mp3' : 'wav';
+      formData.append('audio', uploadAudioBlob, `dubbing-mix.${audioExt}`);
+      if (backdropBlob) {
+        formData.append('image', backdropBlob, 'dubbing-cover.jpg');
+      }
+      formData.append('outputFilename', downloadName);
+      formData.append('width', String(width));
+      formData.append('height', String(height));
+      formData.append('durationSec', String(totalAudioDur));
+      formData.append('subtitleStyle', subtitleStyle === 'classic' ? 'dark_white' : 'gold_slam');
       formData.append('subtitlePosition', subtitlePosition);
-      formData.append('subtitleFontSize', subtitleFontSize.toString());
+      formData.append('subtitleFontPx', String(fontPx));
+      formData.append('segmentsJson', JSON.stringify(wrappedSegments));
 
-      const response = await authFetch('/api/export-video', {
+      const response = await authFetch('/api/compile-slam-video', {
         method: 'POST',
-        body: formData
+        body: formData,
       });
 
       if (!response.ok) {
-        const errJson = await response.json().catch(() => ({}));
-        throw new Error(errJson.error || "Erreur lors de l'assemblage de la vidéo");
+        const errJson = await safeJsonResponse<any>(response, 'de la compilation vidéo').catch((e) => ({ error: e?.message }));
+        throw new Error(errJson.error || 'Échec de la compilation MP4 côté serveur.');
       }
 
       const rawBuffer = await response.arrayBuffer();
@@ -1468,15 +2025,22 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       setExportedVideoUrl(outputUrl);
       setExportedVideoBlob(blob);
 
-      const baseName = file.name.replace(/\.[^/.]+$/, '');
-      const downloadName = `${baseName}_voxart_subtitled.mp4`;
+      const historyEntry: HistoryItem = {
+        id: Date.now().toString(),
+        name: downloadName,
+        type: 'video',
+        transcription: rawText || exportSegments.map((s) => s.text).join(' '),
+        srtContent: srtString,
+        date: new Date().toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+      };
+      setHistory((prev) => [historyEntry, ...prev]);
+
       const serverDownloadUrl = response.headers.get('X-Download-Url');
       await presentReadyDownload(blob, downloadName, serverDownloadUrl);
-
-      addToast('Vidéo MP4 (H.264/AAC) prête à enregistrer sur votre appareil !', 'success');
+      addToast('Vidéo MP4 sous-titrée créée et prête à enregistrer !', 'success');
     } catch (err: any) {
       console.error(err);
-      addToast(err?.message || "Erreur lors de l'export de la vidéo", 'error');
+      addToast(err?.message || "Erreur lors de la création de la vidéo", 'error');
     } finally {
       setIsExportingVideo(false);
       setExportProgressMsg('');
@@ -1547,7 +2111,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
         : 'text-sm sm:text-base';
 
   return (
-    <div className="bg-[#1e1e2e] p-5 sm:p-7 rounded-2xl border border-[#313244] shadow-2xl space-y-6 text-[#cdd6f4]">
+    <div className="space-y-4 text-[#cdd6f4]">
       {/* Éléments audio de pré-écoute cachés */}
       <audio
         ref={voiceoverAudioRef}
@@ -1626,115 +2190,166 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
         )}
       </div>
 
-      {/* BARRE PROJET ACTIF : Charger Vidéo, Script et Audio directement depuis un Projet */}
-      {projectNames.length > 0 && (
-        <div className="p-4 bg-[#181825] rounded-2xl border border-[#89b4fa]/35 space-y-3">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-bold text-[#89b4fa]">
-              <Folder className="w-4 h-4 shrink-0" />
-              <span>Charger les éléments d’un projet</span>
-            </div>
-
-            <select
-              value={activeProjectName}
-              onChange={(e) => setActiveProjectName(e.target.value)}
-              aria-label="Projet actif"
-              className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#11111b] border border-[#45475a] text-xs font-semibold text-[#cdd6f4] focus:outline-none focus:border-[#89b4fa] cursor-pointer"
-            >
-              {projectNames.map((p) => (
-                <option key={p} value={p}>
-                  {p} ({(library?.[p]?.videos?.length || 0)} vid · {(library?.[p]?.audios?.length || 0)} aud · {(library?.[p]?.texts?.length || 0)} txt)
-                </option>
-              ))}
-            </select>
+      {/* BARRE PROJET ACTIF : Charger ou créer un Projet cible */}
+      <div className="p-4 bg-[#181825] rounded-2xl border border-[#89b4fa]/35 space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs font-bold text-[#89b4fa]">
+            <Folder className="w-4 h-4 shrink-0" />
+            <span>Projet cible (Charger & Enregistrer)</span>
           </div>
 
-          {activeProjectData && (
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-              {/* Vidéo du projet */}
-              <div className="bg-[#11111b] p-2.5 rounded-xl border border-[#313244] space-y-1">
-                <span className="text-[11px] font-semibold text-[#f38ba8] flex items-center gap-1.5">
-                  <Film className="w-3.5 h-3.5" />
-                  <span>Vidéo du projet ({projectVideos.length})</span>
-                </span>
-                <select
-                  value=""
-                  disabled={projectVideos.length === 0}
-                  onChange={(e) => {
-                    const v = projectVideos.find((item) => String(item.id) === e.target.value);
-                    if (v) handleLoadProjectVideo(v);
-                  }}
-                  className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#181825] border border-[#313244] text-xs text-[#cdd6f4] disabled:opacity-50 cursor-pointer"
-                >
-                  <option value="">
-                    {projectVideos.length > 0 ? 'Choisir une vidéo du projet...' : 'Aucune vidéo dans ce projet'}
+          <div className="flex items-center gap-2 flex-wrap">
+            {projectNames.length > 0 && (
+              <select
+                value={activeProjectName}
+                onChange={(e) => setActiveProjectName(e.target.value)}
+                aria-label="Projet actif"
+                className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#11111b] border border-[#45475a] text-xs font-semibold text-[#cdd6f4] focus:outline-none focus:border-[#89b4fa] cursor-pointer"
+              >
+                {projectNames.map((p) => (
+                  <option key={p} value={p}>
+                    {p} ({(library?.[p]?.videos?.length || 0)} vid · {(library?.[p]?.audios?.length || 0)} aud · {(library?.[p]?.texts?.length || 0)} txt)
                   </option>
-                  {projectVideos.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {v.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
+                ))}
+              </select>
+            )}
 
-              {/* Script / SRT du projet */}
-              <div className="bg-[#11111b] p-2.5 rounded-xl border border-[#313244] space-y-1">
-                <span className="text-[11px] font-semibold text-[#cba6f7] flex items-center gap-1.5">
-                  <FileText className="w-3.5 h-3.5" />
-                  <span>Script / Sous-titres ({projectTexts.length})</span>
-                </span>
-                <select
-                  value=""
-                  disabled={projectTexts.length === 0}
-                  onChange={(e) => {
-                    const t = projectTexts.find((item) => String(item.id) === e.target.value);
-                    if (t) handleLoadProjectScript(t);
-                  }}
-                  className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#181825] border border-[#313244] text-xs text-[#cdd6f4] disabled:opacity-50 cursor-pointer"
-                >
-                  <option value="">
-                    {projectTexts.length > 0 ? 'Charger un script ou SRT...' : 'Aucun script dans ce projet'}
-                  </option>
-                  {projectTexts.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {/* Audio du projet (Voix off) */}
-              <div className="bg-[#11111b] p-2.5 rounded-xl border border-[#313244] space-y-1">
-                <span className="text-[11px] font-semibold text-[#a6e3a1] flex items-center gap-1.5">
-                  <Music className="w-3.5 h-3.5" />
-                  <span>Voix off du projet ({projectAudios.length})</span>
-                </span>
-                <select
-                  value=""
-                  disabled={projectAudios.length === 0}
-                  onChange={(e) => {
-                    const a = projectAudios.find((item) => String(item.id) === e.target.value);
-                    if (a) {
-                      handleSelectVoiceoverFromLibrary(a.data, a.name);
-                      setVoiceoverSourceTab('library');
-                    }
-                  }}
-                  className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#181825] border border-[#313244] text-xs text-[#cdd6f4] disabled:opacity-50 cursor-pointer"
-                >
-                  <option value="">
-                    {projectAudios.length > 0 ? 'Poser un audio en voix off...' : 'Aucun audio dans ce projet'}
-                  </option>
-                  {projectAudios.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-          )}
+            {onCreateProject && (
+              <button
+                type="button"
+                onClick={() => setShowInlineNewProject((prev) => !prev)}
+                className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#313244] hover:bg-[#45475a] text-[#a6e3a1] text-xs font-bold flex items-center gap-1 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Nouveau projet</span>
+              </button>
+            )}
+          </div>
         </div>
-      )}
+
+        {showInlineNewProject && (
+          <div className="flex items-center gap-2">
+            <input
+              type="text"
+              value={inlineNewProjectName}
+              onChange={(e) => setInlineNewProjectName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleConfirmInlineNewProject();
+                }
+              }}
+              placeholder="Nom du projet (ex: Clip_Slam)..."
+              className="flex-1 min-h-[38px] px-3 py-1.5 rounded-xl bg-[#11111b] border border-[#89b4fa]/45 text-xs text-white focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={handleConfirmInlineNewProject}
+              className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#a6e3a1] text-[#11111b] text-xs font-bold cursor-pointer"
+            >
+              Créer
+            </button>
+          </div>
+        )}
+
+        {activeProjectData && (
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+            {/* Vidéo ou Morceau du projet */}
+            <div className="bg-[#11111b] p-2.5 rounded-xl border border-[#313244] space-y-1">
+              <span className="text-[11px] font-semibold text-[#f38ba8] flex items-center gap-1.5">
+                <Film className="w-3.5 h-3.5" />
+                <span>Vidéo / Morceau du projet ({projectVideos.length + projectAudios.length})</span>
+              </span>
+              <select
+                value=""
+                disabled={projectVideos.length === 0 && projectAudios.length === 0}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val.startsWith('vid:')) {
+                    const v = projectVideos.find((item) => String(item.id) === val.slice(4));
+                    if (v) handleLoadProjectVideo(v);
+                  } else if (val.startsWith('aud:')) {
+                    const a = projectAudios.find((item) => String(item.id) === val.slice(4));
+                    if (a) handleLoadProjectAudioAsSource(a);
+                  }
+                }}
+                className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#181825] border border-[#313244] text-xs text-[#cdd6f4] disabled:opacity-50 cursor-pointer"
+              >
+                <option value="">
+                  {projectVideos.length + projectAudios.length > 0
+                    ? 'Choisir une vidéo ou un morceau...'
+                    : 'Aucun média dans ce projet'}
+                </option>
+                {projectVideos.map((v) => (
+                  <option key={`vid-${v.id}`} value={`vid:${v.id}`}>
+                    🎬 {v.name}
+                  </option>
+                ))}
+                {projectAudios.map((a) => (
+                  <option key={`aud-${a.id}`} value={`aud:${a.id}`}>
+                    🎵 {a.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Script / SRT du projet */}
+            <div className="bg-[#11111b] p-2.5 rounded-xl border border-[#313244] space-y-1">
+              <span className="text-[11px] font-semibold text-[#cba6f7] flex items-center gap-1.5">
+                <FileText className="w-3.5 h-3.5" />
+                <span>Script / Sous-titres ({projectTexts.length})</span>
+              </span>
+              <select
+                value=""
+                disabled={projectTexts.length === 0}
+                onChange={(e) => {
+                  const t = projectTexts.find((item) => String(item.id) === e.target.value);
+                  if (t) handleLoadProjectScript(t);
+                }}
+                className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#181825] border border-[#313244] text-xs text-[#cdd6f4] disabled:opacity-50 cursor-pointer"
+              >
+                <option value="">
+                  {projectTexts.length > 0 ? 'Charger un script ou SRT...' : 'Aucun script dans ce projet'}
+                </option>
+                {projectTexts.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Audio du projet (Voix off) */}
+            <div className="bg-[#11111b] p-2.5 rounded-xl border border-[#313244] space-y-1">
+              <span className="text-[11px] font-semibold text-[#a6e3a1] flex items-center gap-1.5">
+                <Music className="w-3.5 h-3.5" />
+                <span>Voix off du projet ({projectAudios.length})</span>
+              </span>
+              <select
+                value=""
+                disabled={projectAudios.length === 0}
+                onChange={(e) => {
+                  const a = projectAudios.find((item) => String(item.id) === e.target.value);
+                  if (a) {
+                    handleSelectVoiceoverFromLibrary(a.data, a.name);
+                    setVoiceoverSourceTab('library');
+                  }
+                }}
+                className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#181825] border border-[#313244] text-xs text-[#cdd6f4] disabled:opacity-50 cursor-pointer"
+              >
+                <option value="">
+                  {projectAudios.length > 0 ? 'Poser un audio en voix off...' : 'Aucun audio dans ce projet'}
+                </option>
+                {projectAudios.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        )}
+      </div>
 
       {/* 1. Média Source & Génération des Sous-titres */}
       <div className="p-4 bg-[#181825] rounded-2xl border border-[#313244] space-y-3">
@@ -1742,7 +2357,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
           <label className="cursor-pointer flex-1 flex items-center justify-center gap-2.5 p-3.5 rounded-xl bg-[#313244] hover:bg-[#45475a] text-[#89b4fa] text-xs font-bold transition-all border border-[#89b4fa]/30 hover:border-[#89b4fa] shadow-sm group">
             <Upload className="w-4 h-4 shrink-0" />
             <span className="truncate max-w-[260px] sm:max-w-none">
-              {file ? `${isVideo ? 'Vidéo' : 'Audio'} : ${file.name}` : 'Importer une vidéo (.mp4, .mov, .webm) ou un audio'}
+              {file ? `${isVideo ? 'Vidéo' : 'Morceau Audio'} : ${file.name}` : 'Importer un morceau audio (.mp3, .wav, .m4a) ou une vidéo (.mp4)'}
             </span>
             <input
               type="file"
@@ -1766,7 +2381,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
             ) : (
               <>
                 <Subtitles className="w-4 h-4" />
-                <span>Extraire sous-titres de la vidéo</span>
+                <span>{isVideo ? 'Extraire sous-titres vidéo' : 'Extraire paroles / sous-titres'}</span>
               </>
             )}
           </button>
@@ -1776,8 +2391,8 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#313244]/70">
           <div className="text-[11px] text-[#a6adc8] tabular-nums">
             {file
-              ? `Taille : ${(file.size / (1024 * 1024)).toFixed(2)} Mo · ${isVideo ? 'Vidéo' : 'Audio'}`
-              : 'Importez une vidéo ci-dessus ou chargez-la depuis votre projet.'}
+              ? `Taille : ${(file.size / (1024 * 1024)).toFixed(2)} Mo · ${isVideo ? 'Vidéo' : 'Morceau Audio'}`
+              : 'Importez un morceau audio ou une vidéo ci-dessus, ou chargez depuis votre projet.'}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -1814,78 +2429,207 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
         </div>
       </div>
 
-      {/* Video / Audio Player with Live Subtitle Overlay */}
-      {fileUrl && (
+      {/* 1.5 Visuel / Image pour Création Vidéo (lorsque la source est un morceau audio / voix off) */}
+      {!isVideo && (
+        <div className="p-4 bg-[#181825] rounded-2xl border border-[#fbbf24]/35 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <div className="p-2 bg-[#fbbf24]/15 rounded-xl text-[#fbbf24]">
+                <ImageIcon className="w-4 h-4" />
+              </div>
+              <div>
+                <h3 className="text-xs sm:text-sm font-bold text-white">
+                  Visuel de la Vidéo : Importer une Image ou Générer par IA
+                </h3>
+                <p className="text-[11px] text-[#a6adc8]">
+                  Choisissez l’image de fond et le format de sortie pour assembler votre morceau, voix off et sous-titres en MP4.
+                </p>
+              </div>
+            </div>
+
+            {/* Sélecteur Format Vidéo */}
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setVideoAspectFormat('9:16')}
+                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer border transition-colors ${
+                  videoAspectFormat === '9:16'
+                    ? 'bg-[#fbbf24] text-[#11111b] border-[#fbbf24]'
+                    : 'bg-[#11111b] text-[#a6adc8] border-[#313244] hover:text-white'
+                }`}
+              >
+                <Smartphone className="w-3 h-3" />
+                <span>9:16</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setVideoAspectFormat('16:9')}
+                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer border transition-colors ${
+                  videoAspectFormat === '16:9'
+                    ? 'bg-[#fbbf24] text-[#11111b] border-[#fbbf24]'
+                    : 'bg-[#11111b] text-[#a6adc8] border-[#313244] hover:text-white'
+                }`}
+              >
+                <Monitor className="w-3 h-3" />
+                <span>16:9</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setVideoAspectFormat('1:1')}
+                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer border transition-colors ${
+                  videoAspectFormat === '1:1'
+                    ? 'bg-[#fbbf24] text-[#11111b] border-[#fbbf24]'
+                    : 'bg-[#11111b] text-[#a6adc8] border-[#313244] hover:text-white'
+                }`}
+              >
+                <SquareIcon className="w-3 h-3" />
+                <span>1:1</span>
+              </button>
+            </div>
+          </div>
+
+          <input
+            ref={coverImageInputRef}
+            type="file"
+            accept="image/*,.png,.jpg,.jpeg,.webp"
+            className="hidden"
+            onChange={handleUploadCoverImage}
+          />
+
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => coverImageInputRef.current?.click()}
+              className="min-h-[42px] px-4 py-2 rounded-xl bg-[#313244] hover:bg-[#45475a] text-[#89b4fa] text-xs font-bold flex items-center justify-center gap-2 border border-[#89b4fa]/35 cursor-pointer shrink-0"
+            >
+              <Upload className="w-4 h-4" />
+              <span>{coverImageLabel && !coverImageLabel.startsWith('Visuel') ? `Image : ${coverImageLabel}` : 'Importer une Image'}</span>
+            </button>
+
+            <input
+              type="text"
+              value={coverImagePrompt}
+              onChange={(e) => setCoverImagePrompt(e.target.value)}
+              placeholder="Ambiance visuelle ou mots-clés pour générer l'image..."
+              className="flex-1 min-h-[42px] px-3 py-2 rounded-xl bg-[#11111b] border border-[#313244] text-xs text-[#cdd6f4] focus:outline-none focus:border-[#fbbf24]"
+            />
+
+            <button
+              type="button"
+              onClick={handleGenerateCoverArtwork}
+              disabled={isGeneratingCoverImage}
+              className="min-h-[42px] px-4 py-2 rounded-xl bg-[#fbbf24]/20 hover:bg-[#fbbf24]/30 text-[#fbbf24] border border-[#fbbf24]/45 text-xs font-bold flex items-center justify-center gap-2 cursor-pointer shrink-0 disabled:opacity-50"
+            >
+              {isGeneratingCoverImage ? (
+                <RefreshCw className="w-4 h-4 animate-spin" />
+              ) : (
+                <Sparkles className="w-4 h-4" />
+              )}
+              <span>Générer Visuel</span>
+            </button>
+          </div>
+
+          {coverImageUrl && (
+            <div className="flex items-center justify-between gap-3 p-2.5 bg-[#11111b] rounded-xl border border-[#fbbf24]/30">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <img
+                  src={coverImageUrl}
+                  alt="Aperçu visuel"
+                  className="w-12 h-12 rounded-lg object-cover border border-[#313244] shrink-0"
+                />
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-[#fbbf24] truncate">{coverImageLabel || 'Visuel prêt'}</p>
+                  <p className="text-[11px] text-[#a6adc8]">Format cible : {videoAspectFormat}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (coverImageUrl?.startsWith('blob:')) URL.revokeObjectURL(coverImageUrl);
+                  setCoverImageUrl(null);
+                  setCoverImageBlob(null);
+                  setCoverImageLabel(null);
+                }}
+                aria-label="Retirer l'image"
+                className="p-2 rounded-lg bg-red-500/10 text-red-400 hover:bg-red-500/20 cursor-pointer shrink-0"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Video / Audio + Cover Image Player with Live Subtitle Overlay */}
+      {(fileUrl || voiceoverAudioUrl || musicAudioUrl || coverImageUrl) && (
         <div className="space-y-3 p-4 bg-[#11111b] rounded-2xl border border-[#313244] shadow-inner">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2 text-xs font-semibold text-[#89b4fa]">
               <Eye className="w-4 h-4" />
               <span>
-                Aperçu synchronisé · {voiceoverAudioUrl ? `Voix off active (${voiceDelaySeconds.toFixed(1)}s)` : 'Média original'}
+                Aperçu synchronisé · {voiceoverAudioUrl ? `Voix off active (${voiceDelaySeconds.toFixed(1)}s)` : isVideo ? 'Vidéo originale' : 'Création audio + visuel'}
               </span>
             </div>
 
-            {isVideo && (
-              <div className="flex items-center gap-2 flex-wrap">
-                <button
-                  type="button"
-                  onClick={() => setSubtitleStyle('yellow')}
-                  className={`min-h-[32px] px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${subtitleStyle === 'yellow' ? 'bg-[#f9e2af] text-[#11111b]' : 'bg-[#313244] text-[#a6adc8]'}`}
-                >
-                  Reels Jaune
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSubtitleStyle('classic')}
-                  className={`min-h-[32px] px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${subtitleStyle === 'classic' ? 'bg-white text-[#11111b]' : 'bg-[#313244] text-[#a6adc8]'}`}
-                >
-                  Blanc Pro
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSubtitleStyle('afro')}
-                  className={`min-h-[32px] px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${subtitleStyle === 'afro' ? 'bg-[#fab387] text-[#11111b]' : 'bg-[#313244] text-[#a6adc8]'}`}
-                >
-                  RidiaLArt Ocre
-                </button>
+            <div className="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                onClick={() => setSubtitleStyle('yellow')}
+                className={`min-h-[32px] px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${subtitleStyle === 'yellow' ? 'bg-[#f9e2af] text-[#11111b]' : 'bg-[#313244] text-[#a6adc8]'}`}
+              >
+                Reels Jaune
+              </button>
+              <button
+                type="button"
+                onClick={() => setSubtitleStyle('classic')}
+                className={`min-h-[32px] px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${subtitleStyle === 'classic' ? 'bg-white text-[#11111b]' : 'bg-[#313244] text-[#a6adc8]'}`}
+              >
+                Blanc Pro
+              </button>
+              <button
+                type="button"
+                onClick={() => setSubtitleStyle('afro')}
+                className={`min-h-[32px] px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${subtitleStyle === 'afro' ? 'bg-[#fab387] text-[#11111b]' : 'bg-[#313244] text-[#a6adc8]'}`}
+              >
+                RidiaLArt Ocre
+              </button>
 
-                <select
-                  value={subtitlePosition}
-                  onChange={(e) => setSubtitlePosition(e.target.value as 'bottom' | 'center' | 'top')}
-                  aria-label="Position des sous-titres"
-                  className="min-h-[32px] px-2 py-1 rounded-lg bg-[#181825] border border-[#313244] text-[11px] text-[#cdd6f4] cursor-pointer"
-                >
-                  <option value="bottom">Position : Bas</option>
-                  <option value="center">Position : Centre</option>
-                  <option value="top">Position : Haut</option>
-                </select>
+              <select
+                value={subtitlePosition}
+                onChange={(e) => setSubtitlePosition(e.target.value as 'bottom' | 'center' | 'top')}
+                aria-label="Position des sous-titres"
+                className="min-h-[32px] px-2 py-1 rounded-lg bg-[#181825] border border-[#313244] text-[11px] text-[#cdd6f4] cursor-pointer"
+              >
+                <option value="bottom">Position : Bas</option>
+                <option value="center">Position : Centre</option>
+                <option value="top">Position : Haut</option>
+              </select>
 
-                <select
-                  value={subtitleFontSize}
-                  onChange={(e) => setSubtitleFontSize(Number(e.target.value))}
-                  aria-label="Taille des sous-titres"
-                  className="min-h-[32px] px-2 py-1 rounded-lg bg-[#181825] border border-[#313244] text-[11px] text-[#cdd6f4] cursor-pointer"
-                >
-                  <option value={15}>Taille : Compact</option>
-                  <option value={18}>Taille : Standard</option>
-                  <option value={22}>Taille : Grand</option>
-                </select>
+              <select
+                value={subtitleFontSize}
+                onChange={(e) => setSubtitleFontSize(Number(e.target.value))}
+                aria-label="Taille des sous-titres"
+                className="min-h-[32px] px-2 py-1 rounded-lg bg-[#181825] border border-[#313244] text-[11px] text-[#cdd6f4] cursor-pointer"
+              >
+                <option value={15}>Taille : Compact</option>
+                <option value={18}>Taille : Standard</option>
+                <option value={22}>Taille : Grand</option>
+              </select>
 
-                <button
-                  type="button"
-                  onClick={() => setShowSubtitlesOverlay(!showSubtitlesOverlay)}
-                  className={`p-1.5 rounded-lg text-xs cursor-pointer ${showSubtitlesOverlay ? 'text-[#89b4fa] bg-[#313244]' : 'text-[#6c7086] bg-[#181825]'}`}
-                  title="Afficher/Masquer l'aperçu des sous-titres"
-                >
-                  <Subtitles className="w-4 h-4" />
-                </button>
-              </div>
-            )}
+              <button
+                type="button"
+                onClick={() => setShowSubtitlesOverlay(!showSubtitlesOverlay)}
+                className={`p-1.5 rounded-lg text-xs cursor-pointer ${showSubtitlesOverlay ? 'text-[#89b4fa] bg-[#313244]' : 'text-[#6c7086] bg-[#181825]'}`}
+                title="Afficher/Masquer l'aperçu des sous-titres"
+              >
+                <Subtitles className="w-4 h-4" />
+              </button>
+            </div>
           </div>
 
           {/* Interactive Player Screen */}
-          <div className="relative rounded-xl overflow-hidden bg-black/95 border border-[#313244] flex items-center justify-center min-h-[220px] max-h-[440px]">
-            {isVideo ? (
+          <div className="relative rounded-xl overflow-hidden bg-black/95 border border-[#313244] flex items-center justify-center min-h-[240px] max-h-[440px]">
+            {isVideo && fileUrl ? (
               <video
                 ref={mediaRef as React.RefObject<HTMLVideoElement>}
                 src={fileUrl}
@@ -1900,22 +2644,46 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
                 onClick={togglePlay}
               />
             ) : (
-              <div className="w-full py-12 flex flex-col items-center justify-center gap-3">
-                <audio
-                  ref={mediaRef as React.RefObject<HTMLAudioElement>}
-                  src={fileUrl}
-                  onTimeUpdate={handleMediaTimeUpdate}
-                  onLoadedMetadata={() => {
-                    if (mediaRef.current) setDuration(mediaRef.current.duration);
-                  }}
-                  onPlay={handleMediaPlay}
-                  onPause={handleMediaPause}
-                  className="hidden"
-                />
-                <div className="p-4 rounded-full bg-[#89b4fa]/10 border border-[#89b4fa]/30 text-[#89b4fa]">
-                  <Music className="w-8 h-8" />
-                </div>
-                <p className="text-xs text-[#a6adc8] font-medium">Piste audio en cours de lecture</p>
+              <div
+                onClick={togglePlay}
+                className={`relative w-full flex flex-col items-center justify-center cursor-pointer overflow-hidden ${
+                  videoAspectFormat === '9:16'
+                    ? 'aspect-[9/16] max-h-[400px] max-w-[240px] mx-auto my-2 rounded-xl border border-[#313244]'
+                    : videoAspectFormat === '1:1'
+                    ? 'aspect-square max-h-[340px] max-w-[340px] mx-auto my-2 rounded-xl border border-[#313244]'
+                    : 'aspect-video max-h-[340px] w-full'
+                }`}
+              >
+                {fileUrl && (
+                  <audio
+                    ref={mediaRef as React.RefObject<HTMLAudioElement>}
+                    src={fileUrl}
+                    onTimeUpdate={handleMediaTimeUpdate}
+                    onLoadedMetadata={() => {
+                      if (mediaRef.current) setDuration(mediaRef.current.duration);
+                    }}
+                    onPlay={handleMediaPlay}
+                    onPause={handleMediaPause}
+                    className="hidden"
+                  />
+                )}
+                {coverImageUrl ? (
+                  <img
+                    src={coverImageUrl}
+                    alt="Visuel vidéo"
+                    className="absolute inset-0 w-full h-full object-cover"
+                  />
+                ) : (
+                  <div className="absolute inset-0 bg-gradient-to-br from-[#1e1b4b] via-[#181825] to-[#09090b] flex flex-col items-center justify-center gap-2 p-4 text-center">
+                    <div className="p-3.5 rounded-full bg-[#89b4fa]/10 border border-[#89b4fa]/30 text-[#89b4fa]">
+                      <Music className="w-7 h-7" />
+                    </div>
+                    <p className="text-[11px] text-[#a6adc8] font-medium">
+                      Visuel automatique prêt (ou importez/générez une image ci-dessus)
+                    </p>
+                  </div>
+                )}
+                <div className="absolute inset-0 bg-black/20 pointer-events-none" />
               </div>
             )}
 
@@ -1985,15 +2753,23 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
               <input
                 type="range"
                 min={0}
-                max={duration || 100}
+                max={duration || voiceoverDuration || (segments[segments.length - 1]?.end) || 30}
                 step={0.1}
                 value={currentTime}
-                onChange={(e) => handleMediaSeek(parseFloat(e.target.value))}
+                onChange={(e) => {
+                  const nextSec = parseFloat(e.target.value);
+                  if (mediaRef.current && fileUrl) {
+                    handleMediaSeek(nextSec);
+                  } else {
+                    setCurrentTime(nextSec);
+                    syncAuxiliaryTracksToTime(nextSec, isPlaying);
+                  }
+                }}
                 className="w-full h-2 bg-[#313244] rounded-lg appearance-none cursor-pointer accent-[#89b4fa]"
               />
               <div className="flex justify-between text-[10px] font-mono tabular-nums text-[#a6adc8]">
                 <span>{secondsToSRT(currentTime).split(',')[0]}</span>
-                <span>{secondsToSRT(duration).split(',')[0]}</span>
+                <span>{secondsToSRT(duration || voiceoverDuration || (segments[segments.length - 1]?.end) || 0).split(',')[0]}</span>
               </div>
             </div>
           </div>
@@ -2025,8 +2801,24 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
             </div>
           </div>
 
+          <input
+            ref={voiceoverFileInputRef}
+            type="file"
+            accept="audio/*,.mp3,.wav,.m4a,.ogg"
+            className="hidden"
+            onChange={handleUploadVoiceoverFile}
+          />
+
           {/* Onglets Source Voix Off */}
-          <div className="flex items-center gap-1 p-1 bg-[#11111b] rounded-xl border border-[#313244] shrink-0">
+          <div className="flex items-center gap-1 p-1 bg-[#11111b] rounded-xl border border-[#313244] shrink-0 flex-wrap">
+            <button
+              type="button"
+              onClick={() => voiceoverFileInputRef.current?.click()}
+              className="min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap bg-[#a6e3a1]/20 text-[#a6e3a1] hover:bg-[#a6e3a1]/30 border border-[#a6e3a1]/40"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>Importer Voix Off</span>
+            </button>
             <button
               type="button"
               onClick={() => setVoiceoverSourceTab('mic')}
@@ -2037,7 +2829,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
               }`}
             >
               <Mic className="w-3.5 h-3.5" />
-              <span>Microphone</span>
+              <span>Micro</span>
             </button>
             <button
               type="button"
@@ -2061,7 +2853,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
               }`}
             >
               <FolderDown className="w-3.5 h-3.5" />
-              <span>Bibliothèque</span>
+              <span>Biblio</span>
             </button>
           </div>
         </div>
@@ -2219,13 +3011,6 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
                 <Upload className="w-3.5 h-3.5" />
                 <span>Importer un fichier (.mp3 / .wav)</span>
               </button>
-              <input
-                ref={voiceoverFileInputRef}
-                type="file"
-                accept="audio/*"
-                className="hidden"
-                onChange={handleUploadVoiceoverFile}
-              />
             </div>
 
             {library && Object.keys(library).length > 0 && (
@@ -2288,14 +3073,14 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
                   <span>Générer SRT depuis cette voix</span>
                 </button>
 
-                {onSaveAssetToProject && activeProjectName && (
+                {onSaveAssetToProject && (
                   <button
                     type="button"
                     onClick={handleSaveVoiceoverToProject}
                     className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#a6e3a1]/15 border border-[#a6e3a1]/40 hover:bg-[#a6e3a1]/25 text-[#a6e3a1] text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
                   >
                     <Save className="w-3 h-3" />
-                    <span>Sauvegarder dans "{activeProjectName}"</span>
+                    <span>Sauvegarder dans &quot;{activeProjectName || 'Doublage_Video'}&quot;</span>
                   </button>
                 )}
 
@@ -2518,7 +3303,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
               <div className="flex justify-between items-center">
                 <label className="text-[11px] font-semibold text-[#89b4fa] flex items-center gap-1">
                   <Volume2 className="w-3 h-3" />
-                  <span>Vidéo Originale</span>
+                  <span>{isVideo ? 'Vidéo Originale' : 'Morceau Importé'}</span>
                 </label>
                 <span className="text-[11px] font-mono tabular-nums font-bold text-[#89b4fa]">
                   {Math.round(originalAudioVolume * 100)}%
@@ -2593,9 +3378,9 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
           </div>
         </div>
 
-        {/* Video Assembler & Export Trigger */}
-        {isVideo && (
-          <div className="pt-3 border-t border-[#313244] flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 bg-[#11111b]/60 p-3.5 rounded-xl">
+        {/* Unified Video Creator, Exporter & Project Saver (Works for Video Dubbing OR Audio + Voiceover + Image + Subtitles) */}
+        <div className="pt-3 border-t border-[#313244] space-y-3 bg-[#11111b]/60 p-3.5 rounded-xl">
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
             <label className="flex items-center gap-2 cursor-pointer text-xs font-semibold text-[#cdd6f4]">
               <input
                 type="checkbox"
@@ -2610,35 +3395,87 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
               <button
                 type="button"
                 onClick={handleExportEditedVideo}
-                disabled={isExportingVideo}
-                className="min-h-[44px] px-5 py-2.5 bg-[#a6e3a1] hover:opacity-95 text-[#11111b] rounded-xl text-xs font-bold transition-all disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
+                disabled={isExportingVideo || (!file && !voiceoverAudioBlob && (!musicAudioBlob || selectedMusicId === '__NONE__'))}
+                className="min-h-[44px] px-5 py-2.5 bg-[#a6e3a1] hover:opacity-95 text-[#11111b] rounded-xl text-xs font-bold transition-all disabled:opacity-45 flex items-center justify-center gap-2 cursor-pointer shadow-md"
               >
                 {isExportingVideo ? (
                   <>
                     <RefreshCw className="w-4 h-4 animate-spin" />
-                    <span>{exportProgressMsg || 'Assemblage vidéo...'}</span>
+                    <span>{exportProgressMsg || 'Création vidéo MP4...'}</span>
                   </>
                 ) : (
                   <>
                     <Film className="w-4 h-4" />
-                    <span>Exporter la Vidéo Finale (.MP4)</span>
+                    <span>
+                      {isVideo
+                        ? 'Créer & Exporter la Vidéo (.MP4)'
+                        : `Créer la Vidéo Sous-titrée (${videoAspectFormat} .MP4)`}
+                    </span>
                   </>
                 )}
               </button>
 
-              {exportedVideoUrl && exportedVideoBlob && onSaveAssetToProject && activeProjectName && (
+              {exportedVideoUrl && exportedVideoBlob && onSaveAssetToProject && (
                 <button
                   type="button"
                   onClick={handleSaveExportedVideoToProject}
                   className="min-h-[44px] px-4 py-2.5 bg-[#89b4fa]/15 hover:bg-[#89b4fa]/25 text-[#89b4fa] border border-[#89b4fa]/40 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                 >
                   <Save className="w-4 h-4" />
-                  <span>Enregistrer dans "{activeProjectName}"</span>
+                  <span>Enregistrer dans &quot;{activeProjectName || 'Doublage_Video'}&quot;</span>
                 </button>
               )}
             </div>
           </div>
-        )}
+
+          {!file && !voiceoverAudioBlob && (!musicAudioBlob || selectedMusicId === '__NONE__') && (
+            <p className="text-[11px] text-[#a6adc8]">
+              Importez un morceau audio (étape 1) ou une voix off (étape 2) pour activer la création vidéo MP4.
+            </p>
+          )}
+
+          {exportedVideoUrl && exportedVideoBlob && (
+            <div className="p-3 bg-[#181825] rounded-xl border border-[#a6e3a1]/45 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold text-[#a6e3a1] flex items-center gap-1.5">
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>Vidéo MP4 créée ({(exportedVideoBlob.size / (1024 * 1024)).toFixed(2)} Mo)</span>
+                </span>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const rawBaseName = (file?.name || voiceoverLabel || activeProjectName || 'Creation_VoxArt')
+                        .replace(/\.[^/.]+$/, '')
+                        .replace(/[\\/:*?"<>|]+/g, '_');
+                      void presentReadyDownload(exportedVideoBlob, `${rawBaseName}_voxart.mp4`);
+                    }}
+                    className="min-h-[34px] px-3 py-1 rounded-lg bg-[#a6e3a1] text-[#11111b] text-xs font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Télécharger MP4</span>
+                  </button>
+                  {onSaveAssetToProject && (
+                    <button
+                      type="button"
+                      onClick={handleSaveExportedVideoToProject}
+                      className="min-h-[34px] px-3 py-1 rounded-lg bg-[#89b4fa]/20 text-[#89b4fa] border border-[#89b4fa]/40 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      <span>Sauver dans Projet</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+              <video
+                controls
+                playsInline
+                src={exportedVideoUrl}
+                className="w-full max-h-[320px] rounded-lg bg-black border border-[#313244]"
+              />
+            </div>
+          )}
+        </div>
       </div>
 
       {/* 3. Sous-titres Synchronisés & Réglages Timeline */}
@@ -2695,7 +3532,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
                   <Download className="w-3.5 h-3.5" />
                   <span>.VTT</span>
                 </button>
-                {onSaveAssetToProject && activeProjectName && (
+                {onSaveAssetToProject && (
                   <button
                     type="button"
                     onClick={handleSaveSubtitlesToProject}

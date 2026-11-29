@@ -8,7 +8,7 @@ import {
   Mic, Play, Pause, Download, Trash2, Sparkles, Volume2, 
   BookOpen, Users, Clock, Settings2, Sliders, Check, RefreshCw, 
   Music, Radio, Headphones, FileText, Bookmark, Info, ArrowRight, ArrowLeft, Settings, Scissors, AlertTriangle, Cpu, Timer, Package, Share2, Upload, Edit3, Folder, Copy,
-  Layers, ListOrdered, PlayCircle, PauseCircle, Square, Plus, FileUp, AlertCircle, CheckCircle2, X, Disc, Save, Bot, Waves, Film, Search, Smartphone, Feather
+  Layers, ListOrdered, PlayCircle, PauseCircle, Square, Plus, FileUp, AlertCircle, CheckCircle2, X, Disc, Save, Bot, Waves, Film, Search, Smartphone, Feather, Bell
 } from 'lucide-react';
 import JSZip from 'jszip';
 import { OfflineIndicator } from './components/OfflineIndicator';
@@ -95,6 +95,16 @@ import { DownloadReadyModal } from './components/DownloadReadyModal';
 import { LibraryExportDialogTarget, LibraryExportModal } from './components/LibraryExportModal';
 import { isVoiceGuideEnabled, setVoiceGuideEnabled } from './utils/voiceGuide';
 import { VoiceGuideWrapper } from './components/VoiceGuideWrapper';
+import {
+  SoundNotificationTone,
+  getSoundNotificationTone,
+  initSoundNotifications,
+  isSoundNotificationsEnabled,
+  playTaskCompletedSound,
+  setSoundNotificationTone,
+  setSoundNotificationsEnabled,
+  shouldPlaySoundForSuccessToast,
+} from './utils/soundNotifications';
 
 interface SynthesisPresetConfig {
   domain: string;
@@ -262,6 +272,27 @@ export default function App() {
     setVoiceGuideEnabled(enabled);
     showToast(enabled ? "🔊 Guide Vocal activé : survolez les réglages et studios pour écouter les explications !" : "🔇 Guide Vocal désactivé.", "info");
   };
+  const [soundNotificationsEnabled, setSoundNotificationsEnabledState] = useState<boolean>(() => isSoundNotificationsEnabled());
+  const [soundNotificationTone, setSoundNotificationToneState] = useState<SoundNotificationTone>(() => getSoundNotificationTone());
+
+  useEffect(() => initSoundNotifications(), []);
+
+  const handleToggleSoundNotifications = (enabled: boolean) => {
+    setSoundNotificationsEnabledState(enabled);
+    setSoundNotificationsEnabled(enabled);
+    if (enabled) {
+      void playTaskCompletedSound({ force: true, skipDedupe: true });
+      showToast("Notification sonore de fin de tâche activée.", "info");
+    } else {
+      showToast("Notification sonore désactivée.", "info");
+    }
+  };
+
+  const handleSelectSoundTone = (tone: SoundNotificationTone) => {
+    setSoundNotificationToneState(tone);
+    setSoundNotificationTone(tone);
+    void playTaskCompletedSound({ force: true, toneOverride: tone, skipDedupe: true });
+  };
   const [currentView, setCurrentViewState] = useState<'home' | 'rhythm_studio' | 'library' | 'knowledge_base' | 'settings' | 'about' | 'custom_voice' | 'slam_poetry'>('home');
   const [aboutClassicRoute, setAboutClassicRoute] = useState<AboutSubRouteId>('about');
   const [studioComposition, setStudioComposition] = useState<RhythmComposition | undefined>(undefined);
@@ -279,7 +310,26 @@ export default function App() {
     try {
       const raw = localStorage.getItem('voxart_appearance_config');
       if (raw) {
-        return { ...DEFAULT_APPEARANCE_CONFIG, ...JSON.parse(raw) };
+        const parsed = JSON.parse(raw);
+        const merged: AppearanceConfig = { ...DEFAULT_APPEARANCE_CONFIG, ...parsed };
+        if (!parsed.glassVersion || parsed.glassVersion < 3) {
+          merged.panelOpacity = Math.min(
+            typeof parsed.panelOpacity === 'number' ? parsed.panelOpacity : DEFAULT_APPEARANCE_CONFIG.panelOpacity,
+            0.08
+          );
+          merged.wallpaperScrim = Math.min(
+            typeof parsed.wallpaperScrim === 'number' ? parsed.wallpaperScrim : DEFAULT_APPEARANCE_CONFIG.wallpaperScrim,
+            0.1
+          );
+          merged.panelBlur = typeof parsed.panelBlur === 'number' && parsed.glassVersion === 3 ? parsed.panelBlur : 0;
+          merged.glassVersion = 3;
+          try {
+            localStorage.setItem('voxart_appearance_config', JSON.stringify(merged));
+          } catch {
+            // ignore quota errors
+          }
+        }
+        return merged;
       }
     } catch {
       // ignore parse errors
@@ -972,6 +1022,9 @@ export default function App() {
   const hasWarnedLocalQuotaRef = useRef<boolean>(false);
   const showToast = (message: string, type: 'success' | 'error' | 'info' | 'warning' = 'info') => {
     const id = Date.now() + Math.random();
+    if (type === 'success' && shouldPlaySoundForSuccessToast(message)) {
+      void playTaskCompletedSound();
+    }
     setToasts(prev => {
       if (prev.some(t => t.message === message)) return prev;
       return [...prev.slice(-1), { id, message, type }];
@@ -2317,9 +2370,24 @@ export default function App() {
   const handleDownloadAudioFile = async (format: 'mp3' | 'wav') => {
     try {
       const blob = await getTrimmedAudioBlob();
-      const fileName = (saveTitle.trim() || 'VoxArt_Audio').replace(/[^a-z0-9_-]/gi, '_');
+      const displayTitle = saveTitle.trim() || 'VoxArt Audio';
+      const fileName = displayTitle.replace(/[^a-z0-9_-]/gi, '_') || 'VoxArt_Audio';
       const targetName = `${fileName}.${format === 'mp3' ? 'mp3' : 'wav'}`;
-      await triggerSafeDownload(blob, targetName, { convertToMp3: format === 'mp3' });
+      const resolvedProj = selectedProject && selectedProject !== '__NEW__' ? selectedProject : (newProjectName.trim() || 'VoxArt Vocal Studio');
+      const customVoiceMatch = isCustomVoiceId(voiceName)
+        ? customVoices.find((v) => v.id === extractCustomVoiceId(voiceName))
+        : undefined;
+      const artistLabel = customVoiceMatch ? `${customVoiceMatch.name} · VoxArt` : `${voiceName} · VoxArt`;
+      await triggerSafeDownload(blob, targetName, {
+        convertToMp3: format === 'mp3',
+        metadata: {
+          title: displayTitle,
+          artist: artistLabel,
+          album: resolvedProj,
+          genre: style || domain || 'Voix Off & Studio',
+          tags: ['VoxArt', style, language, resolvedProj].filter(Boolean),
+        },
+      });
       showToast(`Audio téléchargé avec succès en .${format.toUpperCase()} !`, "success");
 
       // Save blob into offline IndexedDB storage in background
@@ -2334,13 +2402,20 @@ export default function App() {
     try {
       showToast("Génération du Pack Studio Multipiste...", "info");
       const zip = new JSZip();
-      const fileName = (saveTitle.trim() || 'VoxArt_Studio_Pack').replace(/[^a-z0-9_-]/gi, '_');
+      const displayTitle = saveTitle.trim() || 'VoxArt Studio Pack';
+      const fileName = displayTitle.replace(/[^a-z0-9_-]/gi, '_') || 'VoxArt_Studio_Pack';
       const folder = zip.folder(fileName) || zip;
 
       // 1. Voice Blob (universal MP3 when encodable)
       const voiceBlob = await getTrimmedAudioBlob();
       try {
-        const voiceMp3 = await transcodeAudioBlobToMp3(voiceBlob, `01_Voix_Acapella_${fileName}.mp3`);
+        const voiceMp3 = await transcodeAudioBlobToMp3(voiceBlob, `01_Voix_Acapella_${fileName}.mp3`, {
+          title: `${displayTitle} (Voix Acapella)`,
+          artist: `${voiceName} · VoxArt`,
+          album: displayTitle,
+          genre: style || 'Voix Off & Studio',
+          tags: ['VoxArt', 'Voix Acapella', style].filter(Boolean),
+        });
         folder.file(`01_Voix_Acapella_${fileName}.mp3`, voiceMp3);
       } catch {
         folder.file(`01_Voix_Acapella_${fileName}.wav`, voiceBlob);
@@ -2359,7 +2434,13 @@ export default function App() {
             crossfadeDuration
           );
           try {
-            const mixMp3 = await transcodeAudioBlobToMp3(mixBlob, `02_Mix_Master_Ducked_${fileName}.mp3`);
+            const mixMp3 = await transcodeAudioBlobToMp3(mixBlob, `02_Mix_Master_Ducked_${fileName}.mp3`, {
+              title: `${displayTitle} (Mix Master)`,
+              artist: `${voiceName} · VoxArt`,
+              album: displayTitle,
+              genre: style || 'Voix Off & Studio',
+              tags: ['VoxArt', 'Mix Master', style].filter(Boolean),
+            });
             folder.file(`02_Mix_Master_Ducked_${fileName}.mp3`, mixMp3);
           } catch {
             folder.file(`02_Mix_Master_Ducked_${fileName}.wav`, mixBlob);
@@ -2368,7 +2449,13 @@ export default function App() {
           const { buffer: backingBuf, mimeType: backingMime } = await readSourceUrlToArrayBuffer(activeBackingTrack.url);
           const backingBlob = new Blob([backingBuf], { type: backingMime || 'audio/wav' });
           try {
-            const backingMp3 = await transcodeAudioBlobToMp3(backingBlob, `03_Fond_Sonore_Isole_${fileName}.mp3`);
+            const backingMp3 = await transcodeAudioBlobToMp3(backingBlob, `03_Fond_Sonore_Isole_${fileName}.mp3`, {
+              title: `${displayTitle} (Fond Sonore)`,
+              artist: 'VoxArt Studio',
+              album: displayTitle,
+              genre: 'Instrumental & Fond Sonore',
+              tags: ['VoxArt', 'Instrumental'],
+            });
             folder.file(`03_Fond_Sonore_Isole_${fileName}.mp3`, backingMp3);
           } catch {
             folder.file(`03_Fond_Sonore_Isole_${fileName}.wav`, backingBlob);
@@ -2557,10 +2644,17 @@ export default function App() {
       const totalAudios = pData.audios.length;
       for (let i = 0; i < totalAudios; i++) {
         const audio = pData.audios[i];
+        const trackMeta = {
+          title: audio.name,
+          artist: 'VoxArt Studio',
+          album: projectName,
+          genre: 'Voix Off & Studio',
+          tags: ['VoxArt', projectName].filter(Boolean),
+        };
         if (targetFormat === 'mp3') {
           options?.onProgress?.(`Encodage MP3 (${i + 1}/${totalAudios}) : ${audio.name}...`);
           try {
-            const { blob, filename } = await convertAudioDataUrlToMp3(audio.data, audio.name);
+            const { blob, filename } = await convertAudioDataUrlToMp3(audio.data, audio.name, trackMeta);
             folder.file(makeUnique(filename), blob);
             continue;
           } catch (convErr) {
@@ -2569,7 +2663,7 @@ export default function App() {
         } else if (targetFormat === 'm4a') {
           options?.onProgress?.(`Conversion M4A (${i + 1}/${totalAudios}) : ${audio.name}...`);
           try {
-            const { blob, filename } = await convertAudioDataUrlToM4a(audio.data, audio.name);
+            const { blob, filename } = await convertAudioDataUrlToM4a(audio.data, audio.name, trackMeta);
             folder.file(makeUnique(filename), blob);
             continue;
           } catch (convErr) {
@@ -3041,6 +3135,9 @@ ${textToRead}`;
     setBatchIsRunning(false);
     setBatchCurrentIndex(-1);
     setBatchDelayCountdown(0);
+    if (!batchAbortRef.current) {
+      showToast("Synthèse par lots terminée !", "success");
+    }
   };
 
   const stopBatchQueue = () => {
@@ -3220,10 +3317,28 @@ ${item.text}`;
   const batchPendingCount = batchQueue.filter(i => i.status === 'pending').length;
   const batchErrorCount = batchQueue.filter(i => i.status === 'error').length;
 
+  const panelAlpha = Math.max(0, Math.min(0.75, appearanceConfig.panelOpacity ?? 0.08));
+  const surfaceAlpha = Math.max(0, Number((panelAlpha * 0.65).toFixed(3)));
+  const deepAlpha = Math.max(0, Number((panelAlpha * 0.72).toFixed(3)));
+  const nestedAlpha = Math.max(0, Number((panelAlpha * 0.42).toFixed(3)));
+  const controlAlpha = Math.max(0.06, Math.min(0.45, Number((panelAlpha + 0.12).toFixed(3))));
+  const headerAlpha = Math.max(0.04, Math.min(0.55, Number((panelAlpha + 0.1).toFixed(3))));
+  const panelBlurPx = Math.max(0, Math.min(20, appearanceConfig.panelBlur ?? 0));
+  const blurCss = panelBlurPx > 0 ? `blur(${panelBlurPx}px) saturate(1.22)` : 'none';
+
   return (
     <div
       data-visual-theme={appearanceConfig.visualTheme}
       data-has-wallpaper={activeWallpaperUrl ? 'true' : 'false'}
+      style={{
+        '--vox-panel-alpha': String(panelAlpha),
+        '--vox-surface-alpha': String(surfaceAlpha),
+        '--vox-deep-alpha': String(deepAlpha),
+        '--vox-nested-alpha': String(nestedAlpha),
+        '--vox-control-alpha': String(controlAlpha),
+        '--vox-header-alpha': String(headerAlpha),
+        '--vox-blur': blurCss,
+      } as React.CSSProperties}
       className="min-h-screen relative bg-[#181825] text-[#cdd6f4] flex flex-col font-sans"
     >
       {activeWallpaperUrl && (
@@ -3243,7 +3358,7 @@ ${item.text}`;
 
       {/* Top Bar */}
       {interfaceMode === 'hub' ? (
-        <header className="h-14 flex items-center justify-between gap-4 px-4 bg-[#181825]/95 border-b border-[#313244]/60 backdrop-blur-md sticky top-0 z-40">
+        <header className="h-14 flex items-center justify-between gap-4 px-3 sm:px-4 bg-[#181825]/95 border-b border-[#313244]/60 sticky top-0 z-40">
           {hashRoute === 'home' ? (
             <>
               <span className="text-base font-bold text-[#cdd6f4] tracking-tight whitespace-nowrap shrink-0">
@@ -3295,7 +3410,7 @@ ${item.text}`;
           )}
         </header>
       ) : (
-        <div className="flex items-center justify-between px-4 py-2 bg-[#181825]/90 border-b border-[#313244]/40 backdrop-blur-sm sticky top-0 z-40">
+        <div className="flex items-center justify-between px-3 sm:px-4 py-2 bg-[#181825]/90 border-b border-[#313244]/40 sticky top-0 z-40">
           <div className="flex items-center gap-2">
             <select
               value={homeMode === 'video_dubbing' && currentView === 'home' ? 'video_dubbing' : currentView}
@@ -3358,7 +3473,7 @@ ${item.text}`;
         />
       )}
 
-      <main className={`relative z-10 flex-1 w-full mx-auto p-4 sm:p-6 transition-all ${
+      <main className={`relative z-10 flex-1 w-full mx-auto px-2.5 py-3 sm:p-5 transition-all ${
         interfaceMode === 'hub' && hashRoute === 'home'
           ? 'max-w-4xl flex flex-col justify-center'
           : currentView === 'rhythm_studio' || (currentView === 'home' && (homeMode === 'video_dubbing' || homeMode === 'transcription'))
@@ -3537,7 +3652,7 @@ ${item.text}`;
 
         {/* HOME VIEW (CLASSIC OU SOUS-PAGES PARTAGEES HUB) */}
         {currentView === 'home' && !(interfaceMode === 'hub' && (hashRoute === 'home' || hashRoute === 'vocal_single' || hashRoute === 'music_mixer' || hashRoute.startsWith('about'))) && (
-          <div className="bg-[#1e1e2e] border border-[#313244] rounded-2xl p-4 sm:p-6 shadow-xl space-y-4">
+          <div className="space-y-4">
             {interfaceMode === 'classic' && (
               <>
                 <div className="flex flex-col items-center mb-3 text-center">
@@ -3658,6 +3773,19 @@ ${item.text}`;
                   customVoices={customVoices}
                   launchContext={projectStudioLaunchContext}
                   onSaveAssetToProject={handleSaveAnyToLibrary}
+                  onCreateProject={(projName) => {
+                    const trimmed = projName.trim();
+                    if (!trimmed) return;
+                    setLibrary((prev) => {
+                      if (prev[trimmed]) return prev;
+                      const updated = {
+                        ...prev,
+                        [trimmed]: { audios: [], texts: [], videos: [] },
+                      };
+                      saveLibraryToStorage(updated);
+                      return updated;
+                    });
+                  }}
                   onBackToProject={
                     projectStudioLaunchContext
                       ? () => {
@@ -5247,17 +5375,17 @@ ${item.text}`;
             }}
             onRenameAudio={renameAudioItem}
             onShareAudio={shareAudioItem}
-            onExportAudioWav={async (dataUrl, filename) => {
+            onExportAudioWav={async (dataUrl, filename, metadata) => {
               try {
-                await exportAudioDataAsWav(dataUrl, filename);
+                await exportAudioDataAsWav(dataUrl, filename, metadata);
                 showToast(`Audio "${filename}" exporté en WAV !`, "success");
               } catch {
                 showToast("Erreur lors de l'export WAV de ce fichier.", "error");
               }
             }}
-            onExportAudioM4a={async (dataUrl, filename) => {
+            onExportAudioM4a={async (dataUrl, filename, metadata) => {
               try {
-                await exportAudioDataAsM4a(dataUrl, filename);
+                await exportAudioDataAsM4a(dataUrl, filename, metadata);
                 showToast(`Audio "${filename}" converti et exporté en M4A (AAC) !`, "success");
               } catch (err: unknown) {
                 const msg = err instanceof Error && err.message ? err.message : "Erreur lors de la conversion M4A.";
@@ -5265,9 +5393,9 @@ ${item.text}`;
                 throw err;
               }
             }}
-            onExportAudioMp3={async (dataUrl, filename) => {
+            onExportAudioMp3={async (dataUrl, filename, metadata) => {
               try {
-                await exportAudioDataAsMp3(dataUrl, filename);
+                await exportAudioDataAsMp3(dataUrl, filename, metadata);
                 showToast(`Audio "${filename}" exporté en .MP3 universel !`, "success");
               } catch (err: unknown) {
                 const msg = err instanceof Error && err.message ? err.message : "Erreur lors de l'encodage MP3.";
@@ -5997,7 +6125,7 @@ ${item.text}`;
 
         {/* SETTINGS VIEW */}
         {currentView === 'settings' && (
-          <div className="bg-[#1e1e2e] border border-[#313244] rounded-2xl p-4 sm:p-6 shadow-xl space-y-4">
+          <div className="space-y-4">
             {interfaceMode === 'classic' && (
               <>
                 <div className="flex flex-col items-center mb-1 text-center">
@@ -6099,6 +6227,70 @@ ${item.text}`;
                   }`}
                 >
                   {voiceGuideEnabled ? '🔊 Actif (Activé)' : '🔇 Inactif (Désactivé)'}
+                </button>
+              </div>
+            </div>
+
+            {/* Notification sonore de fin de tâche */}
+            <div className="p-4 bg-[#181825] rounded-xl border border-[#89b4fa]/35 space-y-3">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 rounded-lg bg-[#89b4fa]/15 text-[#89b4fa]">
+                    <Bell className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-xs font-bold text-[#cdd6f4]">
+                      Notification sonore de fin de tâche
+                    </h3>
+                    <p className="text-[11px] text-[#a6adc8] mt-0.5">
+                      Joue un carillon discret lorsqu’un export, un mixage, une transcription ou une synthèse est terminé.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleToggleSoundNotifications(!soundNotificationsEnabled)}
+                  className={`min-h-[36px] px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer shrink-0 ${
+                    soundNotificationsEnabled
+                      ? 'bg-emerald-600 text-white shadow-md'
+                      : 'bg-[#313244] text-[#a6adc8] hover:text-[#cdd6f4]'
+                  }`}
+                >
+                  {soundNotificationsEnabled ? '🔔 Activée' : '🔕 Désactivée'}
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="flex flex-wrap gap-1.5">
+                  {(
+                    [
+                      { id: 'chime', label: 'Carillon Studio' },
+                      { id: 'kora', label: 'Kora Douce' },
+                      { id: 'bell', label: 'Clochette' },
+                    ] as const
+                  ).map((option) => (
+                    <button
+                      key={option.id}
+                      type="button"
+                      onClick={() => handleSelectSoundTone(option.id)}
+                      className={`min-h-[34px] px-3 py-1 rounded-lg text-[11px] font-semibold border transition-all cursor-pointer ${
+                        soundNotificationTone === option.id
+                          ? 'bg-[#89b4fa]/20 border-[#89b4fa] text-[#cdd6f4]'
+                          : 'bg-[#11111b] border-[#313244] text-[#a6adc8] hover:text-[#cdd6f4]'
+                      }`}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => void playTaskCompletedSound({ force: true, skipDedupe: true })}
+                  className="min-h-[34px] px-3 py-1 rounded-lg bg-[#313244] hover:bg-[#45475a] text-[#cdd6f4] text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Volume2 className="w-3.5 h-3.5 text-[#89b4fa]" />
+                  <span>Tester le son</span>
                 </button>
               </div>
             </div>
@@ -6617,18 +6809,18 @@ ${item.text}`;
       <LibraryExportModal
         target={classicExportTarget}
         onClose={() => setClassicExportTarget(null)}
-        onExportSingleAudio={async ({ audioData, audioName, exportFormat, convertWavToM4a, onProgress }) => {
+        onExportSingleAudio={async ({ audioData, audioName, exportFormat, convertWavToM4a, metadata, onProgress }) => {
           if (exportFormat === 'mp3') {
             onProgress(`Encodage MP3 de « ${audioName} » (192 kbps universel)...`);
-            await exportAudioDataAsMp3(audioData, audioName);
+            await exportAudioDataAsMp3(audioData, audioName, metadata);
             showToast(`Audio « ${audioName} » exporté en .MP3 universel !`, "success");
           } else if (exportFormat === 'm4a' || convertWavToM4a) {
             onProgress(`Conversion de « ${audioName} » en M4A (AAC 192 kbps)...`);
-            await exportAudioDataAsM4a(audioData, audioName);
+            await exportAudioDataAsM4a(audioData, audioName, metadata);
             showToast(`Audio « ${audioName} » exporté en M4A (AAC haute qualité) !`, "success");
           } else {
             onProgress(`Préparation du fichier WAV « ${audioName} »...`);
-            await exportAudioDataAsWav(audioData, audioName);
+            await exportAudioDataAsWav(audioData, audioName, metadata);
             showToast(`Audio « ${audioName} » exporté en WAV !`, "success");
           }
         }}

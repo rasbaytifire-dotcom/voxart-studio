@@ -8,6 +8,7 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -297,6 +298,7 @@ public class MainActivity extends AppCompatActivity {
                 try (FileOutputStream fos = new FileOutputStream(outFile)) {
                     fos.write(bytes);
                 }
+                MediaScannerConnection.scanFile(context, new String[]{ outFile.getAbsolutePath() }, new String[]{ cleanMime }, null);
             }
 
             ((Activity) context).runOnUiThread(() ->
@@ -389,6 +391,12 @@ public class MainActivity extends AppCompatActivity {
                             fos.write(buf, 0, read);
                         }
                     }
+                    MediaScannerConnection.scanFile(
+                            context,
+                            new String[]{ outFile.getAbsolutePath() },
+                            new String[]{ cleanMime != null ? cleanMime : "application/octet-stream" },
+                            null
+                    );
                 }
                 tmp.delete();
                 final String shownName = finalName != null ? finalName : "fichier";

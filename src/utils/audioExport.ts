@@ -4,6 +4,13 @@
  */
 
 import { Mp3Encoder } from '@breezystack/lamejs';
+import {
+  AudioMetadataOptions,
+  embedAudioMetadataInBlob,
+  embedId3v2TagsInMp3Bytes,
+  resolveAudioMetadata,
+} from './audioMetadata';
+export type { AudioMetadataOptions } from './audioMetadata';
 
 /**
  * Encodes an AudioBuffer into a standard 16-bit PCM WAV Blob.
@@ -539,12 +546,19 @@ async function postFormDataForArrayBuffer(
   }
 }
 
-export async function transcodeAudioBlobToMp3(blob: Blob, filename: string): Promise<Blob> {
-  // 0. If input is already a genuine MP3 stream, preserve exact MP3 bytes with audio/mpeg MIME
+export async function transcodeAudioBlobToMp3(
+  blob: Blob,
+  filename: string,
+  metadata?: AudioMetadataOptions
+): Promise<Blob> {
+  // 0. If input is already a genuine MP3 stream, embed fresh ID3v2.3 tags cleanly
   try {
     const headerBuf = await blob.slice(0, 16).arrayBuffer();
     if (hasMp3HeaderOrSync(new Uint8Array(headerBuf))) {
-      return blob.type === 'audio/mpeg' ? blob : new Blob([blob], { type: 'audio/mpeg' });
+      const taggedExisting = await embedAudioMetadataInBlob(blob, filename, metadata);
+      return taggedExisting.type === 'audio/mpeg'
+        ? taggedExisting
+        : new Blob([taggedExisting], { type: 'audio/mpeg' });
     }
   } catch {
     // proceed to decode/encode
@@ -552,7 +566,10 @@ export async function transcodeAudioBlobToMp3(blob: Blob, filename: string): Pro
 
   // 1. Prefer instant, lossless-upload-free local JS MP3 encoding (avoids Cloud Run 32MB limit & _aistudio-iframe fetch errors)
   try {
-    return await encodeAudioBlobToMp3Locally(blob, 192);
+    const rawMp3 = await encodeAudioBlobToMp3Locally(blob, 192);
+    const ab = await rawMp3.arrayBuffer();
+    const taggedBytes = embedId3v2TagsInMp3Bytes(new Uint8Array(ab), filename, metadata);
+    return new Blob([taggedBytes as BlobPart], { type: 'audio/mpeg' });
   } catch (localErr) {
     console.warn('Local MP3 encoding fallback to server:', localErr);
   }
@@ -563,31 +580,40 @@ export async function transcodeAudioBlobToMp3(blob: Blob, filename: string): Pro
       ? await compressWavForUpload(blob, 22050, 12 * 1024 * 1024)
       : blob;
   const uploadName = buildCleanAudioFilename(filename, 'wav');
+  const resolvedMeta = resolveAudioMetadata(filename, metadata);
 
   const res = await postFormDataForArrayBuffer('/api/convert-mp3', () => {
     const formData = new FormData();
     formData.append('file', uploadBlob, uploadName);
     formData.append('filename', filename);
+    formData.append('metadata', JSON.stringify(resolvedMeta));
     return formData;
   });
 
   if (!res.ok || !res.buffer || res.buffer.byteLength === 0) {
     throw new Error('Conversion MP3 impossible. Vérifiez votre connexion et réessayez.');
   }
-  return new Blob([res.buffer], { type: 'audio/mpeg' });
+  const taggedServerMp3 = embedId3v2TagsInMp3Bytes(new Uint8Array(res.buffer), filename, metadata);
+  return new Blob([taggedServerMp3 as BlobPart], { type: 'audio/mpeg' });
 }
 
-export async function transcodeAudioBlobToM4a(blob: Blob, filename: string): Promise<Blob> {
+export async function transcodeAudioBlobToM4a(
+  blob: Blob,
+  filename: string,
+  metadata?: AudioMetadataOptions
+): Promise<Blob> {
   const uploadBlob =
     blob.size > 14 * 1024 * 1024
       ? await compressWavForUpload(blob, 22050, 14 * 1024 * 1024)
       : blob;
   const uploadName = buildCleanAudioFilename(filename, 'wav');
+  const resolvedMeta = resolveAudioMetadata(filename, metadata);
 
   const res = await postFormDataForArrayBuffer('/api/convert-m4a', () => {
     const formData = new FormData();
     formData.append('file', uploadBlob, uploadName);
     formData.append('filename', buildCleanAudioFilename(filename, 'm4a'));
+    formData.append('metadata', JSON.stringify(resolvedMeta));
     return formData;
   });
 
@@ -618,7 +644,7 @@ export async function transcodeAudioBlobToM4a(blob: Blob, filename: string): Pro
 export async function triggerSafeDownload(
   blob: Blob,
   filename: string,
-  options?: { convertToMp3?: boolean }
+  options?: { convertToMp3?: boolean; metadata?: AudioMetadataOptions }
 ): Promise<void> {
   let safeName = (filename || 'VoxArt_Export.wav').replace(/[\\/:*?"<>|\r\n]+/g, '_').trim() || 'VoxArt_Export.wav';
   let mime = inferMimeFromFilename(safeName, blob.type);
@@ -631,8 +657,10 @@ export async function triggerSafeDownload(
     if (!safeName.toLowerCase().endsWith('.mp3')) {
       safeName = buildCleanAudioFilename(safeName, 'mp3');
     }
-    finalBlob = await transcodeAudioBlobToMp3(finalBlob, safeName);
+    finalBlob = await transcodeAudioBlobToMp3(finalBlob, safeName, options?.metadata);
     mime = 'audio/mpeg';
+  } else if (safeName.toLowerCase().endsWith('.mp3') || safeName.toLowerCase().endsWith('.wav')) {
+    finalBlob = await embedAudioMetadataInBlob(finalBlob, safeName, options?.metadata);
   }
 
   try {
@@ -698,69 +726,89 @@ export async function triggerSafeDownload(
 }
 
 /**
- * Converts a local audio Blob into a real 192 kbps MP3 file without triggering download.
+ * Converts a local audio Blob into a real 192 kbps MP3 file (with ID3v2.3 tags) without triggering download.
  */
 export async function convertAudioBlobToMp3(
   sourceBlob: Blob,
-  rawName: string
+  rawName: string,
+  metadata?: AudioMetadataOptions
 ): Promise<{ blob: Blob; filename: string }> {
   const mp3Name = buildCleanAudioFilename(rawName, 'mp3');
-  const mp3Blob = await transcodeAudioBlobToMp3(sourceBlob, mp3Name);
+  const mp3Blob = await transcodeAudioBlobToMp3(sourceBlob, mp3Name, metadata);
   return { blob: mp3Blob, filename: mp3Name };
 }
 
 export async function convertAudioDataUrlToMp3(
   sourceUrl: string,
-  rawName: string
+  rawName: string,
+  metadata?: AudioMetadataOptions
 ): Promise<{ blob: Blob; filename: string }> {
   const { buffer, mimeType } = await readSourceUrlToArrayBuffer(sourceUrl);
   const sourceBlob = new Blob([buffer], { type: mimeType || 'audio/wav' });
-  return convertAudioBlobToMp3(sourceBlob, rawName);
+  return convertAudioBlobToMp3(sourceBlob, rawName, metadata);
 }
 
 /**
- * Converts a local audio Blob into a real 192 kbps MP3 file and triggers download/mobile save.
+ * Converts a local audio Blob into a real 192 kbps MP3 file (with ID3v2.3 tags) and triggers download/mobile save.
  */
-export async function exportAudioBlobAsMp3(sourceBlob: Blob, rawName: string): Promise<void> {
-  const { blob, filename } = await convertAudioBlobToMp3(sourceBlob, rawName);
-  await triggerSafeDownload(blob, filename);
+export async function exportAudioBlobAsMp3(
+  sourceBlob: Blob,
+  rawName: string,
+  metadata?: AudioMetadataOptions
+): Promise<void> {
+  const { blob, filename } = await convertAudioBlobToMp3(sourceBlob, rawName, metadata);
+  await triggerSafeDownload(blob, filename, { metadata });
 }
 
-export async function exportAudioDataAsMp3(sourceUrl: string, rawName: string): Promise<void> {
-  const { blob, filename } = await convertAudioDataUrlToMp3(sourceUrl, rawName);
-  await triggerSafeDownload(blob, filename);
+export async function exportAudioDataAsMp3(
+  sourceUrl: string,
+  rawName: string,
+  metadata?: AudioMetadataOptions
+): Promise<void> {
+  const { blob, filename } = await convertAudioDataUrlToMp3(sourceUrl, rawName, metadata);
+  await triggerSafeDownload(blob, filename, { metadata });
 }
 
 /**
- * Converts a local audio Blob into a high-quality 192 kbps M4A (AAC-LC) file
+ * Converts a local audio Blob into a high-quality 192 kbps M4A (AAC-LC) file (with MP4 metadata atoms)
  * optimized for native iOS & Android playback with ~7x smaller file size than WAV.
  */
 export async function convertAudioBlobToM4a(
   sourceBlob: Blob,
-  rawName: string
+  rawName: string,
+  metadata?: AudioMetadataOptions
 ): Promise<{ blob: Blob; filename: string }> {
   const m4aName = buildCleanAudioFilename(rawName, 'm4a');
-  const m4aBlob = await transcodeAudioBlobToM4a(sourceBlob, m4aName);
+  const m4aBlob = await transcodeAudioBlobToM4a(sourceBlob, m4aName, metadata);
   return { blob: m4aBlob, filename: m4aName };
 }
 
 export async function convertAudioDataUrlToM4a(
   sourceUrl: string,
-  rawName: string
+  rawName: string,
+  metadata?: AudioMetadataOptions
 ): Promise<{ blob: Blob; filename: string }> {
   const { buffer, mimeType } = await readSourceUrlToArrayBuffer(sourceUrl);
   const wavOrRawBlob = await normalizeAudioBufferToWavOrSourceBlob(buffer, mimeType);
-  return convertAudioBlobToM4a(wavOrRawBlob, rawName);
+  return convertAudioBlobToM4a(wavOrRawBlob, rawName, metadata);
 }
 
-export async function exportAudioBlobAsM4a(sourceBlob: Blob, rawName: string): Promise<void> {
-  const { blob, filename } = await convertAudioBlobToM4a(sourceBlob, rawName);
-  await triggerSafeDownload(blob, filename);
+export async function exportAudioBlobAsM4a(
+  sourceBlob: Blob,
+  rawName: string,
+  metadata?: AudioMetadataOptions
+): Promise<void> {
+  const { blob, filename } = await convertAudioBlobToM4a(sourceBlob, rawName, metadata);
+  await triggerSafeDownload(blob, filename, { metadata });
 }
 
-export async function exportAudioDataAsM4a(sourceUrl: string, rawName: string): Promise<void> {
-  const { blob, filename } = await convertAudioDataUrlToM4a(sourceUrl, rawName);
-  await triggerSafeDownload(blob, filename);
+export async function exportAudioDataAsM4a(
+  sourceUrl: string,
+  rawName: string,
+  metadata?: AudioMetadataOptions
+): Promise<void> {
+  const { blob, filename } = await convertAudioDataUrlToM4a(sourceUrl, rawName, metadata);
+  await triggerSafeDownload(blob, filename, { metadata });
 }
 
 export function triggerBlobDownload(blob: Blob, filename: string): void {
@@ -898,14 +946,18 @@ async function normalizeAudioBufferToWavOrSourceBlob(
 }
 
 /**
- * Converts a local Blob to a clean 16-bit PCM WAV file (if not already RIFF/WAVE)
+ * Converts a local Blob to a clean 16-bit PCM WAV file (with RIFF LIST INFO tags)
  * and downloads it directly without doing any fetch(blob:...) round-trip.
  */
-export async function exportAudioBlobAsWav(sourceBlob: Blob, rawName: string): Promise<void> {
+export async function exportAudioBlobAsWav(
+  sourceBlob: Blob,
+  rawName: string,
+  metadata?: AudioMetadataOptions
+): Promise<void> {
   const downloadName = buildCleanWavFilename(rawName);
   const arrayBuffer = await sourceBlob.arrayBuffer();
   const wavBlob = await normalizeAudioBufferToWavOrSourceBlob(arrayBuffer, sourceBlob.type || 'audio/wav');
-  await triggerSafeDownload(wavBlob, downloadName);
+  await triggerSafeDownload(wavBlob, downloadName, { metadata });
 }
 
 /**
@@ -947,10 +999,14 @@ export async function compressWavForUpload(
 
 /**
  * Fetches an audio data URL / URL, converts it to a true 16-bit PCM WAV Blob
- * if it is not already a RIFF/WAVE file, and downloads it as `<name>.wav`.
+ * with RIFF LIST INFO tags, and downloads it as `<name>.wav`.
  */
-export async function exportAudioDataAsWav(sourceUrl: string, rawName: string): Promise<void> {
+export async function exportAudioDataAsWav(
+  sourceUrl: string,
+  rawName: string,
+  metadata?: AudioMetadataOptions
+): Promise<void> {
   const { buffer, mimeType } = await readSourceUrlToArrayBuffer(sourceUrl);
-  await exportAudioBlobAsWav(new Blob([buffer], { type: mimeType }), rawName);
+  await exportAudioBlobAsWav(new Blob([buffer], { type: mimeType }), rawName, metadata);
 }
 

@@ -12,10 +12,15 @@ export interface WallpaperPreset {
   isCustom?: boolean;
 }
 
+export const CURRENT_GLASS_VERSION = 3;
+
 export interface AppearanceConfig {
   visualTheme: VisualThemeId;
   wallpaperId: string; // 'none' | preset id | custom id
-  wallpaperScrim: number; // 0.35 to 0.9
+  wallpaperScrim: number; // 0.00 to 0.75
+  panelOpacity: number; // 0.00 to 0.75 (0.00 - 0.10 = verre pur transparent)
+  panelBlur?: number; // 0 to 20 px (0 = fond parfaitement net sans flou)
+  glassVersion?: number;
 }
 
 export const VISUAL_THEMES: Array<{
@@ -80,5 +85,8 @@ export const BUILTIN_WALLPAPERS: WallpaperPreset[] = [
 export const DEFAULT_APPEARANCE_CONFIG: AppearanceConfig = {
   visualTheme: 'obsidian_gold',
   wallpaperId: 'none',
-  wallpaperScrim: 0.68,
+  wallpaperScrim: 0.08,
+  panelOpacity: 0.08,
+  panelBlur: 0,
+  glassVersion: CURRENT_GLASS_VERSION,
 };

@@ -25,6 +25,7 @@ import {
   sanitizeNativeMimeType,
   saveBlobViaAndroidBridge,
 } from '../utils/audioExport';
+import { playTaskCompletedSound } from '../utils/soundNotifications';
 
 interface DownloadReadyModalProps {
   onToast?: (msg: string, type?: 'info' | 'success' | 'error' | 'warning') => void;
@@ -51,6 +52,7 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
         setApkSavedName(null);
         setApkSaveBusy(false);
         setPayload(custom.detail);
+        void playTaskCompletedSound();
       }
     };
     window.addEventListener(VOXART_DOWNLOAD_READY_EVENT, handleEvent);

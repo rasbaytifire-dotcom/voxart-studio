@@ -12,13 +12,16 @@ import {
   RefreshCw,
   Smartphone,
   Sparkles,
+  Tag,
   X,
 } from 'lucide-react';
 import {
+  AudioMetadataOptions,
   LibraryExportAudioFormat,
   getLibraryExportFormatPreference,
   setLibraryExportFormatPreference,
 } from '../utils/audioExport';
+import { deriveReadableTitleFromFilename } from '../utils/audioMetadata';
 
 export type LibraryExportDialogTarget =
   | {
@@ -64,6 +67,7 @@ interface LibraryExportModalProps {
     audioName: string;
     exportFormat: LibraryExportAudioFormat;
     convertWavToM4a: boolean;
+    metadata?: AudioMetadataOptions;
     onProgress: (msg: string) => void;
   }) => Promise<void>;
 }
@@ -97,6 +101,8 @@ export const LibraryExportModal: React.FC<LibraryExportModalProps> = ({
   const [isExporting, setIsExporting] = useState(false);
   const [progressText, setProgressText] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [metaTitle, setMetaTitle] = useState('');
+  const [metaTags, setMetaTags] = useState('');
 
   useEffect(() => {
     if (target) {
@@ -104,6 +110,13 @@ export const LibraryExportModal: React.FC<LibraryExportModalProps> = ({
       setIsExporting(false);
       setProgressText('');
       setErrorMessage(null);
+      if (target.kind === 'audio') {
+        setMetaTitle(deriveReadableTitleFromFilename(target.audioName));
+        setMetaTags(target.projectName ? `VoxArt, ${target.projectName}` : 'VoxArt');
+      } else {
+        setMetaTitle('');
+        setMetaTags('');
+      }
     }
   }, [target]);
 
@@ -141,11 +154,20 @@ export const LibraryExportModal: React.FC<LibraryExportModalProps> = ({
     );
     try {
       if (target.kind === 'audio') {
+        const cleanTitle = metaTitle.trim() || deriveReadableTitleFromFilename(target.audioName);
+        const metadata: AudioMetadataOptions = {
+          title: cleanTitle,
+          artist: 'VoxArt Studio',
+          album: target.projectName || 'Bibliothèque VoxArt',
+          genre: 'Voix Off & Studio',
+          tags: metaTags,
+        };
         await onExportSingleAudio({
           audioData: target.audioData,
           audioName: target.audioName,
           exportFormat: selectedFormat,
           convertWavToM4a: selectedFormat === 'm4a',
+          metadata,
           onProgress: setProgressText,
         });
       } else {
@@ -258,6 +280,39 @@ export const LibraryExportModal: React.FC<LibraryExportModalProps> = ({
             </div>
           )}
         </div>
+
+        {/* Embedded ID3 / Audio Tags for Phone Search */}
+        {target.kind === 'audio' && (
+          <div className="bg-[#181825] border border-[#313244] rounded-xl p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-bold text-[#cdd6f4] flex items-center gap-1.5">
+                <Tag className="w-3.5 h-3.5 text-[#f59e0b]" />
+                <span>Titre &amp; Tags intégrés (recherche téléphone)</span>
+              </span>
+              <span className="text-[10px] text-[#a6adc8]">ID3 / Métadonnées</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <input
+                type="text"
+                value={metaTitle}
+                onChange={(e) => setMetaTitle(e.target.value)}
+                disabled={isExporting}
+                placeholder="Titre du morceau"
+                aria-label="Titre du morceau"
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#11111b] border border-[#313244] focus:border-[#89b4fa] outline-none text-xs text-[#cdd6f4] placeholder:text-[#6c7086]"
+              />
+              <input
+                type="text"
+                value={metaTags}
+                onChange={(e) => setMetaTags(e.target.value)}
+                disabled={isExporting}
+                placeholder="Tags (ex: VoxArt, Slam, Podcast)"
+                aria-label="Tags audio"
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#11111b] border border-[#313244] focus:border-[#89b4fa] outline-none text-xs text-[#cdd6f4] placeholder:text-[#6c7086]"
+              />
+            </div>
+          </div>
+        )}
 
         {/* Compatible Format Options (MP3 / M4A / WAV) */}
         {hasAudioItems && (

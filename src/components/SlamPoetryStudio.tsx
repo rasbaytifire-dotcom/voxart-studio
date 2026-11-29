@@ -440,7 +440,7 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
         }
       };
 
-      addToast('Voix off de slam générée ! Vous pouvez la télécharger en WAV.', 'success');
+      addToast('Voix off de slam générée ! Vous pouvez la télécharger en MP3 ou WAV.', 'success');
     } catch (err: any) {
       addToast(err?.message || 'Erreur lors de la synthèse vocale.', 'error');
     } finally {
@@ -624,10 +624,17 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     }
     try {
       const slug = `${sanitizeFileSlug(poemTitle)}_Voix`;
+      const meta = {
+        title: `${poemTitle.trim() || 'Slam'} (Voix Off)`,
+        artist: 'VoxArt Slam Studio',
+        album: selectedProject && selectedProject !== '__NEW__' ? selectedProject : 'Slam & Poésie',
+        genre: 'Slam & Poésie',
+        tags: ['VoxArt', 'Slam', 'Poésie', 'Voix Off'],
+      };
       if (voiceBlob) {
-        await exportAudioBlobAsWav(voiceBlob, slug);
+        await exportAudioBlobAsWav(voiceBlob, slug, meta);
       } else if (voiceAudioUrl) {
-        await exportAudioDataAsWav(voiceAudioUrl, slug);
+        await exportAudioDataAsWav(voiceAudioUrl, slug, meta);
       }
       addToast('Voix générée prête en .WAV !', 'success');
     } catch (err: any) {
@@ -644,11 +651,18 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     setIsMixingAudio(true);
     try {
       const slug = `${sanitizeFileSlug(poemTitle)}_Voix`;
+      const meta = {
+        title: `${poemTitle.trim() || 'Slam'} (Voix Off)`,
+        artist: 'VoxArt Slam Studio',
+        album: selectedProject && selectedProject !== '__NEW__' ? selectedProject : 'Slam & Poésie',
+        genre: 'Slam & Poésie',
+        tags: ['VoxArt', 'Slam', 'Poésie', 'Voix Off'],
+      };
       if (voiceBlob) {
-        await exportAudioBlobAsMp3(voiceBlob, slug);
+        await exportAudioBlobAsMp3(voiceBlob, slug, meta);
       } else if (voiceAudioUrl) {
         const { buffer, mimeType } = await readSourceUrlToArrayBuffer(voiceAudioUrl);
-        await exportAudioBlobAsMp3(new Blob([buffer], { type: mimeType || 'audio/wav' }), slug);
+        await exportAudioBlobAsMp3(new Blob([buffer], { type: mimeType || 'audio/wav' }), slug, meta);
       }
       addToast('Voix prête en .MP3 universel !', 'success');
     } catch (err: any) {
@@ -682,11 +696,19 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       setMixedBlob(resultBlob);
       setMixedAudioUrl(nextMixUrl);
 
+      const mixMeta = {
+        title: `${poemTitle.trim() || 'Slam'} (Mix Final)`,
+        artist: 'VoxArt Slam Studio',
+        album: selectedProject && selectedProject !== '__NEW__' ? selectedProject : 'Slam & Poésie',
+        genre: 'Slam & Poésie',
+        tags: ['VoxArt', 'Slam', 'Poésie', 'Mix'],
+      };
+
       if (format === 'mp3') {
-        await exportAudioBlobAsMp3(resultBlob, `${sanitizeFileSlug(poemTitle)}_Mix_Slam`);
+        await exportAudioBlobAsMp3(resultBlob, `${sanitizeFileSlug(poemTitle)}_Mix_Slam`, mixMeta);
         addToast('Mix (Voix + Musique) prêt en .MP3 universel !', 'success');
       } else {
-        await triggerSafeDownload(resultBlob, `${sanitizeFileSlug(poemTitle)}_Mix_Slam.wav`);
+        await triggerSafeDownload(resultBlob, `${sanitizeFileSlug(poemTitle)}_Mix_Slam.wav`, { metadata: mixMeta });
         addToast('Mix (Voix + Musique) prêt en .WAV !', 'success');
       }
     } catch (err: any) {
@@ -992,9 +1014,9 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   };
 
   return (
-    <div className="bg-[#1e1e2e] border border-[#f59e0b]/40 rounded-2xl p-4 sm:p-6 shadow-2xl space-y-6">
+    <div className="space-y-5">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 pb-4 border-b border-[#313244]">
+      <div className="bg-[#1e1e2e] border border-[#f59e0b]/30 rounded-2xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           <button
             type="button"

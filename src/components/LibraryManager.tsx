@@ -596,10 +596,17 @@ export const LibraryManager: React.FC<LibraryManagerProps> = ({
 
           for (const audio of pData.audios || []) {
             processedAudio++;
+            const trackMeta = {
+              title: audio.name,
+              artist: 'VoxArt Studio',
+              album: projName,
+              genre: 'Voix Off & Studio',
+              tags: ['VoxArt', projName, norm].filter(Boolean),
+            };
             if (exportFormat === 'mp3') {
               onProgress(`Encodage MP3 (${processedAudio}/${audioCount}) : ${audio.name}...`);
               try {
-                const { blob, filename } = await convertAudioDataUrlToMp3(audio.data, audio.name);
+                const { blob, filename } = await convertAudioDataUrlToMp3(audio.data, audio.name, trackMeta);
                 projDir.file(makeUnique(filename), blob);
                 continue;
               } catch (convErr) {
@@ -608,7 +615,7 @@ export const LibraryManager: React.FC<LibraryManagerProps> = ({
             } else if (exportFormat === 'm4a' || convertWavToM4a) {
               onProgress(`Conversion M4A (${processedAudio}/${audioCount}) : ${audio.name}...`);
               try {
-                const { blob, filename } = await convertAudioDataUrlToM4a(audio.data, audio.name);
+                const { blob, filename } = await convertAudioDataUrlToM4a(audio.data, audio.name, trackMeta);
                 projDir.file(makeUnique(filename), blob);
                 continue;
               } catch (convErr) {
@@ -1205,18 +1212,18 @@ export const LibraryManager: React.FC<LibraryManagerProps> = ({
       <LibraryExportModal
         target={exportDialogTarget}
         onClose={() => setExportDialogTarget(null)}
-        onExportSingleAudio={async ({ audioData, audioName, exportFormat, convertWavToM4a, onProgress }) => {
+        onExportSingleAudio={async ({ audioData, audioName, exportFormat, convertWavToM4a, metadata, onProgress }) => {
           if (exportFormat === 'mp3') {
             onProgress(`Encodage MP3 de « ${audioName} » (192 kbps universel)...`);
-            await exportAudioDataAsMp3(audioData, audioName);
+            await exportAudioDataAsMp3(audioData, audioName, metadata);
             showToast(`Audio « ${audioName} » exporté en .MP3 universel !`, "success");
           } else if (exportFormat === 'm4a' || convertWavToM4a) {
             onProgress(`Conversion de « ${audioName} » en M4A (AAC 192 kbps)...`);
-            await exportAudioDataAsM4a(audioData, audioName);
+            await exportAudioDataAsM4a(audioData, audioName, metadata);
             showToast(`Audio « ${audioName} » exporté en M4A (AAC) !`, "success");
           } else {
             onProgress(`Préparation du fichier WAV « ${audioName} »...`);
-            await exportAudioDataAsWav(audioData, audioName);
+            await exportAudioDataAsWav(audioData, audioName, metadata);
             showToast(`Audio « ${audioName} » exporté en WAV !`, "success");
           }
         }}

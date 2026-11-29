@@ -20,6 +20,7 @@ import {
   createSafePanner, SafePanNode 
 } from '../utils/africanAudioEngine';
 import { exportAudioBlobAsMp3, triggerSafeDownload } from '../utils/audioExport';
+import { playTaskCompletedSound } from '../utils/soundNotifications';
 
 interface AfricanRhythmStudioProps {
   onBackToStudio?: () => void;
@@ -620,10 +621,20 @@ export const AfricanRhythmStudio: React.FC<AfricanRhythmStudioProps> = ({
       setRenderedAudioBlob(blob);
       setRenderedAudioUrl(url);
 
-      const filename = `${exportFileName || 'Rythme_Africain'}.wav`;
-      await triggerSafeDownload(blob, filename);
+      const rawName = exportFileName || composition.name || 'Rythme_Africain';
+      const filename = `${rawName}.wav`;
+      await triggerSafeDownload(blob, filename, {
+        metadata: {
+          title: rawName,
+          artist: 'VoxArt Studio Rythmes',
+          album: 'Rythmes Africains',
+          genre: 'Rythme Africain',
+          tags: ['VoxArt', 'Rythme Africain', `${composition.bpm}BPM`],
+        },
+      });
 
       setSaveSuccessMsg(`Fichier ${filename} généré en qualité Master (44.1kHz WAV) et téléchargé !`);
+      void playTaskCompletedSound();
     } catch (err) {
       console.error("Export error:", err);
       setSaveSuccessMsg(null);
@@ -642,10 +653,17 @@ export const AfricanRhythmStudio: React.FC<AfricanRhythmStudioProps> = ({
       setRenderedAudioBlob(wavBlob);
       setRenderedAudioUrl(url);
 
-      const rawName = exportFileName || 'Rythme_Africain';
-      await exportAudioBlobAsMp3(wavBlob, rawName);
+      const rawName = exportFileName || composition.name || 'Rythme_Africain';
+      await exportAudioBlobAsMp3(wavBlob, rawName, {
+        title: rawName,
+        artist: 'VoxArt Studio Rythmes',
+        album: 'Rythmes Africains',
+        genre: 'Rythme Africain',
+        tags: ['VoxArt', 'Rythme Africain', `${composition.bpm}BPM`],
+      });
 
       setSaveSuccessMsg(`Fichier ${rawName}.mp3 encodé en MP3 universel (192 kbps) et prêt sur votre appareil !`);
+      void playTaskCompletedSound();
     } catch (err) {
       console.error("MP3 export error:", err);
     } finally {
@@ -675,6 +693,7 @@ export const AfricanRhythmStudio: React.FC<AfricanRhythmStudioProps> = ({
           onSaveToLibrary(blob!, base64Data, exportFileName || composition.name, composition);
         }
         setSaveSuccessMsg(`Rythme enregistré avec succès dans la Bibliothèque VoxArt sous "${exportFileName}" !`);
+        void playTaskCompletedSound();
       };
       reader.readAsDataURL(blob);
     } catch (err) {
@@ -710,10 +729,10 @@ export const AfricanRhythmStudio: React.FC<AfricanRhythmStudioProps> = ({
   };
 
   return (
-    <div className="bg-[#140c06] text-[#fef3c7] rounded-3xl border-2 border-[#fbbf24]/30 shadow-2xl overflow-hidden flex flex-col space-y-4 p-4 sm:p-6 transition-all animate-fadeIn">
+    <div className="text-[#fef3c7] flex flex-col space-y-4 transition-all animate-fadeIn">
       
       {/* Top Header & Navigation Banner */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#fbbf24]/20 pb-4">
+      <div className="bg-[#140c06] rounded-2xl border border-[#fbbf24]/25 p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           {onBackToStudio && (
             <button

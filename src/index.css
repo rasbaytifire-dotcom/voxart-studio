@@ -1,13 +1,26 @@
 @import "tailwindcss";
 
+/* Palette RGB de base (Thème Ardoise Studio par défaut) */
+:root,
+[data-visual-theme="slate_pro"] {
+  --vox-canvas-rgb: 24, 24, 37;
+  --vox-card-rgb: 30, 30, 46;
+  --vox-deep-rgb: 17, 17, 27;
+  --vox-elevated-rgb: 49, 50, 68;
+}
+
 /* Thème Noir & Or — Afrofuturisme Endogène du Studio RidiaLArt-Vision */
 [data-visual-theme="obsidian_gold"] {
   --vox-canvas: #070605;
-  --vox-canvas-glass: rgba(7, 6, 5, 0.88);
+  --vox-canvas-rgb: 7, 6, 5;
+  --vox-canvas-glass: rgba(7, 6, 5, 0.52);
   --vox-card: #110e0a;
-  --vox-card-glass: rgba(17, 14, 10, 0.84);
+  --vox-card-rgb: 17, 14, 10;
+  --vox-card-glass: rgba(17, 14, 10, 0.56);
   --vox-deep: #040302;
+  --vox-deep-rgb: 4, 3, 2;
   --vox-elevated: #1b1610;
+  --vox-elevated-rgb: 27, 22, 16;
   --vox-border: rgba(217, 155, 38, 0.34);
   --vox-border-strong: rgba(251, 191, 36, 0.52);
   --vox-accent: #f59e0b;
@@ -20,11 +33,14 @@
 /* Thème Indigo Ancestral & Or */
 [data-visual-theme="royal_indigo"] {
   --vox-canvas: #090b18;
-  --vox-canvas-glass: rgba(9, 11, 24, 0.88);
+  --vox-canvas-rgb: 9, 11, 24;
+  --vox-canvas-glass: rgba(9, 11, 24, 0.52);
   --vox-card: #111428;
-  --vox-card-glass: rgba(17, 20, 40, 0.84);
+  --vox-card-rgb: 17, 20, 40;
   --vox-deep: #060711;
+  --vox-deep-rgb: 6, 7, 17;
   --vox-elevated: #1a1f3d;
+  --vox-elevated-rgb: 26, 31, 61;
   --vox-border: rgba(129, 140, 248, 0.34);
   --vox-border-strong: rgba(251, 191, 36, 0.45);
   --vox-accent: #f59e0b;
@@ -166,17 +182,196 @@
   accent-color: var(--vox-accent-bright);
 }
 
-/* Transparence contrôlée lorsque un fond d'écran est actif */
+/* ============================================================================
+   Effet Verre Transparent & Contours Fins des Briques (fond d'écran net)
+   ============================================================================ */
 [data-has-wallpaper="true"] {
   background-color: transparent !important;
 }
 
-[data-has-wallpaper="true"] .bg-\[\#1e1e2e\] {
-  background-color: var(--vox-card-glass, rgba(30, 30, 46, 0.84));
-  backdrop-filter: blur(10px);
+/* Cartes principales et briques : fond transparent + flou réglable (0px par défaut = net) */
+[data-visual-theme][data-has-wallpaper="true"] :is(
+  .bg-\[\#1e1e2e\],
+  .bg-\[\#1e1e2e\]\/60,
+  .bg-\[\#1e1e2e\]\/80,
+  .bg-\[\#1e1e2e\]\/90,
+  .bg-\[\#1e1e2e\]\/95,
+  .bg-\[\#140c06\],
+  .bg-\[\#140c06\]\/60,
+  .bg-\[\#140c06\]\/80,
+  .bg-\[\#1c0f04\],
+  .bg-\[\#1c0f04\]\/90,
+  .bg-\[\#1c0f04\]\/95,
+  .bg-\[\#232338\],
+  .bg-\[\#232433\],
+  .bg-\[\#241307\]
+) {
+  background-color: rgba(var(--vox-card-rgb), var(--vox-panel-alpha, 0.08)) !important;
+  background-image: none;
+  -webkit-backdrop-filter: var(--vox-blur, none);
+  backdrop-filter: var(--vox-blur, none);
+  box-shadow: none;
 }
 
-[data-has-wallpaper="true"] .bg-\[\#181825\]\/95,
-[data-has-wallpaper="true"] .bg-\[\#181825\]\/90 {
-  background-color: var(--vox-canvas-glass, rgba(24, 24, 37, 0.82));
+/* Bannières en dégradé sombre : transparentes avec contour fin */
+[data-visual-theme][data-has-wallpaper="true"] .from-\[\#181825\] {
+  background-color: rgba(var(--vox-card-rgb), var(--vox-panel-alpha, 0.08)) !important;
+  background-image: none !important;
+  -webkit-backdrop-filter: var(--vox-blur, none);
+  backdrop-filter: var(--vox-blur, none);
+  box-shadow: none;
 }
+
+/* Surfaces secondaires (briques rubriques) */
+[data-visual-theme][data-has-wallpaper="true"] :is(
+  .bg-\[\#181825\],
+  .bg-\[\#181825\]\/50,
+  .bg-\[\#181825\]\/70,
+  .bg-\[\#181825\]\/80
+) {
+  background-color: rgba(var(--vox-canvas-rgb), var(--vox-surface-alpha, 0.05)) !important;
+  background-image: none;
+  -webkit-backdrop-filter: var(--vox-blur, none);
+  backdrop-filter: var(--vox-blur, none);
+  box-shadow: none;
+}
+
+/* En-tête collant en verre transparent */
+[data-visual-theme][data-has-wallpaper="true"] > header,
+[data-visual-theme][data-has-wallpaper="true"] > .sticky,
+[data-visual-theme][data-has-wallpaper="true"] header.bg-\[\#181825\]\/95,
+[data-visual-theme][data-has-wallpaper="true"] .bg-\[\#181825\]\/90 {
+  background-color: rgba(var(--vox-canvas-rgb), var(--vox-header-alpha, 0.16)) !important;
+  background-image: none;
+  -webkit-backdrop-filter: var(--vox-blur, none);
+  backdrop-filter: var(--vox-blur, none);
+  box-shadow: none;
+}
+
+/* Champs de saisie, listes et zones profondes */
+[data-visual-theme][data-has-wallpaper="true"] :is(
+  .bg-\[\#11111b\],
+  .bg-\[\#11111b\]\/20,
+  .bg-\[\#11111b\]\/30,
+  .bg-\[\#11111b\]\/50,
+  .bg-\[\#11111b\]\/60,
+  .bg-\[\#11111b\]\/70,
+  .bg-\[\#11111b\]\/80,
+  .bg-\[\#11111b\]\/90,
+  .bg-\[\#11111b\]\/95,
+  .bg-\[\#1c0f04\]\/20,
+  .bg-\[\#0d0703\],
+  .bg-\[\#090502\]
+) {
+  background-color: rgba(var(--vox-deep-rgb), var(--vox-deep-alpha, 0.06)) !important;
+  box-shadow: none;
+}
+
+/* ANTI-EMPILEMENT : les sous-briques imbriquées ne cumulent ni flou ni opacité */
+[data-visual-theme][data-has-wallpaper="true"] :is(
+  .bg-\[\#1e1e2e\],
+  .bg-\[\#181825\],
+  .bg-\[\#140c06\],
+  .bg-\[\#1c0f04\]
+) :is(
+  .bg-\[\#1e1e2e\],
+  .bg-\[\#1e1e2e\]\/60,
+  .bg-\[\#1e1e2e\]\/80,
+  .bg-\[\#1e1e2e\]\/90,
+  .bg-\[\#1e1e2e\]\/95,
+  .bg-\[\#181825\],
+  .bg-\[\#181825\]\/50,
+  .bg-\[\#181825\]\/70,
+  .bg-\[\#181825\]\/80,
+  .bg-\[\#11111b\],
+  .bg-\[\#11111b\]\/20,
+  .bg-\[\#11111b\]\/30,
+  .bg-\[\#11111b\]\/50,
+  .bg-\[\#11111b\]\/60,
+  .bg-\[\#11111b\]\/70,
+  .bg-\[\#11111b\]\/80,
+  .bg-\[\#11111b\]\/95,
+  .bg-\[\#140c06\],
+  .bg-\[\#140c06\]\/60,
+  .bg-\[\#140c06\]\/80,
+  .bg-\[\#232338\],
+  .bg-\[\#232433\],
+  .bg-\[\#241307\],
+  .bg-\[\#28293d\],
+  .bg-\[\#2e190a\]
+) {
+  background-color: rgba(var(--vox-deep-rgb), var(--vox-nested-alpha, 0.03)) !important;
+  background-image: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: none;
+}
+
+/* Boutons et contrôles secondaires légers */
+[data-visual-theme][data-has-wallpaper="true"] :is(
+  .bg-\[\#313244\],
+  .bg-\[\#313244\]\/40,
+  .bg-\[\#313244\]\/50,
+  .bg-\[\#313244\]\/60,
+  .bg-\[\#313244\]\/70,
+  .bg-\[\#2d1807\]
+) {
+  background-color: rgba(var(--vox-elevated-rgb), var(--vox-control-alpha, 0.18)) !important;
+  -webkit-backdrop-filter: var(--vox-blur, none);
+  backdrop-filter: var(--vox-blur, none);
+  box-shadow: none;
+}
+
+/* Contours des briques très fins (1px net) */
+[data-visual-theme][data-has-wallpaper="true"] main :is(.border-2, .border) {
+  border-width: 1px !important;
+}
+
+[data-visual-theme="slate_pro"][data-has-wallpaper="true"] :is(
+  .border-\[\#313244\], .border-\[\#313244\]\/40, .border-\[\#313244\]\/50, .border-\[\#313244\]\/60, .border-\[\#313244\]\/70, .border-\[\#313244\]\/80,
+  .border-\[\#45475a\], .border-\[\#45475a\]\/30, .border-\[\#45475a\]\/40, .border-\[\#45475a\]\/50, .border-\[\#45475a\]\/60
+) {
+  border-color: rgba(255, 255, 255, 0.16) !important;
+}
+
+[data-visual-theme="obsidian_gold"][data-has-wallpaper="true"] :is(
+  .border-\[\#313244\], .border-\[\#313244\]\/40, .border-\[\#313244\]\/50, .border-\[\#313244\]\/60, .border-\[\#313244\]\/70, .border-\[\#313244\]\/80,
+  .border-\[\#45475a\], .border-\[\#45475a\]\/30, .border-\[\#45475a\]\/40, .border-\[\#45475a\]\/50, .border-\[\#45475a\]\/60
+) {
+  border-color: rgba(251, 191, 36, 0.22) !important;
+}
+
+[data-visual-theme="royal_indigo"][data-has-wallpaper="true"] :is(
+  .border-\[\#313244\], .border-\[\#313244\]\/40, .border-\[\#313244\]\/50, .border-\[\#313244\]\/60, .border-\[\#313244\]\/70, .border-\[\#313244\]\/80,
+  .border-\[\#45475a\], .border-\[\#45475a\]\/30, .border-\[\#45475a\]\/40, .border-\[\#45475a\]\/50, .border-\[\#45475a\]\/60
+) {
+  border-color: rgba(165, 180, 252, 0.22) !important;
+}
+
+/* Modales et boîtes de dialogue lisibles */
+[data-visual-theme][data-has-wallpaper="true"] .fixed .bg-\[\#1e1e2e\],
+[data-visual-theme][data-has-wallpaper="true"] .fixed .bg-\[\#181825\],
+[data-visual-theme][data-has-wallpaper="true"] [role="dialog"].bg-\[\#1e1e2e\],
+[data-visual-theme][data-has-wallpaper="true"] [role="dialog"].bg-\[\#181825\] {
+  background-color: rgba(var(--vox-card-rgb), 0.72) !important;
+  background-image: none;
+  -webkit-backdrop-filter: var(--vox-blur, blur(8px));
+  backdrop-filter: var(--vox-blur, blur(8px));
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+/* Ombre discrète sous les textes clairs pour rester net sur tout fond d'écran */
+[data-visual-theme][data-has-wallpaper="true"] main :is(h1, h2, h3, h4, label, p, span) {
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.55);
+}
+
+[data-visual-theme][data-has-wallpaper="true"] main :is(.text-\[\#11111b\], .text-\[\#1c0f04\], .text-\[\#11111b\] *, .text-\[\#1c0f04\] *) {
+  text-shadow: none;
+}
+
+/* Lisibilité garantie des menus déroulants natifs */
+[data-visual-theme] select option {
+  background-color: var(--vox-card, #1e1e2e);
+  color: var(--vox-text, #cdd6f4);
+}
+

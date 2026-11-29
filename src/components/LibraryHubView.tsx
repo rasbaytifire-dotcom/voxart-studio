@@ -27,6 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AudioMetadataOptions,
   LibraryExportAudioFormat,
   exportAudioDataAsM4a,
   exportAudioDataAsMp3,
@@ -88,9 +89,9 @@ interface LibraryHubViewProps {
   onPlayAudio: (dataUrl: string) => Promise<void> | void;
   onRenameAudio: (projectName: string, idx: number) => void;
   onShareAudio: (dataUrl: string, filename: string) => Promise<void> | void;
-  onExportAudioWav?: (dataUrl: string, filename: string) => Promise<void> | void;
-  onExportAudioM4a?: (dataUrl: string, filename: string) => Promise<void> | void;
-  onExportAudioMp3?: (dataUrl: string, filename: string) => Promise<void> | void;
+  onExportAudioWav?: (dataUrl: string, filename: string, metadata?: AudioMetadataOptions) => Promise<void> | void;
+  onExportAudioM4a?: (dataUrl: string, filename: string, metadata?: AudioMetadataOptions) => Promise<void> | void;
+  onExportAudioMp3?: (dataUrl: string, filename: string, metadata?: AudioMetadataOptions) => Promise<void> | void;
   onDeleteAudio: (projectName: string, idx: number) => void;
   onEditRhythm: (itemName: string) => void;
   onUseAudioAsBackingTrack: (dataUrl: string, itemName: string) => void;
@@ -236,20 +237,22 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
     audioName,
     exportFormat,
     convertWavToM4a,
+    metadata,
     onProgress,
   }: {
     audioData: string;
     audioName: string;
     exportFormat: LibraryExportAudioFormat;
     convertWavToM4a: boolean;
+    metadata?: AudioMetadataOptions;
     onProgress: (msg: string) => void;
   }) => {
     if (exportFormat === 'mp3') {
       onProgress(`Encodage MP3 de « ${audioName} » (192 kbps universel)...`);
       if (onExportAudioMp3) {
-        await onExportAudioMp3(audioData, audioName);
+        await onExportAudioMp3(audioData, audioName, metadata);
       } else {
-        await exportAudioDataAsMp3(audioData, audioName);
+        await exportAudioDataAsMp3(audioData, audioName, metadata);
       }
       return;
     }
@@ -257,18 +260,18 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
     if (exportFormat === 'm4a' || convertWavToM4a) {
       onProgress(`Conversion de « ${audioName} » en M4A (AAC 192 kbps)...`);
       if (onExportAudioM4a) {
-        await onExportAudioM4a(audioData, audioName);
+        await onExportAudioM4a(audioData, audioName, metadata);
       } else {
-        await exportAudioDataAsM4a(audioData, audioName);
+        await exportAudioDataAsM4a(audioData, audioName, metadata);
       }
       return;
     }
 
     onProgress(`Préparation du fichier WAV « ${audioName} »...`);
     if (onExportAudioWav) {
-      await onExportAudioWav(audioData, audioName);
+      await onExportAudioWav(audioData, audioName, metadata);
     } else {
-      await exportAudioDataAsWav(audioData, audioName);
+      await exportAudioDataAsWav(audioData, audioName, metadata);
     }
   };
 

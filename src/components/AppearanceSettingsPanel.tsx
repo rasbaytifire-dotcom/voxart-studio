@@ -246,26 +246,129 @@ export const AppearanceSettingsPanel: React.FC<AppearanceSettingsPanelProps> = (
           })}
         </div>
 
-        {/* Opacité du voile de lisibilité */}
+        {/* Réglages de transparence : presets verre + curseurs précis */}
         {config.wallpaperId !== 'none' && (
-          <div className="pt-1 space-y-1">
-            <div className="flex items-center justify-between text-[11px] text-[#a6adc8]">
-              <span>Voile sombre de lisibilité :</span>
-              <span className="font-mono tabular-nums font-semibold text-[#cdd6f4]">
-                {Math.round(config.wallpaperScrim * 100)}%
-              </span>
+          <div className="pt-3 space-y-3 border-t border-[#313244]/70">
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-semibold text-[#cdd6f4]">
+                Préréglages Effet Verre
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {[
+                  { label: 'Verre Pur 100%', opacity: 0, scrim: 0.05, blur: 0 },
+                  { label: 'Cristal Net 92%', opacity: 0.08, scrim: 0.08, blur: 0 },
+                  { label: 'Givré Léger 4px', opacity: 0.15, scrim: 0.12, blur: 4 },
+                  { label: 'Dépoli Doux 10px', opacity: 0.25, scrim: 0.2, blur: 10 },
+                ].map((preset) => {
+                  const isActive =
+                    Math.abs((config.panelOpacity ?? 0.08) - preset.opacity) <= 0.02 &&
+                    Math.abs((config.wallpaperScrim ?? 0.08) - preset.scrim) <= 0.03 &&
+                    Math.abs((config.panelBlur ?? 0) - preset.blur) <= 1;
+                  return (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() =>
+                        onChangeConfig({
+                          ...config,
+                          panelOpacity: preset.opacity,
+                          wallpaperScrim: preset.scrim,
+                          panelBlur: preset.blur,
+                          glassVersion: 3,
+                        })
+                      }
+                      className={`min-h-[38px] px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold transition-all cursor-pointer ${
+                        isActive
+                          ? 'bg-[#89b4fa]/20 border-[#89b4fa] text-[#89b4fa]'
+                          : 'bg-[#11111b] border-[#313244] text-[#cdd6f4] hover:border-[#45475a]'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-            <input
-              type="range"
-              min={0.35}
-              max={0.9}
-              step={0.05}
-              value={config.wallpaperScrim}
-              onChange={(e) =>
-                onChangeConfig({ ...config, wallpaperScrim: parseFloat(e.target.value) })
-              }
-              className="w-full accent-[#89b4fa]"
-            />
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[11px] text-[#a6adc8]">
+                <span>Transparence des briques (rubriques) :</span>
+                <span className="font-mono tabular-nums font-semibold text-[#cdd6f4]">
+                  {Math.round((1 - (config.panelOpacity ?? 0.08)) * 100)}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.25}
+                max={1}
+                step={0.02}
+                value={Number((1 - (config.panelOpacity ?? 0.08)).toFixed(2))}
+                onChange={(e) =>
+                  onChangeConfig({
+                    ...config,
+                    panelOpacity: Number((1 - parseFloat(e.target.value)).toFixed(2)),
+                    glassVersion: 3,
+                  })
+                }
+                className="w-full accent-[#89b4fa]"
+              />
+              <div className="flex items-center justify-between text-[10px] text-[#a6adc8]/80">
+                <span>Teinté</span>
+                <span>100% Transparent (contours seuls)</span>
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[11px] text-[#a6adc8]">
+                <span>Flou du verre (netteté du fond) :</span>
+                <span className="font-mono tabular-nums font-semibold text-[#cdd6f4]">
+                  {config.panelBlur ?? 0} px {(config.panelBlur ?? 0) === 0 ? '· Net' : ''}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={20}
+                step={1}
+                value={config.panelBlur ?? 0}
+                onChange={(e) =>
+                  onChangeConfig({
+                    ...config,
+                    panelBlur: parseInt(e.target.value, 10),
+                    glassVersion: 3,
+                  })
+                }
+                className="w-full accent-[#89b4fa]"
+              />
+              <div className="flex items-center justify-between text-[10px] text-[#a6adc8]/80">
+                <span>0 px (Fond parfaitement net)</span>
+                <span>20 px (Givré fort)</span>
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[11px] text-[#a6adc8]">
+                <span>Voile sombre sur le fond d'écran :</span>
+                <span className="font-mono tabular-nums font-semibold text-[#cdd6f4]">
+                  {Math.round(config.wallpaperScrim * 100)}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={0.75}
+                step={0.05}
+                value={config.wallpaperScrim}
+                onChange={(e) =>
+                  onChangeConfig({
+                    ...config,
+                    wallpaperScrim: parseFloat(e.target.value),
+                    glassVersion: 3,
+                  })
+                }
+                className="w-full accent-[#89b4fa]"
+              />
+            </div>
           </div>
         )}
       </div>
