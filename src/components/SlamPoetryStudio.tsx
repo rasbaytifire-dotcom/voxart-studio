@@ -26,18 +26,44 @@ import {
   Smartphone,
   Monitor,
   Square as SquareIcon,
+  FileUp,
+  BookOpen,
+  Clock,
+  Tag,
 } from 'lucide-react';
+import { TextToneBadge } from './TextToneBadge';
+import { detectTextToneRealTime } from '../utils/textToneDetector';
 import { CustomVoiceProfile } from '../types/voiceProfile';
 import { SoundscapeId } from '../types/rhythm';
 import {
+  LibraryProjectData,
+  MediaMacroType,
+  MediaSubCategory,
+  MEDIA_SUBCATEGORY_LIST,
+  getSubCategoryMeta,
+  inferMediaSubCategory,
+} from '../types/media';
+import {
   BASE_GEMINI_VOICES,
+  extractCustomVoiceId,
   isCustomVoiceId,
   toCustomVoiceOptionId,
   resolveVoicePayloadForTTS,
 } from '../utils/customVoiceStorage';
+import {
+  getAuthorBioForId3,
+  getIncludeRichProjectId3Preference,
+  setIncludeRichProjectId3Preference,
+} from '../utils/audioMetadata';
 import { authFetch, apiAuthStore, safeJsonResponse } from '../services/apiAuth';
 import { cleanTextForSpeech } from '../utils/textCleaner';
-import { buildSlamSubtitles, computeSlamMetrics } from '../utils/slamMetrics';
+import {
+  buildSlamSubtitles,
+  buildWordPlaybackTimeline,
+  computeAutoTempoForDuration,
+  computeSlamMetrics,
+  formatMinutesSeconds,
+} from '../utils/slamMetrics';
 import {
   DEFAULT_SOUNDSCAPES,
   TRADITIONAL_RHYTHM_PRESETS,
@@ -45,6 +71,7 @@ import {
   renderCompositionToWav,
 } from '../utils/africanAudioEngine';
 import {
+  adaptAudioDurationToTarget,
   audioBufferToWavBlob,
   compressWavForUpload,
   exportAudioBlobAsMp3,
@@ -52,18 +79,27 @@ import {
   exportAudioDataAsWav,
   presentReadyDownload,
   readSourceUrlToArrayBuffer,
+  saveImageToPhoneGallery,
   triggerSafeDownload,
 } from '../utils/audioExport';
 import { renderStudioMixWithDucking } from '../utils/audioDuckingEngine';
 import { SlamPoetryEditor } from './SlamPoetryEditor';
 import { LiteraryExpertAssistant } from './LiteraryExpertAssistant';
+import { LibraryMediaPickerModal, PickedLibraryMediaItem } from './LibraryMediaPickerModal';
+import { useResolvedMediaUrl } from './ResolvedMedia';
 
 interface SlamPoetryStudioProps {
   apiKey: string;
   customVoices: CustomVoiceProfile[];
-  library: Record<string, any>;
+  library: Record<string, LibraryProjectData>;
   addToast: (msg: string, type?: 'info' | 'success' | 'error' | 'warning') => void;
-  onSaveAssetToProject: (projectName: string, category: 'audios' | 'texts' | 'videos', name: string, data: string) => void;
+  onSaveAssetToProject: (
+    projectName: string,
+    category: 'audios' | 'texts' | 'videos' | 'images',
+    name: string,
+    data: string,
+    subCategory?: MediaSubCategory
+  ) => void;
   onCreateProject?: (projectName: string) => void;
   onBackToHome: () => void;
 }
@@ -247,13 +283,30 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     [poemText, cadenceWpm]
   );
 
-  // Voice State
+  // Voice State (TTS, Phone Import, or Library)
   const [selectedVoice, setSelectedVoice] = useState<string>('Charon');
+  const [ttsModel, setTtsModel] = useState<'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts'>('gemini-3.8-flash-lite-tts');
+  const [ttsLanguage, setTtsLanguage] = useState<string>('Français');
+  const [includeRichId3, setIncludeRichId3] = useState<boolean>(() => getIncludeRichProjectId3Preference());
+  const [voiceSourceTab, setVoiceSourceTab] = useState<'tts' | 'upload' | 'library'>('tts');
+  const [voiceSourceLabel, setVoiceSourceLabel] = useState<string | null>(null);
   const [isGeneratingVoice, setIsGeneratingVoice] = useState<boolean>(false);
   const [voiceAudioUrl, setVoiceAudioUrl] = useState<string | null>(null);
   const [voiceBlob, setVoiceBlob] = useState<Blob | null>(null);
   const [measuredVoiceDuration, setMeasuredVoiceDuration] = useState<number | null>(null);
   const [voiceVolume, setVoiceVolume] = useState<number>(1.0);
+  const [isAdaptingVoiceDuration, setIsAdaptingVoiceDuration] = useState<boolean>(false);
+
+  const selectedVoiceDisplayLabel = useMemo(() => {
+    if (isCustomVoiceId(selectedVoice)) {
+      const id = extractCustomVoiceId(selectedVoice);
+      return customVoices.find((cv) => cv.id === id)?.name || 'Voix Perso';
+    }
+    return selectedVoice;
+  }, [selectedVoice, customVoices]);
+
+  // Pending imported text conflict prompt (Remplacer vs Insérer)
+  const [pendingImportedText, setPendingImportedText] = useState<{ name: string; content: string } | null>(null);
 
   // Background Music State
   const [bgMusicUrl, setBgMusicUrl] = useState<string | null>(null);
@@ -261,6 +314,8 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   const [bgMusicDurationSec, setBgMusicDurationSec] = useState<number | null>(null);
   const [bgMusicVolume, setBgMusicVolume] = useState<number>(0.28);
   const [bgMusicSourceTab, setBgMusicSourceTab] = useState<'studio' | 'upload' | 'library'>('studio');
+  const [bgLibScope, setBgLibScope] = useState<'current' | 'all'>('all');
+  const [bgLibSubFilter, setBgLibSubFilter] = useState<MediaSubCategory | 'all'>('all');
   const [isGeneratingBgMusic, setIsGeneratingBgMusic] = useState<boolean>(false);
   const [isPreviewingBgOnly, setIsPreviewingBgOnly] = useState<boolean>(false);
 
@@ -269,10 +324,29 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   const [mixedBlob, setMixedBlob] = useState<Blob | null>(null);
   const [isMixingAudio, setIsMixingAudio] = useState<boolean>(false);
 
-  // Illustration / Image State
+  // Illustration / Photo / Background Video State
   const [imageUrl, setImageUrl] = useState<string | null>(null);
+  const [imageIsPhoto, setImageIsPhoto] = useState<boolean>(false);
   const [imagePrompt, setImagePrompt] = useState<string>('Afrofuturistic poetic art, neon colors, cinematic lighting, 8k');
   const [isGeneratingImage, setIsGeneratingImage] = useState<boolean>(false);
+  const [bgVideoUrl, setBgVideoUrl] = useState<string | null>(null);
+  const [bgVideoBlob, setBgVideoBlob] = useState<Blob | null>(null);
+  const [bgVideoTitle, setBgVideoTitle] = useState<string | null>(null);
+
+  // Reusable Cross-Project Picker Modal State
+  const [pickerConfig, setPickerConfig] = useState<{
+    isOpen: boolean;
+    target: 'text' | 'voice' | 'bg_music' | 'visual';
+    title: string;
+    allowedMacroTypes: MediaMacroType[];
+    initialSubCategory: MediaSubCategory | 'all';
+  }>({
+    isOpen: false,
+    target: 'text',
+    title: '',
+    allowedMacroTypes: ['texts'],
+    initialSubCategory: 'all',
+  });
 
   // Video Format (9:16 Vertical Smartphone by default) & Subtitle Display Settings
   const [videoFormat, setVideoFormat] = useState<'9:16' | '16:9' | '1:1'>('9:16');
@@ -295,28 +369,47 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   const musicAudioRef = useRef<HTMLAudioElement | null>(null);
   const bgFileInputRef = useRef<HTMLInputElement | null>(null);
   const imageFileInputRef = useRef<HTMLInputElement | null>(null);
+  const textFileInputRef = useRef<HTMLInputElement | null>(null);
+  const voiceFileInputRef = useRef<HTMLInputElement | null>(null);
+  const bgVideoFileInputRef = useRef<HTMLInputElement | null>(null);
   const animFrameRef = useRef<number | null>(null);
+
+  const resolvedImageUrl = useResolvedMediaUrl(imageUrl);
+  const resolvedBgVideoUrl = useResolvedMediaUrl(bgVideoUrl);
+  const resolvedVoiceUrl = useResolvedMediaUrl(voiceAudioUrl);
+  const resolvedBgMusicUrl = useResolvedMediaUrl(bgMusicUrl);
 
   const effectiveDuration = measuredVoiceDuration || Math.max(4, estimatedMetrics.estimatedSeconds);
 
-  // Flatten all saved library audio tracks so user can load them as background music
+  // Flatten saved library audio tracks with project scope & fine sub-category filters
   const libraryAudioTracks = useMemo(() => {
-    const items: Array<{ projectName: string; id: number; name: string; data: string }> = [];
-    Object.entries(library || {}).forEach(([projName, projData]) => {
+    const items: Array<{ projectName: string; id: number; name: string; data: string; subCategory: MediaSubCategory }> = [];
+    const targetNames =
+      bgLibScope === 'current'
+        ? selectedProject && library?.[selectedProject]
+          ? [selectedProject]
+          : []
+        : Object.keys(library || {});
+
+    targetNames.forEach((projName) => {
+      const projData = library?.[projName];
       const audios = Array.isArray(projData?.audios) ? projData.audios : [];
-      audios.forEach((a: any) => {
-        if (a?.data) {
+      audios.forEach((a) => {
+        if (a?.data && a.data !== '__LOCAL_ONLY__') {
+          const sub = inferMediaSubCategory('audios', a.name, a.subCategory);
+          if (bgLibSubFilter !== 'all' && sub !== bgLibSubFilter) return;
           items.push({
             projectName: projName,
             id: a.id || Math.random(),
             name: a.name || 'Audio sans titre',
             data: a.data,
+            subCategory: sub,
           });
         }
       });
     });
     return items;
-  }, [library]);
+  }, [library, bgLibScope, selectedProject, bgLibSubFilter]);
 
   // Keep audio element volumes synchronized in real time
   useEffect(() => {
@@ -337,19 +430,20 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
       if (voiceAudioUrl?.startsWith('blob:')) URL.revokeObjectURL(voiceAudioUrl);
       if (bgMusicUrl?.startsWith('blob:')) URL.revokeObjectURL(bgMusicUrl);
+      if (bgVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(bgVideoUrl);
       if (mixedAudioUrl?.startsWith('blob:')) URL.revokeObjectURL(mixedAudioUrl);
       if (compiledVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(compiledVideoUrl);
     };
   }, []);
 
-  // Measure background music duration whenever bgMusicUrl changes
+  // Measure background music duration whenever resolvedBgMusicUrl changes
   useEffect(() => {
-    if (!bgMusicUrl) {
+    if (!resolvedBgMusicUrl) {
       setBgMusicDurationSec(null);
       return;
     }
     let cancelled = false;
-    const probe = new Audio(bgMusicUrl);
+    const probe = new Audio(resolvedBgMusicUrl);
     probe.onloadedmetadata = () => {
       if (!cancelled && probe.duration && Number.isFinite(probe.duration) && probe.duration > 0) {
         setBgMusicDurationSec(Math.round(probe.duration));
@@ -358,7 +452,7 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [bgMusicUrl]);
+  }, [resolvedBgMusicUrl]);
 
   // Auto-generate smartphone-friendly SRT segments stripped of raw prosody tags
   useEffect(() => {
@@ -374,7 +468,7 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     setMixedBlob(null);
   };
 
-  // Handle Voice Generation via TTS
+  // Handle Voice Generation via Gemini TTS
   const handleGenerateVoice = async () => {
     const clean = cleanTextForSpeech(poemText.trim());
     if (!clean) {
@@ -383,13 +477,14 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     }
 
     setIsGeneratingVoice(true);
+    const detectedTone = detectTextToneRealTime(poemText);
     const effectiveKey = (apiKey && apiKey.trim()) || apiAuthStore.getKey();
     const resolved = resolveVoicePayloadForTTS(
       selectedVoice,
       customVoices,
-      'gemini-3.8-flash-lite-tts',
+      ttsModel,
       'Masculin / Neutre',
-      `voix posée, expressive et théâtrale pour slam et poésie (débit ~${cadenceWpm} mots/min)`
+      `voix posée, expressive et théâtrale (tonalité ${detectedTone.label}, débit ~${cadenceWpm} mots/min, langue ${ttsLanguage})`
     );
 
     try {
@@ -400,7 +495,7 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
           text: clean,
           voiceName: resolved.voiceName,
           model: resolved.model,
-          language: 'Français',
+          language: ttsLanguage,
           gender: resolved.gender,
           style: resolved.style,
           customVoiceStyle: resolved.customVoiceStyle,
@@ -425,26 +520,178 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
         bytes[2] === 0x46 &&
         bytes[3] === 0x46;
       const blob = new Blob([bytes], { type: isRiffWav ? 'audio/wav' : 'audio/mp3' });
-      const url = URL.createObjectURL(blob);
+      setCurrentTime(0);
+      setIsPlaying(false);
+      await applyVoiceBlob(blob, `Gemini TTS (${selectedVoiceDisplayLabel} · ${ttsLanguage})`);
 
-      if (voiceAudioUrl?.startsWith('blob:')) URL.revokeObjectURL(voiceAudioUrl);
-      setVoiceAudioUrl(url);
-      setVoiceBlob(blob);
-      clearPreviousMix();
-
-      // Measure duration
-      const audio = new Audio(url);
-      audio.onloadedmetadata = () => {
-        if (audio.duration && !isNaN(audio.duration) && audio.duration > 0) {
-          setMeasuredVoiceDuration(audio.duration);
-        }
-      };
-
-      addToast('Voix off de slam générée ! Vous pouvez la télécharger en MP3 ou WAV.', 'success');
+      addToast('Voix Gemini générée et prête ! Lancez la lecture pour suivre le débit mot à mot.', 'success');
     } catch (err: any) {
       addToast(err?.message || 'Erreur lors de la synthèse vocale.', 'error');
     } finally {
       setIsGeneratingVoice(false);
+    }
+  };
+
+  const applyVoiceBlob = async (blob: Blob, label: string) => {
+    const url = URL.createObjectURL(blob);
+    if (voiceAudioUrl?.startsWith('blob:')) URL.revokeObjectURL(voiceAudioUrl);
+    setVoiceAudioUrl(url);
+    setVoiceBlob(blob);
+    setVoiceSourceLabel(label);
+    clearPreviousMix();
+
+    // Probe duration reliably via <audio> + AudioContext fallback
+    let probed = false;
+    const audio = new Audio(url);
+    audio.onloadedmetadata = () => {
+      if (!probed && audio.duration && Number.isFinite(audio.duration) && audio.duration > 0) {
+        probed = true;
+        setMeasuredVoiceDuration(audio.duration);
+      }
+    };
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        const ctx = new AudioCtx();
+        const ab = await blob.arrayBuffer();
+        const decoded = await ctx.decodeAudioData(ab.slice(0));
+        if (decoded?.duration > 0) {
+          probed = true;
+          setMeasuredVoiceDuration(decoded.duration);
+        }
+        ctx.close().catch(() => {});
+      }
+    } catch {
+      // rely on <audio> metadata
+    }
+  };
+
+  const handleUploadVoiceFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('audio/') && !/\.(mp3|wav|m4a|ogg|aac|webm)$/i.test(file.name)) {
+      addToast('Veuillez sélectionner un fichier audio valide (.mp3, .wav, .m4a, .ogg).', 'error');
+      return;
+    }
+    const cleanName = file.name.replace(/\.[^/.]+$/, '');
+    await applyVoiceBlob(file, `Import : ${cleanName}`);
+    addToast(`Voix off « ${cleanName} » importée et synchronisée !`, 'success');
+  };
+
+  // Parse .txt / .srt / .md file imported from phone
+  const cleanImportedSubtitleText = (raw: string, fileName: string): string => {
+    if (/\.srt$/i.test(fileName)) {
+      return raw
+        .replace(/^\uFEFF/, '')
+        .split(/\r?\n\r?\n/)
+        .map((block) =>
+          block
+            .split(/\r?\n/)
+            .filter((line) => !/^\d+$/.test(line.trim()) && !/-->/.test(line))
+            .join(' ')
+            .trim()
+        )
+        .filter(Boolean)
+        .join('\n');
+    }
+    if (/\.vtt$/i.test(fileName)) {
+      return raw
+        .replace(/^WEBVTT[^\n]*\n+/i, '')
+        .split(/\r?\n/)
+        .filter((line) => !/-->/.test(line) && !/^\d+$/.test(line.trim()))
+        .join('\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+    }
+    return raw.trim();
+  };
+
+  const handleUploadTextFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const raw = await file.text();
+      const cleaned = cleanImportedSubtitleText(raw, file.name);
+      if (!cleaned) {
+        addToast('Ce fichier texte est vide.', 'info');
+        return;
+      }
+      const cleanName = file.name.replace(/\.[^/.]+$/, '');
+      if (!poemText.trim() || poemText.trim() === DEFAULT_POEM_TEXT.trim()) {
+        setPoemText(cleaned);
+        setPoemTitle(cleanName);
+        setMeasuredVoiceDuration(null);
+        addToast(`Texte « ${cleanName} » importé !`, 'success');
+      } else {
+        setPendingImportedText({ name: cleanName, content: cleaned });
+      }
+    } catch {
+      addToast('Impossible de lire ce fichier texte.', 'error');
+    }
+  };
+
+  const handlePickedLibraryMedia = async (picked: PickedLibraryMediaItem) => {
+    try {
+      if (picked.macroType === 'texts') {
+        const cleanBody = picked.dataOrContent.includes('----------------------------------------\n\n')
+          ? picked.dataOrContent.split('----------------------------------------\n\n')[1] || picked.dataOrContent
+          : picked.dataOrContent;
+        const cleanText = cleanImportedSubtitleText(cleanBody, picked.name);
+        if (picked.insertMode === 'insert' && poemText.trim()) {
+          setPoemText((prev) => `${prev.trim()}\n\n${cleanText}`);
+          addToast(`Script « ${picked.name} » inséré dans votre poème !`, 'success');
+        } else {
+          setPoemText(cleanText);
+          setPoemTitle(picked.name.replace(/\s*\(Poème\)$/i, '').trim() || poemTitle);
+          setMeasuredVoiceDuration(null);
+          addToast(`Script « ${picked.name} » chargé !`, 'success');
+        }
+        return;
+      }
+
+      if (picked.macroType === 'audios') {
+        if (pickerConfig.target === 'voice') {
+          const { buffer, mimeType } = await readSourceUrlToArrayBuffer(picked.dataOrContent);
+          const blob = new Blob([buffer], { type: mimeType || 'audio/wav' });
+          await applyVoiceBlob(blob, `${picked.name} (${picked.projectName})`);
+          addToast(`Voix off « ${picked.name} » chargée depuis ${picked.projectName} !`, 'success');
+        } else {
+          handleSelectLibraryTrack({
+            projectName: picked.projectName,
+            name: picked.name,
+            data: picked.dataOrContent,
+          });
+        }
+        return;
+      }
+
+      if (picked.macroType === 'images') {
+        if (bgVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(bgVideoUrl);
+        setBgVideoUrl(null);
+        setBgVideoBlob(null);
+        setBgVideoTitle(null);
+        setImageUrl(picked.dataOrContent);
+        setImageIsPhoto(picked.subCategory === 'photo');
+        addToast(`Image « ${picked.name} » chargée (${picked.projectName}) !`, 'success');
+        return;
+      }
+
+      if (picked.macroType === 'videos') {
+        const { buffer, mimeType } = await readSourceUrlToArrayBuffer(picked.dataOrContent);
+        const vidBlob = new Blob([buffer], { type: mimeType || 'video/mp4' });
+        const objUrl = URL.createObjectURL(vidBlob);
+        if (bgVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(bgVideoUrl);
+        setBgVideoUrl(objUrl);
+        setBgVideoBlob(vidBlob);
+        setBgVideoTitle(`${picked.name} (${picked.projectName})`);
+        addToast(`Vidéo d'arrière-plan « ${picked.name} » chargée !`, 'success');
+      }
+    } catch (err: any) {
+      addToast(err?.message || 'Impossible de charger ce média depuis la bibliothèque.', 'error');
     }
   };
 
@@ -616,6 +863,87 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     }
   };
 
+  // Adapt existing voice-over duration to match the loaded background music track length (pitch-preserved)
+  const handleAdaptVoiceToMusicDuration = async () => {
+    if (!bgMusicDurationSec || bgMusicDurationSec < 1.5) {
+      addToast('Chargez d’abord un morceau musical de fond avec une durée mesurable.', 'info');
+      return;
+    }
+    if (!voiceBlob && !voiceAudioUrl) {
+      addToast('Générez ou importez d’abord une voix off.', 'info');
+      return;
+    }
+
+    setIsAdaptingVoiceDuration(true);
+    try {
+      let sourceBlob = voiceBlob;
+      if (!sourceBlob && voiceAudioUrl) {
+        const { buffer, mimeType } = await readSourceUrlToArrayBuffer(voiceAudioUrl);
+        sourceBlob = new Blob([buffer], { type: mimeType || 'audio/wav' });
+      }
+      if (!sourceBlob) throw new Error('Voix off indisponible.');
+
+      const prevDuration = measuredVoiceDuration || effectiveDuration;
+      const result = await adaptAudioDurationToTarget(
+        sourceBlob,
+        bgMusicDurationSec,
+        prevDuration > 0 ? prevDuration : undefined
+      );
+
+      if (voiceAudioUrl?.startsWith('blob:')) URL.revokeObjectURL(voiceAudioUrl);
+      const nextUrl = URL.createObjectURL(result.blob);
+      setVoiceBlob(result.blob);
+      setVoiceAudioUrl(nextUrl);
+      setMeasuredVoiceDuration(result.durationSec);
+      clearPreviousMix();
+
+      if (prevDuration > 0 && segments.length > 0) {
+        const scale = result.durationSec / prevDuration;
+        setSegments((prev) =>
+          prev.map((s) => ({
+            ...s,
+            start: Number((s.start * scale).toFixed(2)),
+            end: Number(Math.max(s.start * scale + 0.15, s.end * scale).toFixed(2)),
+          }))
+        );
+      }
+
+      if (result.clamped) {
+        addToast(
+          `Voix adaptée au maximum naturel (${result.durationSec.toFixed(1)}s sur un morceau de ${bgMusicDurationSec.toFixed(1)}s) pour préserver le timbre naturel.`,
+          'info'
+        );
+      } else {
+        addToast(
+          `Durée de la voix off adaptée à celle du morceau (${result.durationSec.toFixed(1)}s, hauteur préservée) !`,
+          'success'
+        );
+      }
+    } catch (err: any) {
+      console.error('Voice adapt duration error:', err);
+      addToast(err?.message || "Erreur lors de l'adaptation de durée de la voix off.", 'error');
+    } finally {
+      setIsAdaptingVoiceDuration(false);
+    }
+  };
+
+  const buildSlamTrackMetadata = (suffixLabel: string, extraTags: string[] = []) => {
+    const activeProjName = selectedProject && selectedProject !== '__NEW__' ? selectedProject : '';
+    const activeProjData = activeProjName ? library?.[activeProjName] : undefined;
+    const categoryLabel = activeProjData?.category || 'Slam & Poésie';
+    return {
+      title: `${poemTitle.trim() || 'Slam'} (${suffixLabel})`,
+      artist: 'VoxArt Slam Studio',
+      album: activeProjName || 'Slam & Poésie',
+      genre: categoryLabel,
+      artworkCategory: categoryLabel,
+      creationDate: activeProjData?.createdAt || new Date().toISOString(),
+      authorBio: includeRichId3 ? getAuthorBioForId3() : undefined,
+      includeAuthorDetails: includeRichId3,
+      tags: ['VoxArt', 'Slam', 'Poésie', categoryLabel, ...extraTags].filter(Boolean),
+    };
+  };
+
   // Download generated voice WAV directly from in-memory Blob (never fetch blob: URL)
   const handleDownloadVoiceWav = async () => {
     if (!voiceBlob && !voiceAudioUrl) {
@@ -624,13 +952,7 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     }
     try {
       const slug = `${sanitizeFileSlug(poemTitle)}_Voix`;
-      const meta = {
-        title: `${poemTitle.trim() || 'Slam'} (Voix Off)`,
-        artist: 'VoxArt Slam Studio',
-        album: selectedProject && selectedProject !== '__NEW__' ? selectedProject : 'Slam & Poésie',
-        genre: 'Slam & Poésie',
-        tags: ['VoxArt', 'Slam', 'Poésie', 'Voix Off'],
-      };
+      const meta = buildSlamTrackMetadata('Voix Off', ['Voix Off']);
       if (voiceBlob) {
         await exportAudioBlobAsWav(voiceBlob, slug, meta);
       } else if (voiceAudioUrl) {
@@ -651,13 +973,7 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     setIsMixingAudio(true);
     try {
       const slug = `${sanitizeFileSlug(poemTitle)}_Voix`;
-      const meta = {
-        title: `${poemTitle.trim() || 'Slam'} (Voix Off)`,
-        artist: 'VoxArt Slam Studio',
-        album: selectedProject && selectedProject !== '__NEW__' ? selectedProject : 'Slam & Poésie',
-        genre: 'Slam & Poésie',
-        tags: ['VoxArt', 'Slam', 'Poésie', 'Voix Off'],
-      };
+      const meta = buildSlamTrackMetadata('Voix Off', ['Voix Off']);
       if (voiceBlob) {
         await exportAudioBlobAsMp3(voiceBlob, slug, meta);
       } else if (voiceAudioUrl) {
@@ -696,13 +1012,7 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       setMixedBlob(resultBlob);
       setMixedAudioUrl(nextMixUrl);
 
-      const mixMeta = {
-        title: `${poemTitle.trim() || 'Slam'} (Mix Final)`,
-        artist: 'VoxArt Slam Studio',
-        album: selectedProject && selectedProject !== '__NEW__' ? selectedProject : 'Slam & Poésie',
-        genre: 'Slam & Poésie',
-        tags: ['VoxArt', 'Slam', 'Poésie', 'Mix'],
-      };
+      const mixMeta = buildSlamTrackMetadata('Mix Final', ['Mix']);
 
       if (format === 'mp3') {
         await exportAudioBlobAsMp3(resultBlob, `${sanitizeFileSlug(poemTitle)}_Mix_Slam`, mixMeta);
@@ -738,14 +1048,19 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     addToast('Fichier sous-titres .SRT téléchargé !', 'success');
   };
 
-  // Handle AI / Procedural Artwork Generation or Image Upload matching selected aspect ratio
+  // Handle AI / Procedural Artwork Generation or Image/Video Upload matching selected aspect ratio
   const handleGenerateIllustration = async () => {
     setIsGeneratingImage(true);
     try {
       const w = videoFormat === '9:16' ? 720 : videoFormat === '1:1' ? 1080 : 1280;
       const h = videoFormat === '9:16' ? 1280 : videoFormat === '1:1' ? 1080 : 720;
       const dataUrl = generatePoeticArtworkDataUrl(poemTitle, imagePrompt, w, h);
+      if (bgVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(bgVideoUrl);
+      setBgVideoUrl(null);
+      setBgVideoBlob(null);
+      setBgVideoTitle(null);
       setImageUrl(dataUrl);
+      setImageIsPhoto(false);
       addToast(`Illustration artistique générée (${videoFormat}) !`, 'success');
     } catch {
       addToast('Erreur lors de la génération de l’illustration.', 'error');
@@ -765,18 +1080,61 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     const reader = new FileReader();
     reader.onload = (ev) => {
       if (typeof ev.target?.result === 'string') {
+        if (bgVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(bgVideoUrl);
+        setBgVideoUrl(null);
+        setBgVideoBlob(null);
+        setBgVideoTitle(null);
         setImageUrl(ev.target.result);
-        addToast('Image chargée pour la vidéo slam !', 'success');
+        setImageIsPhoto(true);
+        addToast('Photo chargée pour la vidéo slam !', 'success');
       }
     };
     reader.readAsDataURL(file);
     e.target.value = '';
   };
 
+  const handleUploadBgVideo = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('video/') && !/\.(mp4|webm|mov)$/i.test(file.name)) {
+      addToast('Veuillez sélectionner une vidéo (.mp4, .webm, .mov).', 'error');
+      return;
+    }
+    const objUrl = URL.createObjectURL(file);
+    if (bgVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(bgVideoUrl);
+    setBgVideoUrl(objUrl);
+    setBgVideoBlob(file);
+    setBgVideoTitle(file.name.replace(/\.[^/.]+$/, ''));
+    addToast(`Vidéo « ${file.name} » chargée en arrière-plan !`, 'success');
+  };
+
+  const handleSaveCurrentImageToGallery = async () => {
+    if (!imageUrl) {
+      addToast('Générez ou importez d’abord une image/photo.', 'info');
+      return;
+    }
+    try {
+      const targetProj = selectedProject && selectedProject !== '__NEW__' ? selectedProject : undefined;
+      const result = await saveImageToPhoneGallery(
+        imageUrl,
+        `${sanitizeFileSlug(poemTitle)}_Visuel`,
+        targetProj
+      );
+      if (result === 'apk_gallery') {
+        addToast('Photo enregistrée dans la Galerie du téléphone (Pictures/VoxArt) !', 'success');
+      } else {
+        addToast('Image prête à enregistrer dans votre Galerie / Téléchargements !', 'success');
+      }
+    } catch (err: any) {
+      addToast(err?.message || 'Erreur lors de la sauvegarde photo.', 'error');
+    }
+  };
+
   // Export complete Slam Video to universal mobile MP4 (H.264 Main@L4.0 + AAC-LC 44.1kHz stereo)
   const handleCompileAndDownloadVideo = async () => {
-    if (!voiceBlob) {
-      addToast('Générez d’abord la voix off avant de compiler la vidéo.', 'info');
+    if (!voiceBlob && !voiceAudioUrl) {
+      addToast('Générez ou importez d’abord la voix off avant de compiler la vidéo.', 'info');
       return;
     }
 
@@ -785,7 +1143,14 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
 
     let progressTimer: number | null = null;
     try {
-      const audioBlobForVideo = bgMusicUrl ? await buildMixedAudioBlob() : voiceBlob;
+      let resolvedVoiceBlob = voiceBlob;
+      if (!resolvedVoiceBlob && voiceAudioUrl) {
+        const { buffer, mimeType } = await readSourceUrlToArrayBuffer(voiceAudioUrl);
+        resolvedVoiceBlob = new Blob([buffer], { type: mimeType || 'audio/wav' });
+      }
+      if (!resolvedVoiceBlob) throw new Error('Voix off indisponible.');
+
+      const audioBlobForVideo = bgMusicUrl ? await buildMixedAudioBlob() : resolvedVoiceBlob;
       if (!audioBlobForVideo) throw new Error('Audio indisponible pour la vidéo.');
       setVideoExportProgress(22);
 
@@ -817,13 +1182,13 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       if (!ctx) throw new Error('Canvas 2D indisponible.');
 
       let bgImg: HTMLImageElement | null = null;
-      if (imageUrl) {
+      if (resolvedImageUrl && !bgVideoBlob) {
         bgImg = await new Promise<HTMLImageElement | null>((resolve) => {
           const img = new Image();
           img.crossOrigin = 'anonymous';
           img.onload = () => resolve(img);
           img.onerror = () => resolve(null);
-          img.src = imageUrl;
+          img.src = resolvedImageUrl;
         });
       }
 
@@ -866,9 +1231,11 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
         text: wrapCanvasLines(ctx, seg.text, maxTextWidth).join('\n') || seg.text,
       }));
 
-      const backdropBlob = await new Promise<Blob | null>((resolve) =>
-        canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.92)
-      );
+      const backdropBlob = bgVideoBlob
+        ? null
+        : await new Promise<Blob | null>((resolve) =>
+            canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.92)
+          );
       setVideoExportProgress(38);
 
       const uploadAudioBlob = await compressWavForUpload(audioBlobForVideo, 22050);
@@ -876,7 +1243,10 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       const formData = new FormData();
       const audioExt = uploadAudioBlob.type.includes('mp3') || uploadAudioBlob.type.includes('mpeg') ? 'mp3' : 'wav';
       formData.append('audio', uploadAudioBlob, `slam-audio.${audioExt}`);
-      if (backdropBlob) {
+      if (bgVideoBlob) {
+        const vidExt = bgVideoBlob.type.includes('webm') ? 'webm' : 'mp4';
+        formData.append('video', bgVideoBlob, `slam-bg.${vidExt}`);
+      } else if (backdropBlob) {
         formData.append('image', backdropBlob, 'slam-backdrop.jpg');
       }
       const fileName = `${sanitizeFileSlug(poemTitle)}_${videoFormat.replace(':', 'x')}.mp4`;
@@ -972,7 +1342,7 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     }
   };
 
-  // Save assets to project library (saves mixed audio if available, otherwise voice audio, plus poem text)
+  // Save assets to project library (audio, text, photo/illustration, and compiled video with subCategory)
   const handleSaveToLibrary = () => {
     const typedNewName = showNewProjInput ? newProjectInput.trim() : '';
     const pName = typedNewName || (selectedProject !== '__NEW__' ? selectedProject.trim() : '') || 'Projet_Slam';
@@ -984,32 +1354,43 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     }
     const blobToSave = mixedBlob || voiceBlob;
     const audioSuffix = mixedBlob ? 'Mix Slam' : 'Voix';
+    const audioSubCat: MediaSubCategory = mixedBlob ? 'mix' : 'voix_off';
 
     if (blobToSave) {
       const reader = new FileReader();
       reader.onload = (e) => {
         const dataUrl = e.target?.result as string;
         if (dataUrl) {
-          onSaveAssetToProject(pName, 'audios', `${poemTitle} (${audioSuffix})`, dataUrl);
+          onSaveAssetToProject(pName, 'audios', `${poemTitle} (${audioSuffix})`, dataUrl, audioSubCat);
         }
       };
       reader.readAsDataURL(blobToSave);
     }
     if (poemText) {
-      onSaveAssetToProject(pName, 'texts', `${poemTitle} (Poème)`, poemText);
+      onSaveAssetToProject(pName, 'texts', `${poemTitle} (Poème)`, poemText, 'script');
     }
-    if (compiledVideoBlob && compiledVideoBlob.size <= 15 * 1024 * 1024) {
+    if (imageUrl) {
+      const imgSubCat: MediaSubCategory = imageIsPhoto ? 'photo' : 'illustration';
+      onSaveAssetToProject(
+        pName,
+        'images',
+        `${poemTitle} (${imageIsPhoto ? 'Photo' : 'Illustration'})`,
+        imageUrl,
+        imgSubCat
+      );
+    }
+    if (compiledVideoBlob && compiledVideoBlob.size <= 35 * 1024 * 1024) {
       const vidReader = new FileReader();
       vidReader.onload = (e) => {
         const vidDataUrl = e.target?.result as string;
         if (vidDataUrl) {
-          onSaveAssetToProject(pName, 'videos', `${poemTitle} (${videoFormat})`, vidDataUrl);
+          onSaveAssetToProject(pName, 'videos', `${poemTitle} (${videoFormat})`, vidDataUrl, 'video');
         }
       };
       vidReader.readAsDataURL(compiledVideoBlob);
     }
-    if (!blobToSave && !poemText.trim()) {
-      addToast('Rien à enregistrer : saisissez un texte ou générez un audio.', 'info');
+    if (!blobToSave && !poemText.trim() && !imageUrl) {
+      addToast('Rien à enregistrer : saisissez un texte, ajoutez une image ou générez un audio.', 'info');
     }
   };
 
@@ -1049,6 +1430,8 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
             <Feather className="w-4 h-4" />
             <span>Assistant Littéraire Expert</span>
           </button>
+
+          <TextToneBadge text={poemText} />
 
           <button
             type="button"
@@ -1187,10 +1570,122 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                 </select>
               </div>
             </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+              <div className="space-y-1">
+                <label className="text-xs font-semibold text-[#a6adc8]">Moteur Gemini TTS :</label>
+                <select
+                  value={ttsModel}
+                  onChange={(e) => setTtsModel(e.target.value as 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts')}
+                  className="w-full p-2.5 rounded-xl bg-[#313244] border border-[#45475a] text-xs text-[#cdd6f4] cursor-pointer"
+                >
+                  <option value="gemini-3.8-flash-lite-tts">Gemini Flash-Lite TTS (Rapide &amp; Précis)</option>
+                  <option value="gemini-3.8-flash-tts">Gemini Flash TTS (Expressif HD)</option>
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-xs font-semibold text-[#a6adc8]">Langue d&apos;élocution :</label>
+                <select
+                  value={ttsLanguage}
+                  onChange={(e) => setTtsLanguage(e.target.value)}
+                  className="w-full p-2.5 rounded-xl bg-[#313244] border border-[#45475a] text-xs text-[#cdd6f4] cursor-pointer"
+                >
+                  <option value="Français">Français</option>
+                  <option value="English">English</option>
+                  <option value="Wolof">Wolof / Bilingue</option>
+                  <option value="Español">Español</option>
+                  <option value="Arabe">Arabe</option>
+                </select>
+              </div>
+            </div>
           </div>
 
-          {/* Dedicated Slam/Poetry Input Interface with Voice Generation & Immediate Download */}
+          {/* Dedicated Slam/Poetry Input Interface with Text Import + Multi-Source Voice */}
           <div className="p-4 bg-[#181825] rounded-xl border border-[#313244] space-y-3">
+            {/* Import / Insérer texte depuis Téléphone ou Bibliothèque (projet actif ou tous projets) */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#313244]/70">
+              <span className="text-[11px] font-bold text-[#a6adc8] flex items-center gap-1.5">
+                <BookOpen className="w-3.5 h-3.5 text-[#f59e0b]" />
+                <span>Source du texte :</span>
+              </span>
+              <div className="flex items-center gap-2 flex-wrap">
+                <input
+                  ref={textFileInputRef}
+                  type="file"
+                  accept=".txt,.srt,.vtt,.md,.lrc,text/plain"
+                  className="hidden"
+                  onChange={handleUploadTextFile}
+                />
+                <button
+                  type="button"
+                  onClick={() => textFileInputRef.current?.click()}
+                  className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#11111b] hover:bg-[#313244] border border-[#89b4fa]/45 text-[#89b4fa] text-[11px] font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <FileUp className="w-3.5 h-3.5" />
+                  <span>Importer Téléphone (.txt/.srt)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPickerConfig({
+                      isOpen: true,
+                      target: 'text',
+                      title: 'Insérer / Charger un Texte ou Script',
+                      allowedMacroTypes: ['texts'],
+                      initialSubCategory: 'all',
+                    })
+                  }
+                  className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#11111b] hover:bg-[#313244] border border-[#f59e0b]/45 text-[#fbbf24] text-[11px] font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  <span>Bibliothèque (Projets)</span>
+                </button>
+              </div>
+            </div>
+
+            {pendingImportedText && (
+              <div className="p-3 rounded-xl bg-[#11111b] border border-[#89b4fa]/50 space-y-2">
+                <p className="text-xs text-[#cdd6f4] font-semibold">
+                  Fichier « {pendingImportedText.name} » prêt : comment l’appliquer ?
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPoemText(pendingImportedText.content);
+                      setPoemTitle(pendingImportedText.name);
+                      setMeasuredVoiceDuration(null);
+                      setPendingImportedText(null);
+                      addToast(`Poème remplacé par « ${pendingImportedText.name} » !`, 'success');
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[#f59e0b] text-[#11111b] text-xs font-bold cursor-pointer"
+                  >
+                    Remplacer le poème
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPoemText((prev) => `${prev.trim()}\n\n${pendingImportedText.content}`);
+                      setMeasuredVoiceDuration(null);
+                      setPendingImportedText(null);
+                      addToast(`Texte « ${pendingImportedText.name} » inséré à la suite !`, 'success');
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[#89b4fa] text-[#11111b] text-xs font-bold cursor-pointer"
+                  >
+                    Insérer à la suite
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPendingImportedText(null)}
+                    className="px-3 py-1.5 rounded-lg bg-[#313244] text-[#cdd6f4] text-xs font-semibold cursor-pointer"
+                  >
+                    Annuler
+                  </button>
+                </div>
+              </div>
+            )}
+
             <SlamPoetryEditor
               value={poemText}
               onChange={(val) => {
@@ -1205,29 +1700,118 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
               accentColor="amber"
               label="Texte du Poème / Slam"
               onNotify={addToast}
+              isAudioPlaying={isPlaying}
+              playbackTimeSec={currentTime}
+              playbackDurationSec={effectiveDuration}
+              audioElementRef={voiceAudioRef}
+              hasGeneratedAudio={Boolean(voiceAudioUrl)}
+              onToggleAudioPlay={togglePlay}
+              onSeekAudioSec={(sec) => {
+                setCurrentTime(sec);
+                if (voiceAudioRef.current) voiceAudioRef.current.currentTime = sec;
+              }}
+              onGenerateVoice={handleGenerateVoice}
+              isGeneratingVoice={isGeneratingVoice}
+              selectedVoiceLabel={selectedVoiceDisplayLabel}
             />
 
-            <button
-              type="button"
-              onClick={handleGenerateVoice}
-              disabled={isGeneratingVoice || !poemText.trim()}
-              className="w-full min-h-[44px] px-4 rounded-xl bg-gradient-to-r from-[#f59e0b] to-[#fbbf24] text-[#11111b] font-extrabold text-xs flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 shadow-md"
-            >
-              {isGeneratingVoice ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Mic className="w-4 h-4" />}
-              <span>
-                {isGeneratingVoice
-                  ? 'Synthèse vocale en cours...'
-                  : `🎙️ Générer la Voix Off Narrative (${isCustomVoiceId(selectedVoice) ? 'Voix Perso' : selectedVoice})`}
-              </span>
-            </button>
+            {/* Voice Off Source Selector: TTS AI, Phone Import, or Project Library */}
+            <div className="pt-2 border-t border-[#313244]/70 space-y-2.5">
+              <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-[#11111b] border border-[#313244]">
+                <button
+                  type="button"
+                  onClick={() => setVoiceSourceTab('tts')}
+                  className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${
+                    voiceSourceTab === 'tts'
+                      ? 'bg-[#f59e0b] text-[#11111b]'
+                      : 'text-[#a6adc8] hover:text-[#cdd6f4]'
+                  }`}
+                >
+                  🎙️ Voix IA
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVoiceSourceTab('upload')}
+                  className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${
+                    voiceSourceTab === 'upload'
+                      ? 'bg-[#f59e0b] text-[#11111b]'
+                      : 'text-[#a6adc8] hover:text-[#cdd6f4]'
+                  }`}
+                >
+                  📱 Importer Voix
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVoiceSourceTab('library')}
+                  className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${
+                    voiceSourceTab === 'library'
+                      ? 'bg-[#f59e0b] text-[#11111b]'
+                      : 'text-[#a6adc8] hover:text-[#cdd6f4]'
+                  }`}
+                >
+                  📚 Bibliothèque
+                </button>
+              </div>
 
-            {/* Immediate Generated Audio & Download Bar */}
+              {voiceSourceTab === 'tts' && (
+                <div className="px-3 py-2 rounded-xl bg-[#11111b] border border-[#f59e0b]/25 text-[11px] text-[#a6adc8] flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    Moteur actif : <strong className="text-[#fbbf24]">{selectedVoiceDisplayLabel}</strong> · {ttsLanguage} · ~{cadenceWpm} mpm
+                  </span>
+                  <span className="text-[10px] text-[#94e2d5]">Prêt pour génération &amp; suivi mot à mot</span>
+                </div>
+              )}
+
+              {voiceSourceTab === 'upload' && (
+                <div>
+                  <input
+                    ref={voiceFileInputRef}
+                    type="file"
+                    accept="audio/*"
+                    className="hidden"
+                    onChange={handleUploadVoiceFile}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => voiceFileInputRef.current?.click()}
+                    className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#11111b] hover:bg-[#313244] border border-dashed border-[#f59e0b]/60 text-[#fbbf24] text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <Upload className="w-4 h-4" />
+                    <span>Importer une Voix Off depuis le téléphone (.mp3, .wav, .m4a...)</span>
+                  </button>
+                </div>
+              )}
+
+              {voiceSourceTab === 'library' && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPickerConfig({
+                      isOpen: true,
+                      target: 'voice',
+                      title: 'Choisir une Voix Off / Audio dans un Projet',
+                      allowedMacroTypes: ['audios'],
+                      initialSubCategory: 'voix_off',
+                    })
+                  }
+                  className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#11111b] hover:bg-[#313244] border border-[#f59e0b]/50 text-[#fbbf24] text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <FolderOpen className="w-4 h-4" />
+                  <span>Parcourir les Voix Off (Projet actuel ou Tous les projets)</span>
+                </button>
+              )}
+            </div>
+
+            {/* Immediate Generated / Loaded Audio & Download Bar */}
             {voiceAudioUrl && (
               <div className="p-3 rounded-xl bg-[#11111b] border border-emerald-500/40 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs font-bold text-emerald-300">
+                  <div className="flex items-center gap-2 text-xs font-bold text-emerald-300 min-w-0">
                     <Volume2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                    <span>Audio généré prêt ({effectiveDuration.toFixed(1)}s)</span>
+                    <span className="truncate">
+                      {voiceSourceLabel ? `${voiceSourceLabel} · ` : 'Voix prête · '}
+                      ({effectiveDuration.toFixed(1)}s)
+                    </span>
                   </div>
                   <button
                     type="button"
@@ -1277,6 +1861,27 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                     </span>
                   </button>
                 </div>
+
+                {bgMusicUrl && bgMusicDurationSec && bgMusicDurationSec >= 2 && (
+                  <button
+                    type="button"
+                    onClick={handleAdaptVoiceToMusicDuration}
+                    disabled={isAdaptingVoiceDuration || isMixingAudio}
+                    className="w-full min-h-[38px] px-3 py-2 rounded-lg bg-[#89b4fa]/15 hover:bg-[#89b4fa]/25 border border-[#89b4fa]/45 text-[#89b4fa] text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    title="Ajuste la vitesse d'élocution de la voix off pour épouser la durée du morceau sans modifier la hauteur de la voix"
+                  >
+                    {isAdaptingVoiceDuration ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Clock className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {isAdaptingVoiceDuration
+                        ? 'Adaptation de la durée vocale en cours...'
+                        : `Adapter la durée de la voix (${effectiveDuration.toFixed(1)}s) à celle du morceau (${bgMusicDurationSec.toFixed(1)}s)`}
+                    </span>
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -1405,27 +2010,104 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
             )}
 
             {bgMusicSourceTab === 'library' && (
-              <div className="space-y-2">
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-[#11111b] border border-[#313244]">
+                    <button
+                      type="button"
+                      onClick={() => setBgLibScope('current')}
+                      className={`px-2 py-1 rounded text-[10px] font-bold cursor-pointer ${
+                        bgLibScope === 'current'
+                          ? 'bg-[#f59e0b] text-[#11111b]'
+                          : 'text-[#a6adc8]'
+                      }`}
+                    >
+                      Projet actuel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBgLibScope('all')}
+                      className={`px-2 py-1 rounded text-[10px] font-bold cursor-pointer ${
+                        bgLibScope === 'all'
+                          ? 'bg-[#89b4fa] text-[#11111b]'
+                          : 'text-[#a6adc8]'
+                      }`}
+                    >
+                      Tous les projets
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPickerConfig({
+                        isOpen: true,
+                        target: 'bg_music',
+                        title: 'Choisir Musique, Fond Sonore ou Mix',
+                        allowedMacroTypes: ['audios'],
+                        initialSubCategory: bgLibSubFilter,
+                      })
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-[#313244] hover:bg-[#45475a] text-[#89b4fa] text-[10px] font-bold cursor-pointer"
+                  >
+                    Recherche avancée
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setBgLibSubFilter('all')}
+                    className={`px-2 py-0.5 rounded text-[10px] font-bold border cursor-pointer ${
+                      bgLibSubFilter === 'all'
+                        ? 'bg-[#89b4fa] text-[#11111b] border-[#89b4fa]'
+                        : 'bg-[#11111b] text-[#a6adc8] border-[#313244]'
+                    }`}
+                  >
+                    Tout
+                  </button>
+                  {MEDIA_SUBCATEGORY_LIST.filter((m) => m.macroType === 'audios').map((cat) => (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setBgLibSubFilter(cat.id)}
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold border cursor-pointer ${
+                        bgLibSubFilter === cat.id
+                          ? 'bg-[#f59e0b] text-[#11111b] border-[#f59e0b]'
+                          : 'bg-[#11111b] text-[#a6adc8] border-[#313244]'
+                      }`}
+                    >
+                      {cat.shortLabel}
+                    </button>
+                  ))}
+                </div>
+
                 {libraryAudioTracks.length === 0 ? (
                   <p className="text-[11px] text-[#6c7086] py-2">
-                    Aucun audio enregistré dans vos projets pour le moment.
+                    Aucun audio correspondant dans {bgLibScope === 'current' ? `« ${selectedProject} »` : 'vos projets'}.
                   </p>
                 ) : (
                   <div className="max-h-36 overflow-y-auto space-y-1.5 pr-1">
-                    {libraryAudioTracks.map((track) => (
-                      <button
-                        key={`${track.projectName}-${track.id}`}
-                        type="button"
-                        onClick={() => handleSelectLibraryTrack(track)}
-                        className="w-full text-left px-3 py-2 rounded-lg bg-[#11111b] hover:bg-[#313244] border border-[#313244] text-xs text-[#cdd6f4] flex items-center justify-between gap-2 cursor-pointer"
-                      >
-                        <span className="truncate flex items-center gap-1.5">
-                          <FolderOpen className="w-3.5 h-3.5 text-[#f59e0b] shrink-0" />
-                          <span className="truncate">{track.name}</span>
-                        </span>
-                        <span className="text-[10px] text-[#6c7086] shrink-0">{track.projectName}</span>
-                      </button>
-                    ))}
+                    {libraryAudioTracks.map((track) => {
+                      const meta = getSubCategoryMeta(track.subCategory);
+                      return (
+                        <button
+                          key={`${track.projectName}-${track.id}`}
+                          type="button"
+                          onClick={() => handleSelectLibraryTrack(track)}
+                          className="w-full text-left px-3 py-2 rounded-lg bg-[#11111b] hover:bg-[#313244] border border-[#313244] text-xs text-[#cdd6f4] flex items-center justify-between gap-2 cursor-pointer"
+                        >
+                          <span className="truncate flex items-center gap-1.5 min-w-0">
+                            <FolderOpen className="w-3.5 h-3.5 text-[#f59e0b] shrink-0" />
+                            <span className="truncate">{track.name}</span>
+                            <span className={`px-1.5 py-0.2 rounded text-[9px] font-bold border shrink-0 ${meta.badgeClass}`}>
+                              {meta.shortLabel}
+                            </span>
+                          </span>
+                          <span className="text-[10px] text-[#6c7086] shrink-0">{track.projectName}</span>
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1437,15 +2119,35 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-bold text-[#89b4fa] truncate">
                     Fond actif : {bgMusicTitle || 'Musique sélectionnée'}
+                    {bgMusicDurationSec ? ` (${formatMinutesSeconds(bgMusicDurationSec)})` : ''}
                   </span>
-                  <button
-                    type="button"
-                    onClick={togglePreviewBgMusicOnly}
-                    className="px-2.5 py-1 rounded-lg bg-[#89b4fa]/15 text-[#89b4fa] border border-[#89b4fa]/40 text-[11px] font-semibold flex items-center gap-1 shrink-0 cursor-pointer"
-                  >
-                    {isPreviewingBgOnly ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-                    <span>{isPreviewingBgOnly ? 'Stop' : 'Tester'}</span>
-                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {bgMusicDurationSec && bgMusicDurationSec >= 5 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = Math.round(bgMusicDurationSec);
+                          setTargetDurationSec(target);
+                          const { idealWpm } = computeAutoTempoForDuration(poemText, target);
+                          setCadenceWpm(idealWpm);
+                          addToast(`Tempo du texte calé sur ${formatMinutesSeconds(bgMusicDurationSec)} (${idealWpm} mots/min) !`, 'success');
+                        }}
+                        className="px-2 py-1 rounded-lg bg-[#f59e0b]/15 hover:bg-[#f59e0b]/25 text-[#fbbf24] border border-[#f59e0b]/40 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                        title="Calcule automatiquement le tempo du texte pour qu'il corresponde à la longueur du morceau"
+                      >
+                        <Clock className="w-3 h-3" />
+                        <span>Caler tempo texte</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={togglePreviewBgMusicOnly}
+                      className="px-2.5 py-1 rounded-lg bg-[#89b4fa]/15 text-[#89b4fa] border border-[#89b4fa]/40 text-[11px] font-semibold flex items-center gap-1 shrink-0 cursor-pointer"
+                    >
+                      {isPreviewingBgOnly ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+                      <span>{isPreviewingBgOnly ? 'Stop' : 'Tester'}</span>
+                    </button>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px]">
@@ -1491,29 +2193,81 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
             )}
           </div>
 
-          {/* Illustration Upload or Generation */}
+          {/* Illustration, Photo or Video Background + Gallery Save */}
           <div className="p-4 bg-[#181825] rounded-xl border border-[#313244] space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <label className="text-xs font-semibold text-[#f59e0b] flex items-center gap-1.5">
                 <ImageIcon className="w-3.5 h-3.5" />
-                <span>Illustration / Arrière-plan Vidéo</span>
+                <span>Visuel Vidéo (Photo, Illustration ou Vidéo)</span>
               </label>
-              <input
-                ref={imageFileInputRef}
-                type="file"
-                accept="image/*"
-                className="hidden"
-                onChange={handleUploadIllustration}
-              />
-              <button
-                type="button"
-                onClick={() => imageFileInputRef.current?.click()}
-                className="text-[11px] font-semibold text-[#89b4fa] hover:underline flex items-center gap-1 cursor-pointer"
-              >
-                <Upload className="w-3 h-3" />
-                <span>Importer Image</span>
-              </button>
+              <div className="flex items-center gap-2 flex-wrap">
+                <input
+                  ref={imageFileInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={handleUploadIllustration}
+                />
+                <input
+                  ref={bgVideoFileInputRef}
+                  type="file"
+                  accept="video/mp4,video/webm,video/quicktime,video/*"
+                  className="hidden"
+                  onChange={handleUploadBgVideo}
+                />
+                <button
+                  type="button"
+                  onClick={() => imageFileInputRef.current?.click()}
+                  className="text-[11px] font-semibold text-[#89b4fa] hover:underline flex items-center gap-1 cursor-pointer"
+                >
+                  <Upload className="w-3 h-3" />
+                  <span>Photo</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => bgVideoFileInputRef.current?.click()}
+                  className="text-[11px] font-semibold text-[#f38ba8] hover:underline flex items-center gap-1 cursor-pointer"
+                >
+                  <Film className="w-3 h-3" />
+                  <span>Vidéo</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPickerConfig({
+                      isOpen: true,
+                      target: 'visual',
+                      title: 'Choisir une Photo ou Vidéo (Projets)',
+                      allowedMacroTypes: ['images', 'videos'],
+                      initialSubCategory: 'all',
+                    })
+                  }
+                  className="text-[11px] font-semibold text-[#fbbf24] hover:underline flex items-center gap-1 cursor-pointer"
+                >
+                  <FolderOpen className="w-3 h-3" />
+                  <span>Bibliothèque</span>
+                </button>
+              </div>
             </div>
+
+            {bgVideoTitle && (
+              <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#11111b] border border-[#f38ba8]/40 text-[11px] text-[#f38ba8]">
+                <span className="truncate">🎬 Vidéo de fond : {bgVideoTitle}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (bgVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(bgVideoUrl);
+                    setBgVideoUrl(null);
+                    setBgVideoBlob(null);
+                    setBgVideoTitle(null);
+                  }}
+                  className="text-red-400 hover:text-red-300 font-bold shrink-0 cursor-pointer"
+                >
+                  Retirer
+                </button>
+              </div>
+            )}
+
             <input
               type="text"
               value={imagePrompt}
@@ -1521,15 +2275,28 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
               placeholder="Ambiance visuelle ou mots-clés..."
               className="w-full p-2 rounded-lg bg-[#313244] text-xs text-[#cdd6f4]"
             />
-            <button
-              type="button"
-              onClick={handleGenerateIllustration}
-              disabled={isGeneratingImage}
-              className="w-full py-2 rounded-lg bg-[#f59e0b]/20 hover:bg-[#f59e0b]/30 text-[#f59e0b] border border-[#f59e0b]/40 text-xs font-bold cursor-pointer flex items-center justify-center gap-1.5"
-            >
-              {isGeneratingImage ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-              <span>Générer Visuel Artistique</span>
-            </button>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={handleGenerateIllustration}
+                disabled={isGeneratingImage}
+                className="w-full py-2 px-3 rounded-lg bg-[#f59e0b]/20 hover:bg-[#f59e0b]/30 text-[#f59e0b] border border-[#f59e0b]/40 text-xs font-bold cursor-pointer flex items-center justify-center gap-1.5"
+              >
+                {isGeneratingImage ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                <span>Générer Visuel</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleSaveCurrentImageToGallery()}
+                disabled={!imageUrl}
+                className="w-full py-2 px-3 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 text-xs font-bold cursor-pointer disabled:opacity-45 flex items-center justify-center gap-1.5"
+                title="Enregistrer cette photo dans la Galerie du téléphone (Pictures/VoxArt)"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Photo → Galerie</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -1591,8 +2358,17 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                 : 'aspect-video w-full'
             }`}
           >
-            {imageUrl ? (
-              <img src={imageUrl} alt="Art Illustration" className="absolute inset-0 w-full h-full object-cover opacity-65" />
+            {resolvedBgVideoUrl ? (
+              <video
+                src={resolvedBgVideoUrl}
+                muted
+                loop
+                autoPlay
+                playsInline
+                className="absolute inset-0 w-full h-full object-cover opacity-70"
+              />
+            ) : resolvedImageUrl ? (
+              <img src={resolvedImageUrl} alt="Art Illustration" className="absolute inset-0 w-full h-full object-cover opacity-65" />
             ) : (
               <div className="absolute inset-0 bg-gradient-to-br from-[#1e1b4b] via-[#181825] to-[#09090b] opacity-95" />
             )}
@@ -1633,13 +2409,37 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                   ? 'text-base sm:text-xl'
                   : 'text-sm sm:text-base';
 
+              const stageWordTimeline =
+                isPlaying && activeCue
+                  ? buildWordPlaybackTimeline(activeCue.text, Math.max(0.5, activeCue.end - activeCue.start), cadenceWpm)
+                  : null;
+              const cueLocalTime = activeCue ? Math.max(0, currentTime - activeCue.start) : 0;
+
               return (
                 <div className={`relative z-10 flex-1 flex flex-col items-center px-2 ${posClass}`}>
                   {segments.length > 0 && activeCue ? (
                     <div
                       className={`max-w-[94%] text-center font-extrabold leading-snug break-words whitespace-pre-wrap px-3.5 py-2 rounded-xl backdrop-blur-sm shadow-lg ${styleClass} ${sizeClass}`}
                     >
-                      {activeCue.text}
+                      {stageWordTimeline && stageWordTimeline.words.length > 0 ? (
+                        <span className="inline-flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5">
+                          {stageWordTimeline.words.map((w) => {
+                            const isActive = cueLocalTime >= w.startSec && cueLocalTime <= w.endSec + 0.02;
+                            return (
+                              <span
+                                key={w.id}
+                                className={`inline-block transition-transform duration-150 ${
+                                  isActive ? 'text-[#fbbf24] scale-[1.08] underline decoration-[#fbbf24]' : ''
+                                }`}
+                              >
+                                {w.text}
+                              </span>
+                            );
+                          })}
+                        </span>
+                      ) : (
+                        activeCue.text
+                      )}
                     </div>
                   ) : (
                     <p className="text-xs text-[#a6adc8] text-center">
@@ -1651,20 +2451,20 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
             })()}
 
             {/* Hidden audio elements */}
-            {voiceAudioUrl && (
+            {resolvedVoiceUrl && (
               <audio
                 ref={voiceAudioRef}
-                src={voiceAudioUrl}
+                src={resolvedVoiceUrl}
                 onEnded={() => {
                   setIsPlaying(false);
                   if (musicAudioRef.current) musicAudioRef.current.pause();
                 }}
               />
             )}
-            {bgMusicUrl && (
+            {resolvedBgMusicUrl && (
               <audio
                 ref={musicAudioRef}
-                src={bgMusicUrl}
+                src={resolvedBgMusicUrl}
                 loop
                 onEnded={() => setIsPreviewingBgOnly(false)}
               />
@@ -1711,10 +2511,31 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
 
           {/* Export Audio, SRT & Video Bar */}
           <div className="p-4 bg-[#181825] rounded-xl border border-[#313244] space-y-2.5">
-            <h3 className="text-xs font-bold text-[#cdd6f4] flex items-center gap-1.5">
-              <Download className="w-4 h-4 text-[#89b4fa]" />
-              <span>Export Audio, Sous-titres & Vidéo ({videoFormat})</span>
-            </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-bold text-[#cdd6f4] flex items-center gap-1.5">
+                <Download className="w-4 h-4 text-[#89b4fa]" />
+                <span>Export Audio, Sous-titres &amp; Vidéo ({videoFormat})</span>
+              </h3>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={includeRichId3}
+                onClick={() => {
+                  const next = !includeRichId3;
+                  setIncludeRichId3(next);
+                  setIncludeRichProjectId3Preference(next);
+                }}
+                className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border flex items-center gap-1 cursor-pointer transition-colors ${
+                  includeRichId3
+                    ? 'bg-[#f59e0b]/20 border-[#f59e0b]/55 text-[#fbbf24]'
+                    : 'bg-[#11111b] border-[#313244] text-[#a6adc8]'
+                }`}
+                title="Inclure biographie de l'auteur, date de création et catégorie de l'œuvre dans les tags ID3 MP3"
+              >
+                <Tag className="w-3 h-3 shrink-0" />
+                <span>ID3 Auteur &amp; Date : {includeRichId3 ? 'Inclus' : 'Off'}</span>
+              </button>
+            </div>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               <button
                 type="button"
@@ -1806,12 +2627,12 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
             </div>
 
             {/* Subtitle Visual Customization */}
-            <div className="grid grid-cols-3 gap-2">
+            <div className="flex flex-wrap gap-2">
               <select
                 value={subtitlePosition}
                 onChange={(e) => setSubtitlePosition(e.target.value as 'bottom' | 'center' | 'top')}
                 aria-label="Position des sous-titres"
-                className="p-1.5 rounded-lg bg-[#11111b] border border-[#313244] text-[11px] text-[#cdd6f4]"
+                className="flex-1 min-w-[130px] p-1.5 rounded-lg bg-[#11111b] border border-[#313244] text-[11px] text-[#cdd6f4]"
               >
                 <option value="bottom">Position : Bas</option>
                 <option value="center">Position : Centre</option>
@@ -1822,7 +2643,7 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                 value={subtitleStyle}
                 onChange={(e) => setSubtitleStyle(e.target.value as 'dark_white' | 'gold_slam' | 'neon_cyan')}
                 aria-label="Style des sous-titres"
-                className="p-1.5 rounded-lg bg-[#11111b] border border-[#313244] text-[11px] text-[#cdd6f4]"
+                className="flex-1 min-w-[130px] p-1.5 rounded-lg bg-[#11111b] border border-[#313244] text-[11px] text-[#cdd6f4]"
               >
                 <option value="dark_white">Style : Classique</option>
                 <option value="gold_slam">Style : Or Slam</option>
@@ -1833,7 +2654,7 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                 value={subtitleSize}
                 onChange={(e) => setSubtitleSize(e.target.value as 'sm' | 'md' | 'lg')}
                 aria-label="Taille des sous-titres"
-                className="p-1.5 rounded-lg bg-[#11111b] border border-[#313244] text-[11px] text-[#cdd6f4]"
+                className="flex-1 min-w-[120px] p-1.5 rounded-lg bg-[#11111b] border border-[#313244] text-[11px] text-[#cdd6f4]"
               >
                 <option value="sm">Taille : Petite</option>
                 <option value="md">Taille : Moyenne</option>
@@ -1881,6 +2702,18 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
           </div>
         </div>
       </div>
+
+      <LibraryMediaPickerModal
+        isOpen={pickerConfig.isOpen}
+        onClose={() => setPickerConfig((prev) => ({ ...prev, isOpen: false }))}
+        library={library}
+        activeProject={selectedProject !== '__NEW__' ? selectedProject : ''}
+        title={pickerConfig.title}
+        allowedMacroTypes={pickerConfig.allowedMacroTypes}
+        initialSubCategory={pickerConfig.initialSubCategory}
+        allowInsertModeForText={pickerConfig.target === 'text'}
+        onSelect={(item) => void handlePickedLibraryMedia(item)}
+      />
     </div>
   );
 };

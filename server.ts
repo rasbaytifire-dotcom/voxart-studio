@@ -12,11 +12,92 @@ import multer from "multer";
 import dotenv from "dotenv";
 import path from "path";
 import { fileURLToPath } from "url";
+import { createRequire } from "module";
 import { RIDIALART_DOCTRINE_PROMPT } from "./src/data/ridialartDoctrine.ts";
 
 dotenv.config();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const require = createRequire(import.meta.url);
+
+let cachedFfmpegPaths: { ffmpegPath: string | null; ffprobePath: string | null } | null = null;
+
+async function getConfiguredFfmpeg() {
+  const fs = (await import('fs')).default;
+  const ffmpeg = (await import('fluent-ffmpeg')).default;
+
+  if (!cachedFfmpegPaths) {
+    let resolvedFfmpeg: string | null = null;
+    let resolvedFfprobe: string | null = null;
+
+    const candidatesFfmpeg: Array<() => Promise<string | null>> = [
+      async () => (process.env.FFMPEG_PATH && fs.existsSync(process.env.FFMPEG_PATH) ? process.env.FFMPEG_PATH : null),
+      async () => {
+        try {
+          const p = require('ffmpeg-static') as string | null;
+          return typeof p === 'string' && fs.existsSync(p) ? p : null;
+        } catch {
+          return null;
+        }
+      },
+      async () => (fs.existsSync('/usr/bin/ffmpeg') ? '/usr/bin/ffmpeg' : null),
+      async () => (fs.existsSync('/usr/local/bin/ffmpeg') ? '/usr/local/bin/ffmpeg' : null),
+    ];
+
+    for (const getCandidate of candidatesFfmpeg) {
+      const found = await getCandidate();
+      if (found) {
+        resolvedFfmpeg = found;
+        break;
+      }
+    }
+
+    const candidatesFfprobe: Array<() => Promise<string | null>> = [
+      async () => (process.env.FFPROBE_PATH && fs.existsSync(process.env.FFPROBE_PATH) ? process.env.FFPROBE_PATH : null),
+      async () => {
+        try {
+          const mod = require('ffprobe-static') as { path?: string } | undefined;
+          const p = mod?.path ?? null;
+          return typeof p === 'string' && fs.existsSync(p) ? p : null;
+        } catch {
+          return null;
+        }
+      },
+      async () => (fs.existsSync('/usr/bin/ffprobe') ? '/usr/bin/ffprobe' : null),
+      async () => (fs.existsSync('/usr/local/bin/ffprobe') ? '/usr/local/bin/ffprobe' : null),
+    ];
+
+    for (const getCandidate of candidatesFfprobe) {
+      const found = await getCandidate();
+      if (found) {
+        resolvedFfprobe = found;
+        break;
+      }
+    }
+
+    cachedFfmpegPaths = { ffmpegPath: resolvedFfmpeg, ffprobePath: resolvedFfprobe };
+    console.log('[VoxArt FFmpeg] Configured binaries:', cachedFfmpegPaths);
+  }
+
+  if (cachedFfmpegPaths.ffmpegPath) {
+    try {
+      fs.chmodSync(cachedFfmpegPaths.ffmpegPath, 0o755);
+    } catch {
+      // Ignore chmod error on read-only FS
+    }
+    ffmpeg.setFfmpegPath(cachedFfmpegPaths.ffmpegPath);
+  }
+  if (cachedFfmpegPaths.ffprobePath) {
+    try {
+      fs.chmodSync(cachedFfmpegPaths.ffprobePath, 0o755);
+    } catch {
+      // Ignore chmod error on read-only FS
+    }
+    ffmpeg.setFfprobePath(cachedFfmpegPaths.ffprobePath);
+  }
+
+  return ffmpeg;
+}
 
 function isValidGeminiKey(key?: string | null): boolean {
   if (!key || typeof key !== 'string') return false;
@@ -1081,7 +1162,7 @@ RÈGLES SRT STRICTES :
     console.log("Export video request received");
     const fs = (await import('fs')).default;
     const path = (await import('path')).default;
-    const ffmpeg = (await import('fluent-ffmpeg')).default;
+    const ffmpeg = await getConfiguredFfmpeg();
     const os = (await import('os')).default;
 
     const files = req.files as { [fieldname: string]: Express.Multer.File[] } | undefined;
@@ -1199,9 +1280,13 @@ RÈGLES SRT STRICTES :
             shadow = 2;
           }
 
-          const forceStyle = `Fontname=Noto Sans,Fontsize=${fontSize},PrimaryColour=${primaryColour},BackColour=${backColour},BorderStyle=4,Outline=${outline},Shadow=${shadow},Alignment=${alignment},MarginV=${marginV}`;
+          const bundledFontsDir = path.join(__dirname, 'assets', 'fonts');
+          const hasBundledFonts = fs.existsSync(bundledFontsDir);
+          const escapedFontsDir = bundledFontsDir.replace(/\\/g, '/').replace(/:/g, '\\:');
+          const forceStyle = `Fontname=DejaVu Sans,Fontsize=${fontSize},PrimaryColour=${primaryColour},BackColour=${backColour},BorderStyle=4,Outline=${outline},Shadow=${shadow},Alignment=${alignment},MarginV=${marginV}`;
           const escapedSrtPath = tempSrtPath.replace(/\\/g, '/').replace(/:/g, '\\:');
-          complexFilters.push(`[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,subtitles='${escapedSrtPath}':charenc=UTF-8:force_style='${forceStyle}'[vsub]`);
+          const fontsOpt = hasBundledFonts ? `:fontsdir='${escapedFontsDir}'` : '';
+          complexFilters.push(`[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,subtitles='${escapedSrtPath}'${fontsOpt}:charenc=UTF-8:force_style='${forceStyle}'[vsub]`);
           videoMap = '[vsub]';
         } else {
           complexFilters.push(`[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[vnorm]`);
@@ -1306,16 +1391,18 @@ RÈGLES SRT STRICTES :
   // Compile Slam & Poésie video directly to universal mobile-compatible H.264/AAC MP4
   app.post("/api/compile-slam-video", videoExportUpload.fields([
     { name: 'audio', maxCount: 1 },
-    { name: 'image', maxCount: 1 }
+    { name: 'image', maxCount: 1 },
+    { name: 'video', maxCount: 1 }
   ]), async (req, res) => {
     const fs = (await import('fs')).default;
     const path = (await import('path')).default;
-    const ffmpeg = (await import('fluent-ffmpeg')).default;
+    const ffmpeg = await getConfiguredFfmpeg();
     const os = (await import('os')).default;
 
     const files = req.files as { [fieldname: string]: Express.Multer.File[] } | undefined;
     const audioFile = files?.audio?.[0];
     const imageFile = files?.image?.[0];
+    const videoFile = files?.video?.[0];
 
     if (!audioFile) {
       return res.status(400).json({ error: "Fichier audio manquant pour la compilation vidéo." });
@@ -1358,9 +1445,18 @@ RÈGLES SRT STRICTES :
       return '.jpg';
     };
 
+    const inferVidExt = (f: Express.Multer.File) => {
+      const mime = (f.mimetype || '').toLowerCase();
+      if (mime.includes('webm')) return '.webm';
+      if (mime.includes('quicktime') || mime.includes('mov')) return '.mov';
+      return '.mp4';
+    };
+
     const tempId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const tempAudioPath = path.join(os.tmpdir(), `slam-aud-${tempId}${inferAudioExt(audioFile)}`);
     const tempImagePath = imageFile ? path.join(os.tmpdir(), `slam-img-${tempId}${inferImgExt(imageFile)}`) : null;
+    const tempFallbackImgPath = !imageFile && !videoFile ? path.join(os.tmpdir(), `slam-bg-${tempId}.ppm`) : null;
+    const tempVideoPath = videoFile ? path.join(os.tmpdir(), `slam-vid-${tempId}${inferVidExt(videoFile)}`) : null;
     const tempAssPath = path.join(os.tmpdir(), `slam-sub-${tempId}.ass`);
     const tempOutputPath = path.join(os.tmpdir(), `slam-out-${tempId}.mp4`);
 
@@ -1378,6 +1474,19 @@ RÈGLES SRT STRICTES :
       fs.writeFileSync(tempAudioPath, audioFile.buffer);
       if (imageFile && tempImagePath) {
         fs.writeFileSync(tempImagePath, imageFile.buffer);
+      }
+      if (videoFile && tempVideoPath) {
+        fs.writeFileSync(tempVideoPath, videoFile.buffer);
+      }
+      if (tempFallbackImgPath) {
+        const header = Buffer.from('P6\n16 16\n255\n', 'ascii');
+        const pixels = Buffer.alloc(16 * 16 * 3);
+        for (let i = 0; i < pixels.length; i += 3) {
+          pixels[i] = 0x18;
+          pixels[i + 1] = 0x18;
+          pixels[i + 2] = 0x25;
+        }
+        fs.writeFileSync(tempFallbackImgPath, Buffer.concat([header, pixels]));
       }
 
       const probedAudio: any = await new Promise((resolve) => {
@@ -1410,7 +1519,7 @@ RÈGLES SRT STRICTES :
         '',
         '[V4+ Styles]',
         'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-        `Style: SlamSub,Noto Sans,${subtitleFontPx},${primaryColour},&H000000FF,${boxColour},${boxColour},-1,0,0,0,100,100,0,0,3,14,0,${alignment},40,40,${marginV},1`,
+        `Style: SlamSub,DejaVu Sans,${subtitleFontPx},${primaryColour},&H000000FF,${boxColour},${boxColour},-1,0,0,0,100,100,0,0,3,14,0,${alignment},40,40,${marginV},1`,
         '',
         '[Events]',
         'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
@@ -1444,47 +1553,57 @@ RÈGLES SRT STRICTES :
 
       await new Promise<void>((resolve, reject) => {
         let cmd = ffmpeg();
-        if (tempImagePath) {
+        if (tempVideoPath) {
+          cmd = cmd.input(tempVideoPath).inputOptions(['-stream_loop -1']);
+        } else if (tempImagePath) {
           cmd = cmd.input(tempImagePath).inputOptions(['-loop 1', '-framerate 30']);
-        } else {
-          cmd = cmd.input(`color=c=0x181825:s=${width}x${height}:r=30`).inputOptions(['-f lavfi']);
+        } else if (tempFallbackImgPath) {
+          cmd = cmd.input(tempFallbackImgPath).inputOptions(['-loop 1', '-framerate 30']);
         }
         cmd = cmd.input(tempAudioPath);
 
         const escapedAss = tempAssPath.replace(/\\/g, '/').replace(/:/g, '\\:');
+        const bundledFontsDir = path.join(__dirname, 'assets', 'fonts');
+        const hasBundledFonts = fs.existsSync(bundledFontsDir);
+        const escapedFontsDir = bundledFontsDir.replace(/\\/g, '/').replace(/:/g, '\\:');
+        const assFilter = hasBundledFonts
+          ? `ass='${escapedAss}':fontsdir='${escapedFontsDir}'`
+          : `ass='${escapedAss}'`;
         const vfChain = [
           `scale=${width}:${height}:force_original_aspect_ratio=increase`,
           `crop=${width}:${height}`,
           'setsar=1',
-          ...(hasSubtitles ? [`ass='${escapedAss}'`] : []),
+          ...(hasSubtitles ? [assFilter] : []),
         ].join(',');
+
+        const outOpts = [
+          '-map [vout]',
+          '-map 1:a',
+          '-c:v libx264',
+          '-profile:v baseline',
+          '-level 3.1',
+          '-pix_fmt yuv420p',
+          '-color_primaries bt709',
+          '-color_trc bt709',
+          '-colorspace bt709',
+          '-r 24',
+          '-g 48',
+          '-vsync cfr',
+          '-preset veryfast',
+          ...(tempVideoPath ? [] : ['-tune stillimage']),
+          '-crf 24',
+          '-c:a aac',
+          '-b:a 160k',
+          '-ar 44100',
+          '-ac 2',
+          `-t ${totalDur.toFixed(3)}`,
+          '-movflags +faststart',
+          '-max_muxing_queue_size 1024',
+        ];
 
         cmd
           .complexFilter([`[0:v]${vfChain}[vout]`])
-          .outputOptions([
-            '-map [vout]',
-            '-map 1:a',
-            '-c:v libx264',
-            '-profile:v baseline',
-            '-level 3.1',
-            '-pix_fmt yuv420p',
-            '-color_primaries bt709',
-            '-color_trc bt709',
-            '-colorspace bt709',
-            '-r 24',
-            '-g 48',
-            '-vsync cfr',
-            '-preset veryfast',
-            '-tune stillimage',
-            '-crf 24',
-            '-c:a aac',
-            '-b:a 160k',
-            '-ar 44100',
-            '-ac 2',
-            `-t ${totalDur.toFixed(3)}`,
-            '-movflags +faststart',
-            '-max_muxing_queue_size 1024',
-          ])
+          .outputOptions(outOpts)
           .toFormat('mp4')
           .on('end', () => resolve())
           .on('error', (err) => {
@@ -1517,6 +1636,8 @@ RÈGLES SRT STRICTES :
     } finally {
       if (fs.existsSync(tempAudioPath)) try { fs.unlinkSync(tempAudioPath); } catch {}
       if (tempImagePath && fs.existsSync(tempImagePath)) try { fs.unlinkSync(tempImagePath); } catch {}
+      if (tempFallbackImgPath && fs.existsSync(tempFallbackImgPath)) try { fs.unlinkSync(tempFallbackImgPath); } catch {}
+      if (tempVideoPath && fs.existsSync(tempVideoPath)) try { fs.unlinkSync(tempVideoPath); } catch {}
       if (fs.existsSync(tempAssPath)) try { fs.unlinkSync(tempAssPath); } catch {}
       if (fs.existsSync(tempOutputPath)) try { fs.unlinkSync(tempOutputPath); } catch {}
     }
@@ -1524,7 +1645,7 @@ RÈGLES SRT STRICTES :
 
   // Expiring HTTP download relay so Android / mobile iframes save exact .wav/.mp3/.mp4/.srt/.zip filenames instead of <uuid>.bin
   const pendingDownloads = new Map<string, { buffer: Buffer; mime: string; filename: string; expiresAt: number }>();
-  const DOWNLOAD_TTL_MS = 10 * 60_000;
+  const DOWNLOAD_TTL_MS = 30 * 60_000;
 
   function prunePendingDownloads() {
     const now = Date.now();
@@ -1533,33 +1654,63 @@ RÈGLES SRT STRICTES :
     }
     let totalBytes = 0;
     for (const v of pendingDownloads.values()) totalBytes += v.buffer.length;
-    if (totalBytes > 200 * 1024 * 1024) {
+    if (totalBytes > 250 * 1024 * 1024) {
       for (const k of pendingDownloads.keys()) {
         const removed = pendingDownloads.get(k);
         pendingDownloads.delete(k);
         if (removed) totalBytes -= removed.buffer.length;
-        if (totalBytes <= 150 * 1024 * 1024) break;
+        if (totalBytes <= 180 * 1024 * 1024) break;
       }
     }
   }
 
+  function sanitizeDownloadFilenameForAndroid(rawFilename: string): string {
+    const raw = (rawFilename || 'VoxArt_Export.mp3').trim();
+    const lastDot = raw.lastIndexOf('.');
+    const hasExt = lastDot > 0 && lastDot < raw.length - 1;
+    const rawBase = hasExt ? raw.slice(0, lastDot) : raw;
+    const rawExt = hasExt ? raw.slice(lastDot + 1).toLowerCase().replace(/[^a-z0-9]/g, '') : '';
+    const asciiBase = rawBase
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-zA-Z0-9._-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 80) || 'VoxArt_Export';
+    const safeExt = rawExt && rawExt !== 'bin' ? rawExt : 'mp3';
+    return `${asciiBase}.${safeExt}`;
+  }
+
+  function cleanBinaryMimeForAndroid(mime: string, filename: string): string {
+    const lower = filename.toLowerCase();
+    if (lower.endsWith('.mp3')) return 'audio/mpeg';
+    if (lower.endsWith('.m4a')) return 'audio/mp4';
+    if (lower.endsWith('.wav')) return 'audio/wav';
+    if (lower.endsWith('.ogg')) return 'audio/ogg';
+    if (lower.endsWith('.mp4')) return 'video/mp4';
+    if (lower.endsWith('.webm')) return 'video/webm';
+    if (lower.endsWith('.zip')) return 'application/zip';
+    if (lower.endsWith('.png')) return 'image/png';
+    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+    if (lower.endsWith('.srt') || lower.endsWith('.vtt') || lower.endsWith('.txt')) return 'text/plain';
+    if (lower.endsWith('.json')) return 'application/json';
+    return (mime || 'application/octet-stream').split(';')[0].trim() || 'application/octet-stream';
+  }
+
   function registerPendingDownload(buffer: Buffer, mime: string, rawFilename: string): string {
     prunePendingDownloads();
-    const cleanedName =
-      (rawFilename || 'VoxArt_Export.wav')
-        .replace(/[\\/:*?"<>|\r\n]+/g, '_')
-        .trim() || 'VoxArt_Export.wav';
+    const cleanedName = sanitizeDownloadFilenameForAndroid(rawFilename);
+    const cleanMime = cleanBinaryMimeForAndroid(mime, cleanedName);
     const dlId = `dl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
     pendingDownloads.set(dlId, {
       buffer,
-      mime: mime || 'application/octet-stream',
+      mime: cleanMime,
       filename: cleanedName,
       expiresAt: Date.now() + DOWNLOAD_TTL_MS,
     });
     return `/api/download/${dlId}/${encodeURIComponent(cleanedName)}`;
   }
 
-  function buildServerFfmpegMetadataOptions(reqBody: any, fallbackFilename: string): string[] {
+  function buildServerFfmpegMetadataPairs(reqBody: any, fallbackFilename: string): Array<[string, string]> {
     let parsed: any = {};
     try {
       if (typeof reqBody?.metadata === 'string' && reqBody.metadata.trim()) {
@@ -1575,27 +1726,62 @@ RÈGLES SRT STRICTES :
     const sanitizeMeta = (val: unknown, fallback: string) =>
       String(val || fallback).replace(/[\r\n]+/g, ' ').trim() || fallback;
 
+    const includeRichDetails =
+      typeof parsed.includeRichDetails === 'boolean'
+        ? parsed.includeRichDetails
+        : parsed.includeAuthorDetails !== false;
     const title = sanitizeMeta(parsed.title, cleanBase);
-    const artist = sanitizeMeta(parsed.artist, 'VoxArt Studio');
+    const artist = sanitizeMeta(
+      parsed.artist,
+      includeRichDetails ? 'RidiaLArt · RidiaLArt-Vision' : 'VoxArt Studio'
+    );
     const album = sanitizeMeta(parsed.album, 'VoxArt Studio');
-    const genre = sanitizeMeta(parsed.genre, 'Voix Off & Studio');
-    const comment = sanitizeMeta(parsed.comment, '#VoxArt');
-    const year = sanitizeMeta(parsed.year, String(new Date().getFullYear()));
+    const artworkCategory = sanitizeMeta(parsed.artworkCategory || parsed.genre, 'Voix Off & Studio');
+    const genre = artworkCategory;
+    const rawDate = sanitizeMeta(parsed.creationDate, '');
+    const year = /^\d{4}-\d{2}-\d{2}/.test(rawDate)
+      ? rawDate.slice(0, 4)
+      : sanitizeMeta(parsed.year, String(new Date().getFullYear()));
+    const creationDate = /^\d{4}-\d{2}-\d{2}/.test(rawDate)
+      ? rawDate.slice(0, 10)
+      : year;
+    const authorBio = sanitizeMeta(parsed.authorBio, '');
+    const baseComment = sanitizeMeta(parsed.comment, '#VoxArt');
+    const commentAlreadyRich = baseComment.includes("Catégorie de l'œuvre :") || baseComment.includes('Biographie :');
+    const comment =
+      includeRichDetails && !commentAlreadyRich && (authorBio || artworkCategory || creationDate)
+        ? [
+            `Catégorie : ${artworkCategory}`,
+            `Création : ${creationDate}`,
+            authorBio ? `Biographie : ${authorBio}` : '',
+            baseComment,
+          ]
+            .filter(Boolean)
+            .join(' | ')
+        : baseComment;
 
-    return [
-      '-metadata', `title=${title}`,
-      '-metadata', `artist=${artist}`,
-      '-metadata', `album=${album}`,
-      '-metadata', `genre=${genre}`,
-      '-metadata', `comment=${comment}`,
-      '-metadata', `date=${year}`,
+    const pairs: Array<[string, string]> = [
+      ['-metadata', `title=${title}`],
+      ['-metadata', `artist=${artist}`],
+      ['-metadata', `album=${album}`],
+      ['-metadata', `genre=${genre}`],
+      ['-metadata', `grouping=${artworkCategory}`],
+      ['-metadata', `comment=${comment}`],
+      ['-metadata', `date=${creationDate}`],
     ];
+
+    if (includeRichDetails) {
+      pairs.push(['-metadata', `album_artist=${sanitizeMeta(parsed.albumArtist, 'RidiaLArt-Vision')}`]);
+      pairs.push(['-metadata', `composer=${sanitizeMeta(parsed.lyricist, 'Arona Mbodji (RidiaLArt)')}`]);
+    }
+
+    return pairs;
   }
 
   app.post("/api/convert-mp3", videoExportUpload.single('file'), async (req, res) => {
     const fs = (await import('fs')).default;
     const path = (await import('path')).default;
-    const ffmpeg = (await import('fluent-ffmpeg')).default;
+    const ffmpeg = await getConfiguredFfmpeg();
     const os = (await import('os')).default;
 
     const file = req.file;
@@ -1608,18 +1794,22 @@ RÈGLES SRT STRICTES :
     const inPath = path.join(os.tmpdir(), `mp3-in-${tid}${ext}`);
     const outPath = path.join(os.tmpdir(), `mp3-out-${tid}.mp3`);
     const rawName = String(req.body?.filename || 'VoxArt_Audio.mp3').replace(/[\\/:*?"<>|\r\n]+/g, '_');
-    const metaOpts = buildServerFfmpegMetadataOptions(req.body, rawName);
+    const metaPairs = buildServerFfmpegMetadataPairs(req.body, rawName);
 
     try {
       fs.writeFileSync(inPath, file.buffer);
       await new Promise<void>((resolve, reject) => {
-        ffmpeg(inPath)
+        let cmd = ffmpeg(inPath)
           .noVideo()
           .audioCodec('libmp3lame')
           .audioBitrate('192k')
           .audioFrequency(44100)
           .audioChannels(2)
-          .outputOptions(['-id3v2_version', '3', '-write_id3v1', '1', ...metaOpts])
+          .outputOptions(['-id3v2_version', '3', '-write_id3v1', '1']);
+        for (const [k, v] of metaPairs) {
+          cmd = cmd.outputOptions(k, v);
+        }
+        cmd
           .toFormat('mp3')
           .on('end', () => resolve())
           .on('error', (err) => reject(err))
@@ -1643,7 +1833,7 @@ RÈGLES SRT STRICTES :
   app.post("/api/convert-m4a", videoExportUpload.single('file'), async (req, res) => {
     const fs = (await import('fs')).default;
     const path = (await import('path')).default;
-    const ffmpeg = (await import('fluent-ffmpeg')).default;
+    const ffmpeg = await getConfiguredFfmpeg();
     const os = (await import('os')).default;
 
     const file = req.file;
@@ -1665,12 +1855,12 @@ RÈGLES SRT STRICTES :
     const inPath = path.join(os.tmpdir(), `m4a-in-${tid}${ext}`);
     const outPath = path.join(os.tmpdir(), `m4a-out-${tid}.m4a`);
     const rawName = String(req.body?.filename || 'VoxArt_Audio.m4a').replace(/[\\/:*?"<>|\r\n]+/g, '_');
-    const metaOpts = buildServerFfmpegMetadataOptions(req.body, rawName);
+    const metaPairs = buildServerFfmpegMetadataPairs(req.body, rawName);
 
     try {
       fs.writeFileSync(inPath, file.buffer);
       await new Promise<void>((resolve, reject) => {
-        ffmpeg(inPath)
+        let cmd = ffmpeg(inPath)
           .noVideo()
           .audioCodec('aac')
           .outputOptions([
@@ -1679,8 +1869,11 @@ RÈGLES SRT STRICTES :
             '-ar 44100',
             '-ac 2',
             '-movflags +faststart',
-            ...metaOpts,
-          ])
+          ]);
+        for (const [k, v] of metaPairs) {
+          cmd = cmd.outputOptions(k, v);
+        }
+        cmd
           .toFormat('ipod')
           .on('end', () => resolve())
           .on('error', (err) => reject(err))
@@ -1696,6 +1889,105 @@ RÈGLES SRT STRICTES :
     } catch (err: any) {
       console.error('M4A conversion error:', err);
       return res.status(500).json({ error: err?.message || "Erreur lors de la conversion M4A (AAC)." });
+    } finally {
+      if (fs.existsSync(inPath)) try { fs.unlinkSync(inPath); } catch {}
+      if (fs.existsSync(outPath)) try { fs.unlinkSync(outPath); } catch {}
+    }
+  });
+
+  app.post("/api/adapt-audio-duration", videoExportUpload.single('file'), async (req, res) => {
+    const fs = (await import('fs')).default;
+    const path = (await import('path')).default;
+    const ffmpeg = await getConfiguredFfmpeg();
+    const os = (await import('os')).default;
+
+    const file = req.file;
+    if (!file || !file.buffer || file.buffer.length === 0) {
+      return res.status(400).json({ error: "Fichier audio manquant pour l'adaptation de durée." });
+    }
+
+    const targetDurationSec = Math.max(1.5, Math.min(3600, parseFloat(String(req.body?.targetDurationSec || '0')) || 0));
+    if (!targetDurationSec || targetDurationSec < 1.5) {
+      return res.status(400).json({ error: "Durée cible invalide." });
+    }
+
+    const fallbackSourceDur = parseFloat(String(req.body?.sourceDurationSec || '0')) || 0;
+    const mimeLower = String(file.mimetype || '').toLowerCase();
+    let ext = path.extname(file.originalname || '').toLowerCase();
+    if (!ext || ext === '.bin') {
+      if (mimeLower.includes('webm')) ext = '.webm';
+      else if (mimeLower.includes('ogg')) ext = '.ogg';
+      else if (mimeLower.includes('mpeg') || mimeLower.includes('mp3')) ext = '.mp3';
+      else if (mimeLower.includes('mp4') || mimeLower.includes('m4a') || mimeLower.includes('aac')) ext = '.m4a';
+      else ext = '.wav';
+    }
+
+    const tid = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const inPath = path.join(os.tmpdir(), `adapt-in-${tid}${ext}`);
+    const outPath = path.join(os.tmpdir(), `adapt-out-${tid}.wav`);
+
+    try {
+      fs.writeFileSync(inPath, file.buffer);
+
+      const probed: any = await new Promise((resolve) => {
+        ffmpeg.ffprobe(inPath, (err, meta) => resolve(err ? null : meta));
+      });
+      const probedDur = Number(probed?.format?.duration);
+      const sourceDur = Number.isFinite(probedDur) && probedDur > 0.2 ? probedDur : fallbackSourceDur;
+      if (!sourceDur || sourceDur <= 0.2) {
+        return res.status(400).json({ error: "Impossible de mesurer la durée de la voix off." });
+      }
+
+      const rawTempo = sourceDur / targetDurationSec;
+      const MIN_TEMPO = 0.55;
+      const MAX_TEMPO = 1.85;
+      const clamped = rawTempo < MIN_TEMPO || rawTempo > MAX_TEMPO;
+      const appliedTempo = Math.max(MIN_TEMPO, Math.min(MAX_TEMPO, rawTempo));
+      const appliedDuration = sourceDur / appliedTempo;
+
+      // Chain FFmpeg atempo stages cleanly (each stage strictly within [0.5, 2.0])
+      const atempoStages: string[] = [];
+      let rem = appliedTempo;
+      while (rem > 2.0) {
+        atempoStages.push('atempo=2.0');
+        rem /= 2.0;
+      }
+      while (rem < 0.5) {
+        atempoStages.push('atempo=0.5');
+        rem /= 0.5;
+      }
+      atempoStages.push(`atempo=${rem.toFixed(6)}`);
+
+      await new Promise<void>((resolve, reject) => {
+        ffmpeg(inPath)
+          .noVideo()
+          .audioFilters(atempoStages.join(','))
+          .audioFrequency(44100)
+          .audioChannels(2)
+          .audioCodec('pcm_s16le')
+          .toFormat('wav')
+          .on('end', () => resolve())
+          .on('error', (err) => reject(err))
+          .save(outPath);
+      });
+
+      const outProbed: any = await new Promise((resolve) => {
+        ffmpeg.ffprobe(outPath, (err, meta) => resolve(err ? null : meta));
+      });
+      const finalDur = Number(outProbed?.format?.duration);
+      const reportedDur = Number.isFinite(finalDur) && finalDur > 0.2 ? finalDur : appliedDuration;
+
+      const outBuffer = fs.readFileSync(outPath);
+      res.setHeader('Content-Type', 'audio/wav');
+      res.setHeader('Content-Length', String(outBuffer.length));
+      res.setHeader('X-Applied-Duration', reportedDur.toFixed(3));
+      res.setHeader('X-Applied-Tempo', appliedTempo.toFixed(4));
+      res.setHeader('X-Clamped', clamped ? 'true' : 'false');
+      res.setHeader('Access-Control-Expose-Headers', 'X-Applied-Duration, X-Applied-Tempo, X-Clamped');
+      return res.send(outBuffer);
+    } catch (err: any) {
+      console.error('Audio duration adaptation error:', err);
+      return res.status(500).json({ error: err?.message || "Erreur lors de l'adaptation de la durée audio." });
     } finally {
       if (fs.existsSync(inPath)) try { fs.unlinkSync(inPath); } catch {}
       if (fs.existsSync(outPath)) try { fs.unlinkSync(outPath); } catch {}
@@ -1724,7 +2016,7 @@ RÈGLES SRT STRICTES :
       if (wantsM4a && hasRiff) {
         const fs = (await import('fs')).default;
         const path = (await import('path')).default;
-        const ffmpeg = (await import('fluent-ffmpeg')).default;
+        const ffmpeg = await getConfiguredFfmpeg();
         const os = (await import('os')).default;
         const tid = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         const inPath = path.join(os.tmpdir(), `dl-in-${tid}.wav`);
@@ -1750,7 +2042,7 @@ RÈGLES SRT STRICTES :
       } else if (wantsMp3 && hasRiff) {
         const fs = (await import('fs')).default;
         const path = (await import('path')).default;
-        const ffmpeg = (await import('fluent-ffmpeg')).default;
+        const ffmpeg = await getConfiguredFfmpeg();
         const os = (await import('os')).default;
         const tid = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         const inPath = path.join(os.tmpdir(), `dl-in-${tid}.wav`);
@@ -1797,7 +2089,10 @@ RÈGLES SRT STRICTES :
     }
   });
 
-  app.get(["/api/download/:id/:filename", "/api/download/:id"], (req, res) => {
+  app.all(["/api/download/:id/:filename", "/api/download/:id"], (req, res) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      return res.status(405).send("Method Not Allowed");
+    }
     prunePendingDownloads();
     const entry = pendingDownloads.get(req.params.id);
     if (!entry) {
@@ -1807,12 +2102,15 @@ RÈGLES SRT STRICTES :
     const asciiSafe = entry.filename.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, '');
     res.setHeader('Content-Type', entry.mime);
     res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader(
-      'Content-Disposition',
-      `attachment; filename="${asciiSafe}"; filename*=UTF-8''${encodeURIComponent(entry.filename)}`
-    );
+    // Strictly AOSP URLUtil-compatible single filename directive (trailing filename* breaks Android DownloadManager)
+    res.setHeader('Content-Disposition', `attachment; filename="${asciiSafe}"`);
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    if (req.method === 'HEAD') {
+      res.setHeader('Content-Length', String(total));
+      return res.status(200).end();
+    }
 
     const range = req.headers.range;
     if (range) {

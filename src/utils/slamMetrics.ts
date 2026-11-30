@@ -384,3 +384,162 @@ export function buildSlamSubtitles(
     };
   });
 }
+
+export interface SlamPlaybackToken {
+  id: string;
+  kind: 'word' | 'marker';
+  text: string;
+  startSec: number;
+  endSec: number;
+  wordIndex: number;
+  lineIndex: number;
+}
+
+export interface SlamPlaybackLine {
+  lineIndex: number;
+  tokens: SlamPlaybackToken[];
+  startSec: number;
+  endSec: number;
+}
+
+/**
+ * Construit une chronologie mot par mot synchronisée sur la durée audio réelle (ou estimée)
+ * en préservant les marqueurs scéniques ([respiration], [pause], [emphase]...) comme repères visuels.
+ */
+export function buildWordPlaybackTimeline(
+  rawText: string,
+  totalDurationSeconds: number,
+  cadenceWpm = 130
+): { lines: SlamPlaybackLine[]; words: SlamPlaybackToken[]; totalDurationSec: number } {
+  const metrics = computeSlamMetrics(rawText, cadenceWpm);
+  const safeTotal = Math.max(
+    1,
+    Number.isFinite(totalDurationSeconds) && totalDurationSeconds > 0
+      ? totalDurationSeconds
+      : metrics.estimatedSeconds || 8
+  );
+
+  const rawLines = (rawText || '').split('\n');
+  const tokenRegex = /(\[[^\]]+\]|—|[^\s\[\]—]+)/g;
+
+  interface DraftToken {
+    kind: 'word' | 'marker';
+    text: string;
+    weight: number;
+    lineIndex: number;
+    wordIndex: number;
+  }
+
+  const draftLines: DraftToken[][] = [];
+  let runningWordIndex = 0;
+
+  rawLines.forEach((line, lineIndex) => {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      draftLines.push([]);
+      return;
+    }
+
+    const lineDrafts: DraftToken[] = [];
+    const matches = trimmed.match(tokenRegex) || [];
+    for (const part of matches) {
+      if (part.startsWith('[') && part.endsWith(']')) {
+        const lower = part.toLowerCase();
+        let pauseWeight = 0.08;
+        if (/^\[(?:respiration|souffle)\]$/i.test(lower)) pauseWeight = 0.65;
+        else if (/^\[pause/i.test(lower)) pauseWeight = 1.15;
+        else if (/^\[silence/i.test(lower)) {
+          const secMatch = lower.match(/(\d+)/);
+          pauseWeight = secMatch ? Math.max(1, parseInt(secMatch[1], 10)) : 2.0;
+        }
+        lineDrafts.push({
+          kind: 'marker',
+          text: part,
+          weight: pauseWeight,
+          lineIndex,
+          wordIndex: -1,
+        });
+      } else if (part === '—') {
+        lineDrafts.push({
+          kind: 'marker',
+          text: '—',
+          weight: 0.4,
+          lineIndex,
+          wordIndex: -1,
+        });
+      } else {
+        const cleanLetters = part.replace(/[^\p{L}\p{N}]/gu, '');
+        let w = Math.max(0.24, 0.16 + cleanLetters.length * 0.048);
+        if (/[,]$/.test(part)) w += 0.16;
+        else if (/[;:]$/.test(part)) w += 0.24;
+        else if (/[.!?…]$/.test(part)) w += 0.34;
+        lineDrafts.push({
+          kind: 'word',
+          text: part,
+          weight: w,
+          lineIndex,
+          wordIndex: runningWordIndex++,
+        });
+      }
+    }
+
+    // Natural breath pause at end of non-empty verse line
+    if (lineDrafts.length > 0) {
+      lineDrafts[lineDrafts.length - 1].weight += 0.22;
+    }
+
+    draftLines.push(lineDrafts);
+  });
+
+  const allDrafts = draftLines.flat();
+  const totalWeight = allDrafts.reduce((sum, t) => sum + t.weight, 0) || 1;
+
+  let cursorSec = 0;
+  const lines: SlamPlaybackLine[] = [];
+  const words: SlamPlaybackToken[] = [];
+
+  draftLines.forEach((lineDrafts, lineIndex) => {
+    if (lineDrafts.length === 0) {
+      lines.push({
+        lineIndex,
+        tokens: [],
+        startSec: cursorSec,
+        endSec: cursorSec,
+      });
+      return;
+    }
+
+    const lineStart = cursorSec;
+    const lineTokens: SlamPlaybackToken[] = lineDrafts.map((dt, idx) => {
+      const duration = (dt.weight / totalWeight) * safeTotal;
+      const startSec = cursorSec;
+      const isVeryLast =
+        lineIndex === draftLines.length - 1 && idx === lineDrafts.length - 1;
+      const endSec = isVeryLast ? safeTotal : cursorSec + duration;
+      cursorSec = endSec;
+
+      const token: SlamPlaybackToken = {
+        id: `tok_${lineIndex}_${idx}`,
+        kind: dt.kind,
+        text: dt.text,
+        startSec,
+        endSec,
+        wordIndex: dt.wordIndex,
+        lineIndex,
+      };
+      if (dt.kind === 'word') {
+        words.push(token);
+      }
+      return token;
+    });
+
+    lines.push({
+      lineIndex,
+      tokens: lineTokens,
+      startSec: lineStart,
+      endSec: cursorSec,
+    });
+  });
+
+  return { lines, words, totalDurationSec: safeTotal };
+}

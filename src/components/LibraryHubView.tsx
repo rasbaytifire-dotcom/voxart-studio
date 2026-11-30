@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -10,6 +10,7 @@ import {
   Film,
   Folder,
   FolderPlus,
+  Image as ImageIcon,
   MoreHorizontal,
   Music,
   Package,
@@ -32,43 +33,38 @@ import {
   exportAudioDataAsM4a,
   exportAudioDataAsMp3,
   exportAudioDataAsWav,
+  saveImageToPhoneGallery,
   triggerSafeDownload,
   triggerUrlSourceDownload,
 } from '../utils/audioExport';
+import {
+  LibraryAudioItem,
+  LibraryImageItem,
+  LibraryProjectData,
+  LibraryTextItem,
+  LibraryVideoItem,
+  MEDIA_SUBCATEGORY_LIST,
+  MediaSubCategory,
+  getSubCategoryMeta,
+  inferMediaSubCategory,
+} from '../types/media';
 import { LibraryExportDialogTarget, LibraryExportModal } from './LibraryExportModal';
+import { ResolvedImage } from './ResolvedMedia';
 
-export interface LibraryAudioItem {
-  id: number;
-  name: string;
-  data: string;
-}
+export type {
+  LibraryAudioItem,
+  LibraryImageItem,
+  LibraryProjectData,
+  LibraryTextItem,
+  LibraryVideoItem,
+};
 
-export interface LibraryTextItem {
-  id: number;
-  name: string;
-  content: string;
-}
-
-export interface LibraryVideoItem {
-  id: number;
-  name: string;
-  data: string;
-}
-
-export interface LibraryProjectData {
-  audios: LibraryAudioItem[];
-  texts: LibraryTextItem[];
-  videos?: LibraryVideoItem[];
-  category?: string;
-  folderPath?: string;
-  createdAt?: string;
-  updatedAt?: string;
-}
-
-type MediaCategoryTab = 'all' | 'audios' | 'texts' | 'videos';
+export type MediaCategoryTab = 'all' | 'audios' | 'texts' | 'videos' | 'images';
 
 interface LibraryHubViewProps {
   library: Record<string, LibraryProjectData>;
+  defaultCategoryFilter?: MediaCategoryTab;
+  onCategoryFilterChange?: (category: MediaCategoryTab) => void;
   newProjectName: string;
   onNewProjectNameChange: (val: string) => void;
   onCreateProject: () => void;
@@ -106,6 +102,10 @@ interface LibraryHubViewProps {
   onUploadVideo: (projectName: string, e: React.ChangeEvent<HTMLInputElement>) => void;
   onWatchVideo: (url: string, title: string) => void;
   onDeleteVideo: (projectName: string, idx: number) => void;
+  onUploadImage?: (projectName: string, e: React.ChangeEvent<HTMLInputElement>) => void;
+  onRenameImage?: (projectName: string, idx: number) => void;
+  onDeleteImage?: (projectName: string, idx: number) => void;
+  onSaveImageToGallery?: (dataUrl: string, filename: string, projectName?: string) => Promise<void> | void;
   onOpenProjectVideoStudio?: (options: {
     projectName: string;
     videoItem?: LibraryVideoItem | null;
@@ -117,6 +117,8 @@ interface LibraryHubViewProps {
 
 export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
   library,
+  defaultCategoryFilter = 'all',
+  onCategoryFilterChange,
   newProjectName,
   onNewProjectNameChange,
   onCreateProject,
@@ -146,15 +148,39 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
   onUploadVideo,
   onWatchVideo,
   onDeleteVideo,
+  onUploadImage,
+  onRenameImage,
+  onDeleteImage,
+  onSaveImageToGallery,
   onOpenProjectVideoStudio,
 }) => {
   const projectNames = useMemo(() => Object.keys(library), [library]);
 
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<MediaCategoryTab>('all');
+  const [activeTab, setActiveTab] = useState<MediaCategoryTab>(defaultCategoryFilter);
   const [hubSearchQuery, setHubSearchQuery] = useState('');
-  const [hubCategoryFilter, setHubCategoryFilter] = useState<MediaCategoryTab>('all');
+  const [hubCategoryFilter, setHubCategoryFilter] = useState<MediaCategoryTab>(defaultCategoryFilter);
+  const [subCategoryFilter, setSubCategoryFilter] = useState<'all' | MediaSubCategory>('all');
   const [projectSearchQuery, setProjectSearchQuery] = useState('');
+
+  useEffect(() => {
+    setHubCategoryFilter(defaultCategoryFilter);
+    setActiveTab(defaultCategoryFilter);
+    setSubCategoryFilter('all');
+  }, [defaultCategoryFilter]);
+
+  const handleSelectHubCategory = (cat: MediaCategoryTab) => {
+    setHubCategoryFilter(cat);
+    setActiveTab(cat);
+    if (cat !== 'all') {
+      setSubCategoryFilter((prev) => {
+        if (prev === 'all') return 'all';
+        const meta = getSubCategoryMeta(prev);
+        return meta.macroType === cat ? prev : 'all';
+      });
+    }
+    onCategoryFilterChange?.(cat);
+  };
   const [showCreateSheet, setShowCreateSheet] = useState(false);
   const [showBackupSheet, setShowBackupSheet] = useState(false);
   const [showProjectActionsSheet, setShowProjectActionsSheet] = useState(false);
@@ -162,27 +188,39 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
   const [selectedAudioIdx, setSelectedAudioIdx] = useState<number | null>(null);
   const [selectedTextIdx, setSelectedTextIdx] = useState<number | null>(null);
   const [selectedVideoIdx, setSelectedVideoIdx] = useState<number | null>(null);
+  const [selectedImageIdx, setSelectedImageIdx] = useState<number | null>(null);
+  const [previewImageItem, setPreviewImageItem] = useState<{ item: LibraryImageItem; idx: number } | null>(null);
   const [exportingAudioId, setExportingAudioId] = useState<number | null>(null);
   const [exportDialogTarget, setExportDialogTarget] = useState<LibraryExportDialogTarget | null>(null);
 
   const jsonInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+
+  const visibleSubCategories = useMemo(() => {
+    const activeMacro = selectedProject ? activeTab : hubCategoryFilter;
+    if (activeMacro === 'all') return MEDIA_SUBCATEGORY_LIST;
+    return MEDIA_SUBCATEGORY_LIST.filter((s) => s.macroType === activeMacro);
+  }, [selectedProject, activeTab, hubCategoryFilter]);
 
   const categoryTotals = useMemo(() => {
     let withAudios = 0;
     let withTexts = 0;
     let withVideos = 0;
+    let withImages = 0;
     projectNames.forEach((proj) => {
       const p = library[proj];
       if ((p?.audios?.length || 0) > 0) withAudios++;
       if ((p?.texts?.length || 0) > 0) withTexts++;
       if ((p?.videos?.length || 0) > 0) withVideos++;
+      if ((p?.images?.length || 0) > 0) withImages++;
     });
     return {
       all: projectNames.length,
       audios: withAudios,
       texts: withTexts,
       videos: withVideos,
+      images: withImages,
     };
   }, [library, projectNames]);
 
@@ -194,34 +232,82 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
         const audios = pData?.audios || [];
         const texts = pData?.texts || [];
         const videos = pData?.videos || [];
+        const images = pData?.images || [];
 
-        if (hubCategoryFilter === 'audios' && audios.length === 0) return null;
-        if (hubCategoryFilter === 'texts' && texts.length === 0) return null;
-        if (hubCategoryFilter === 'videos' && videos.length === 0) return null;
+        const matchingAudios = audios.filter((a) => {
+          const sub = inferMediaSubCategory('audios', a.name, a.subCategory);
+          if (subCategoryFilter !== 'all' && sub !== subCategoryFilter) return false;
+          if (!q) return true;
+          const meta = getSubCategoryMeta(sub);
+          return (
+            a.name.toLowerCase().includes(q) ||
+            meta.label.toLowerCase().includes(q) ||
+            (a.tags || []).some((t) => t.toLowerCase().includes(q))
+          );
+        });
+        const matchingTexts = texts.filter((t) => {
+          const sub = inferMediaSubCategory('texts', t.name, t.subCategory);
+          if (subCategoryFilter !== 'all' && sub !== subCategoryFilter) return false;
+          if (!q) return true;
+          const meta = getSubCategoryMeta(sub);
+          return (
+            t.name.toLowerCase().includes(q) ||
+            t.content.toLowerCase().includes(q) ||
+            meta.label.toLowerCase().includes(q) ||
+            (t.tags || []).some((tag) => tag.toLowerCase().includes(q))
+          );
+        });
+        const matchingVideos = videos.filter((v) => {
+          const sub = inferMediaSubCategory('videos', v.name, v.subCategory);
+          if (subCategoryFilter !== 'all' && sub !== subCategoryFilter) return false;
+          if (!q) return true;
+          const meta = getSubCategoryMeta(sub);
+          return (
+            v.name.toLowerCase().includes(q) ||
+            meta.label.toLowerCase().includes(q) ||
+            (v.tags || []).some((tag) => tag.toLowerCase().includes(q))
+          );
+        });
+        const matchingImages = images.filter((img) => {
+          const sub = inferMediaSubCategory('images', img.name, img.subCategory);
+          if (subCategoryFilter !== 'all' && sub !== subCategoryFilter) return false;
+          if (!q) return true;
+          const meta = getSubCategoryMeta(sub);
+          return (
+            img.name.toLowerCase().includes(q) ||
+            meta.label.toLowerCase().includes(q) ||
+            (img.tags || []).some((tag) => tag.toLowerCase().includes(q))
+          );
+        });
 
-        if (!q) {
-          return { proj, pData, matchCount: 0 };
+        if (hubCategoryFilter === 'audios' && matchingAudios.length === 0) return null;
+        if (hubCategoryFilter === 'texts' && matchingTexts.length === 0) return null;
+        if (hubCategoryFilter === 'videos' && matchingVideos.length === 0) return null;
+        if (hubCategoryFilter === 'images' && matchingImages.length === 0) return null;
+
+        const categoryItemMatches =
+          hubCategoryFilter === 'audios'
+            ? matchingAudios.length
+            : hubCategoryFilter === 'texts'
+              ? matchingTexts.length
+              : hubCategoryFilter === 'videos'
+                ? matchingVideos.length
+                : hubCategoryFilter === 'images'
+                  ? matchingImages.length
+                  : matchingAudios.length + matchingTexts.length + matchingVideos.length + matchingImages.length;
+
+        if (subCategoryFilter !== 'all' && categoryItemMatches === 0) {
+          return null;
         }
 
-        const audioMatches = audios.filter((a) => a.name.toLowerCase().includes(q)).length;
-        const textMatches = texts.filter(
-          (t) => t.name.toLowerCase().includes(q) || t.content.toLowerCase().includes(q)
-        ).length;
-        const videoMatches = videos.filter((v) => v.name.toLowerCase().includes(q)).length;
+        if (!q) {
+          return { proj, pData, matchCount: subCategoryFilter !== 'all' ? categoryItemMatches : 0 };
+        }
 
         const projMetaMatch =
           proj.toLowerCase().includes(q) ||
           (pData?.category || '').toLowerCase().includes(q) ||
           (pData?.folderPath || '').toLowerCase().includes(q);
-
-        const categoryItemMatches =
-          hubCategoryFilter === 'audios'
-            ? audioMatches
-            : hubCategoryFilter === 'texts'
-              ? textMatches
-              : hubCategoryFilter === 'videos'
-                ? videoMatches
-                : audioMatches + textMatches + videoMatches;
 
         if (!projMetaMatch && categoryItemMatches === 0) return null;
         return { proj, pData, matchCount: categoryItemMatches };
@@ -230,7 +316,7 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
         (entry): entry is { proj: string; pData: LibraryProjectData; matchCount: number } =>
           entry !== null
       );
-  }, [library, projectNames, hubSearchQuery, hubCategoryFilter]);
+  }, [library, projectNames, hubSearchQuery, hubCategoryFilter, subCategoryFilter]);
 
   const handleExportSingleAudioFromDialog = async ({
     audioData,
@@ -276,6 +362,11 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
   };
 
   const openAudioExportDialog = (item: LibraryAudioItem, projectName?: string) => {
+    const pData = projectName ? library[projectName] : undefined;
+    const subCatMeta = getSubCategoryMeta(inferMediaSubCategory('audios', item.name, item.subCategory));
+    const derivedCategory = pData?.category || subCatMeta.label || 'Voix Off & Studio';
+    const derivedDate = item.createdAt || pData?.createdAt || pData?.updatedAt;
+
     setExportingAudioId(item.id);
     setExportDialogTarget({
       kind: 'audio',
@@ -283,6 +374,8 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
       audioName: item.name,
       audioData: item.data,
       projectName,
+      projectCategory: derivedCategory,
+      createdAt: derivedDate,
     });
     setExportingAudioId((prev) => (prev === item.id ? null : prev));
   };
@@ -298,6 +391,8 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
       kind: 'project_zip',
       title: `Projet « ${projectName} »`,
       projectName,
+      projectCategory: pData.category || 'Création Studio',
+      createdAt: pData.createdAt || pData.updatedAt,
       audioCount: pData.audios?.length || 0,
       textCount: pData.texts?.length || 0,
       estimatedWavBytes,
@@ -321,7 +416,12 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
     if (hubCategoryFilter !== 'all') {
       setActiveTab(hubCategoryFilter);
     } else if (data) {
-      if (data.audios.length > 0 || data.texts.length > 0 || (data.videos?.length || 0) > 0) {
+      if (
+        data.audios.length > 0 ||
+        data.texts.length > 0 ||
+        (data.videos?.length || 0) > 0 ||
+        (data.images?.length || 0) > 0
+      ) {
         setActiveTab('all');
       } else {
         setActiveTab('audios');
@@ -332,27 +432,82 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
   // Vue Niveau 2 : Page dédiée d'un projet sélectionné
   if (selectedProject && activeProjectData) {
     const q = projectSearchQuery.trim().toLowerCase();
-    const audioEntries = activeProjectData.audios
-      .map((item, idx) => ({ item, idx }))
-      .filter(({ item }) => !q || item.name.toLowerCase().includes(q));
-    const textEntries = activeProjectData.texts
-      .map((item, idx) => ({ item, idx }))
-      .filter(
-        ({ item }) =>
-          !q || item.name.toLowerCase().includes(q) || item.content.toLowerCase().includes(q)
-      );
+    const audioEntries = (activeProjectData.audios || [])
+      .map((item, idx) => ({
+        item,
+        idx,
+        subCat: inferMediaSubCategory('audios', item.name, item.subCategory),
+      }))
+      .filter(({ item, subCat }) => {
+        if (subCategoryFilter !== 'all' && subCat !== subCategoryFilter) return false;
+        if (!q) return true;
+        const meta = getSubCategoryMeta(subCat);
+        return (
+          item.name.toLowerCase().includes(q) ||
+          meta.label.toLowerCase().includes(q) ||
+          (item.tags || []).some((t) => t.toLowerCase().includes(q))
+        );
+      });
+    const textEntries = (activeProjectData.texts || [])
+      .map((item, idx) => ({
+        item,
+        idx,
+        subCat: inferMediaSubCategory('texts', item.name, item.subCategory),
+      }))
+      .filter(({ item, subCat }) => {
+        if (subCategoryFilter !== 'all' && subCat !== subCategoryFilter) return false;
+        if (!q) return true;
+        const meta = getSubCategoryMeta(subCat);
+        return (
+          item.name.toLowerCase().includes(q) ||
+          item.content.toLowerCase().includes(q) ||
+          meta.label.toLowerCase().includes(q) ||
+          (item.tags || []).some((t) => t.toLowerCase().includes(q))
+        );
+      });
     const videoEntries = (activeProjectData.videos || [])
-      .map((item, idx) => ({ item, idx }))
-      .filter(({ item }) => !q || item.name.toLowerCase().includes(q));
+      .map((item, idx) => ({
+        item,
+        idx,
+        subCat: inferMediaSubCategory('videos', item.name, item.subCategory),
+      }))
+      .filter(({ item, subCat }) => {
+        if (subCategoryFilter !== 'all' && subCat !== subCategoryFilter) return false;
+        if (!q) return true;
+        const meta = getSubCategoryMeta(subCat);
+        return (
+          item.name.toLowerCase().includes(q) ||
+          meta.label.toLowerCase().includes(q) ||
+          (item.tags || []).some((t) => t.toLowerCase().includes(q))
+        );
+      });
+    const imageEntries = (activeProjectData.images || [])
+      .map((item, idx) => ({
+        item,
+        idx,
+        subCat: inferMediaSubCategory('images', item.name, item.subCategory),
+      }))
+      .filter(({ item, subCat }) => {
+        if (subCategoryFilter !== 'all' && subCat !== subCategoryFilter) return false;
+        if (!q) return true;
+        const meta = getSubCategoryMeta(subCat);
+        return (
+          item.name.toLowerCase().includes(q) ||
+          meta.label.toLowerCase().includes(q) ||
+          (item.tags || []).some((t) => t.toLowerCase().includes(q))
+        );
+      });
 
     const audioCount = audioEntries.length;
     const textCount = textEntries.length;
     const videoCount = videoEntries.length;
-    const totalCount = audioCount + textCount + videoCount;
+    const imageCount = imageEntries.length;
+    const totalCount = audioCount + textCount + videoCount + imageCount;
 
     const rawAudioTotal = activeProjectData.audios.length;
     const rawTextTotal = activeProjectData.texts.length;
     const rawVideoTotal = activeProjectData.videos?.length || 0;
+    const rawImageTotal = activeProjectData.images?.length || 0;
 
     const activeAudio =
       selectedAudioIdx !== null ? activeProjectData.audios[selectedAudioIdx] : null;
@@ -362,10 +517,15 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
       selectedVideoIdx !== null && activeProjectData.videos
         ? activeProjectData.videos[selectedVideoIdx]
         : null;
+    const activeImage =
+      selectedImageIdx !== null && activeProjectData.images
+        ? activeProjectData.images[selectedImageIdx]
+        : null;
 
-    const showAudiosSection = activeTab === 'audios' || (activeTab === 'all' && (audioCount > 0 || !q));
-    const showTextsSection = activeTab === 'texts' || (activeTab === 'all' && (textCount > 0 || !q));
-    const showVideosSection = activeTab === 'videos' || (activeTab === 'all' && (videoCount > 0 || !q));
+    const showAudiosSection = activeTab === 'audios' || (activeTab === 'all' && (audioCount > 0 || (!q && subCategoryFilter === 'all')));
+    const showTextsSection = activeTab === 'texts' || (activeTab === 'all' && (textCount > 0 || (!q && subCategoryFilter === 'all')));
+    const showVideosSection = activeTab === 'videos' || (activeTab === 'all' && (videoCount > 0 || (!q && subCategoryFilter === 'all')));
+    const showImagesSection = activeTab === 'images' || (activeTab === 'all' && (imageCount > 0 || (!q && subCategoryFilter === 'all')));
 
     return (
       <div className="w-full max-w-4xl mx-auto space-y-4">
@@ -389,7 +549,7 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
             </h2>
             <p className="text-[11px] text-[#a6adc8] tabular-nums truncate">
               {rawAudioTotal} audio{rawAudioTotal > 1 ? 's' : ''} · {rawTextTotal} script
-              {rawTextTotal > 1 ? 's' : ''} · {rawVideoTotal} vidéo{rawVideoTotal > 1 ? 's' : ''}
+              {rawTextTotal > 1 ? 's' : ''} · {rawImageTotal} photo{rawImageTotal > 1 ? 's' : ''} · {rawVideoTotal} vidéo{rawVideoTotal > 1 ? 's' : ''}
             </p>
           </div>
 
@@ -513,61 +673,127 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
         </div>
 
         {/* Sélecteur de catégorie du projet */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 p-1.5 bg-[#1e1e2e] border border-[#313244] rounded-2xl">
-          <button
-            type="button"
-            onClick={() => setActiveTab('all')}
-            className={`min-h-[42px] px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
-              activeTab === 'all'
-                ? 'bg-[#89b4fa] text-[#11111b]'
-                : 'text-[#a6adc8] hover:text-[#cdd6f4]'
-            }`}
-          >
-            <span>Tous</span>
-            <span className="tabular-nums opacity-80">({totalCount})</span>
-          </button>
+        <div className="space-y-2 p-1.5 bg-[#1e1e2e] border border-[#313244] rounded-2xl">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('all');
+              }}
+              className={`min-h-[40px] px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                activeTab === 'all'
+                  ? 'bg-[#89b4fa] text-[#11111b]'
+                  : 'text-[#a6adc8] hover:text-[#cdd6f4]'
+              }`}
+            >
+              <span>Tous</span>
+              <span className="tabular-nums opacity-80">({totalCount})</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => setActiveTab('audios')}
-            className={`min-h-[42px] px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
-              activeTab === 'audios'
-                ? 'bg-[#89b4fa] text-[#11111b]'
-                : 'text-[#a6adc8] hover:text-[#cdd6f4]'
-            }`}
-          >
-            <Music className="w-4 h-4 shrink-0" />
-            <span>Audio</span>
-            <span className="tabular-nums opacity-80">({audioCount})</span>
-          </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('audios');
+                setSubCategoryFilter((prev) =>
+                  prev !== 'all' && getSubCategoryMeta(prev).macroType !== 'audios' ? 'all' : prev
+                );
+              }}
+              className={`min-h-[40px] px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                activeTab === 'audios'
+                  ? 'bg-[#89b4fa] text-[#11111b]'
+                  : 'text-[#a6adc8] hover:text-[#cdd6f4]'
+              }`}
+            >
+              <Music className="w-4 h-4 shrink-0" />
+              <span>Audio</span>
+              <span className="tabular-nums opacity-80">({audioCount})</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => setActiveTab('texts')}
-            className={`min-h-[42px] px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
-              activeTab === 'texts'
-                ? 'bg-[#89b4fa] text-[#11111b]'
-                : 'text-[#a6adc8] hover:text-[#cdd6f4]'
-            }`}
-          >
-            <FileText className="w-4 h-4 shrink-0" />
-            <span>Script</span>
-            <span className="tabular-nums opacity-80">({textCount})</span>
-          </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('texts');
+                setSubCategoryFilter((prev) =>
+                  prev !== 'all' && getSubCategoryMeta(prev).macroType !== 'texts' ? 'all' : prev
+                );
+              }}
+              className={`min-h-[40px] px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                activeTab === 'texts'
+                  ? 'bg-[#89b4fa] text-[#11111b]'
+                  : 'text-[#a6adc8] hover:text-[#cdd6f4]'
+              }`}
+            >
+              <FileText className="w-4 h-4 shrink-0" />
+              <span>Script</span>
+              <span className="tabular-nums opacity-80">({textCount})</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => setActiveTab('videos')}
-            className={`min-h-[42px] px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
-              activeTab === 'videos'
-                ? 'bg-[#89b4fa] text-[#11111b]'
-                : 'text-[#a6adc8] hover:text-[#cdd6f4]'
-            }`}
-          >
-            <Film className="w-4 h-4 shrink-0" />
-            <span>Vidéo</span>
-            <span className="tabular-nums opacity-80">({videoCount})</span>
-          </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('images');
+                setSubCategoryFilter((prev) =>
+                  prev !== 'all' && getSubCategoryMeta(prev).macroType !== 'images' ? 'all' : prev
+                );
+              }}
+              className={`min-h-[40px] px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                activeTab === 'images'
+                  ? 'bg-[#89b4fa] text-[#11111b]'
+                  : 'text-[#a6adc8] hover:text-[#cdd6f4]'
+              }`}
+            >
+              <ImageIcon className="w-4 h-4 shrink-0" />
+              <span>Photo</span>
+              <span className="tabular-nums opacity-80">({imageCount})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('videos');
+                setSubCategoryFilter((prev) =>
+                  prev !== 'all' && getSubCategoryMeta(prev).macroType !== 'videos' ? 'all' : prev
+                );
+              }}
+              className={`min-h-[40px] px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                activeTab === 'videos'
+                  ? 'bg-[#89b4fa] text-[#11111b]'
+                  : 'text-[#a6adc8] hover:text-[#cdd6f4]'
+              }`}
+            >
+              <Film className="w-4 h-4 shrink-0" />
+              <span>Vidéo</span>
+              <span className="tabular-nums opacity-80">({videoCount})</span>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 pt-0.5 px-1">
+            <button
+              type="button"
+              onClick={() => setSubCategoryFilter('all')}
+              className={`shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                subCategoryFilter === 'all'
+                  ? 'bg-[#cdd6f4] text-[#11111b] border-[#cdd6f4]'
+                  : 'bg-[#181825] text-[#a6adc8] border-[#313244] hover:text-[#cdd6f4]'
+              }`}
+            >
+              Toutes sous-catégories
+            </button>
+            {visibleSubCategories.map((sub) => (
+              <button
+                key={sub.id}
+                type="button"
+                onClick={() => setSubCategoryFilter((prev) => (prev === sub.id ? 'all' : sub.id))}
+                className={`shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                  subCategoryFilter === sub.id
+                    ? 'bg-[#89b4fa] text-[#11111b] border-[#89b4fa]'
+                    : 'bg-[#181825] text-[#a6adc8] border-[#313244] hover:text-[#cdd6f4]'
+                }`}
+              >
+                {sub.shortLabel}
+              </button>
+            ))}
+          </div>
         </div>
 
         {/* Contenu filtré du projet */}
@@ -608,8 +834,9 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                 </div>
               ) : (
                 <div className="divide-y divide-[#313244]">
-                  {audioEntries.map(({ item, idx }) => {
-                    const isRhythm = item.name.includes('[Rythme]');
+                  {audioEntries.map(({ item, idx, subCat }) => {
+                    const isRhythm = item.name.includes('[Rythme]') || subCat === 'musique';
+                    const subMeta = getSubCategoryMeta(subCat);
                     return (
                       <div
                         key={item.id}
@@ -634,11 +861,16 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                             )}
                           </span>
                           <span className="min-w-0 flex-1">
-                            <span className="block text-sm font-medium text-[#cdd6f4] group-hover:text-[#89b4fa] truncate transition-colors">
-                              {item.name}
+                            <span className="flex items-center gap-2">
+                              <span className="text-sm font-medium text-[#cdd6f4] group-hover:text-[#89b4fa] truncate transition-colors">
+                                {item.name}
+                              </span>
+                              <span className={`shrink-0 px-1.5 py-0.5 rounded border text-[10px] font-semibold ${subMeta.badgeClass}`}>
+                                {subMeta.shortLabel}
+                              </span>
                             </span>
                             <span className="block text-[11px] text-[#a6adc8]">
-                              {isRhythm ? 'Rythme · Toucher pour écouter' : 'Audio · Toucher pour écouter'}
+                              {subMeta.label} · Toucher pour écouter
                             </span>
                           </span>
                         </button>
@@ -727,12 +959,13 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                 </div>
               ) : (
                 <div className="divide-y divide-[#313244]">
-                  {textEntries.map(({ item, idx }) => {
+                  {textEntries.map(({ item, idx, subCat }) => {
                     const cleanExcerpt =
                       (item.content.includes('----------------------------------------\n\n')
                         ? item.content.split('----------------------------------------\n\n')[1]
                         : item.content) || item.content;
                     const preview = cleanExcerpt.trim();
+                    const subMeta = getSubCategoryMeta(subCat);
 
                     return (
                       <div
@@ -758,8 +991,13 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                             )}
                           </span>
                           <span className="min-w-0 flex-1">
-                            <span className="block text-sm font-medium text-[#cdd6f4] group-hover:text-[#89b4fa] truncate transition-colors">
-                              {item.name}
+                            <span className="flex items-center gap-2">
+                              <span className="text-sm font-medium text-[#cdd6f4] group-hover:text-[#89b4fa] truncate transition-colors">
+                                {item.name}
+                              </span>
+                              <span className={`shrink-0 px-1.5 py-0.5 rounded border text-[10px] font-semibold ${subMeta.badgeClass}`}>
+                                {subMeta.shortLabel}
+                              </span>
                             </span>
                             <span className="block text-[11px] text-[#a6adc8] truncate">
                               {copiedScriptId === item.id
@@ -785,8 +1023,110 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
             </div>
           )}
 
+          {showImagesSection && (activeTab === 'images' || imageCount > 0) && (
+            <div className={`space-y-3 ${activeTab === 'all' && (audioCount > 0 || textCount > 0) ? 'pt-3 border-t border-[#313244]' : ''}`}>
+              <div className="flex items-center justify-between gap-2 pb-1">
+                {activeTab === 'all' ? (
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[#fab387]">
+                    <ImageIcon className="w-3.5 h-3.5" />
+                    <span>Photos &amp; Illustrations ({imageCount})</span>
+                  </div>
+                ) : (
+                  <span className="text-xs text-[#a6adc8]">Visuels sauvegardables dans la Galerie du téléphone</span>
+                )}
+                {onUploadImage && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => imageInputRef.current?.click()}
+                      className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#fab387] hover:opacity-90 text-[#11111b] text-xs font-bold flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>Importer photo</span>
+                    </button>
+                    <input
+                      ref={imageInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/*"
+                      onChange={(e) => {
+                        onUploadImage(selectedProject, e);
+                        e.target.value = '';
+                      }}
+                      className="hidden"
+                    />
+                  </>
+                )}
+              </div>
+
+              {imageCount === 0 ? (
+                <div className="py-8 text-center text-xs text-[#a6adc8]">
+                  {q || subCategoryFilter !== 'all'
+                    ? 'Aucune photo ou illustration ne correspond à ce filtre.'
+                    : 'Aucune photo enregistrée dans ce projet.'}
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                  {imageEntries.map(({ item: img, idx, subCat }) => {
+                    const subMeta = getSubCategoryMeta(subCat);
+                    return (
+                      <div
+                        key={img.id}
+                        className="rounded-xl bg-[#181825] border border-[#313244] overflow-hidden flex flex-col"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setPreviewImageItem({ item: img, idx })}
+                          className="relative aspect-[4/3] w-full bg-black/50 overflow-hidden group cursor-pointer"
+                        >
+                          <ResolvedImage
+                            src={img.thumbnail || img.data}
+                            alt={img.name}
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                          />
+                          <span className={`absolute top-2 left-2 px-1.5 py-0.5 rounded border text-[10px] font-semibold backdrop-blur-sm ${subMeta.badgeClass}`}>
+                            {subMeta.shortLabel}
+                          </span>
+                        </button>
+                        <div className="p-2.5 flex flex-col gap-2">
+                          <div className="text-xs font-medium text-[#cdd6f4] truncate" title={img.name}>
+                            {img.name}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (onSaveImageToGallery) {
+                                  void onSaveImageToGallery(img.data, img.name, selectedProject);
+                                } else {
+                                  void saveImageToPhoneGallery(img.data, img.name, selectedProject);
+                                }
+                              }}
+                              className="flex-1 min-h-[34px] px-2 rounded-lg bg-[#a6e3a1]/15 hover:bg-[#a6e3a1]/25 border border-[#a6e3a1]/35 text-[#a6e3a1] text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer"
+                              title="Enregistrer dans la Galerie du téléphone"
+                            >
+                              <Download className="w-3 h-3 shrink-0" />
+                              <span className="truncate">Galerie</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedImageIdx(idx)}
+                              aria-label={`Options pour ${img.name}`}
+                              className="min-h-[34px] min-w-[34px] rounded-lg bg-[#1e1e2e] border border-[#313244] hover:border-[#89b4fa]/60 text-[#a6adc8] hover:text-[#cdd6f4] flex items-center justify-center shrink-0 cursor-pointer"
+                            >
+                              <MoreHorizontal className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
           {showVideosSection && (activeTab === 'videos' || videoCount > 0) && (
-            <div className={`space-y-2.5 ${activeTab === 'all' && (audioCount > 0 || textCount > 0) ? 'pt-3 border-t border-[#313244]' : ''}`}>
+            <div className={`space-y-2.5 ${activeTab === 'all' && (audioCount > 0 || textCount > 0 || imageCount > 0) ? 'pt-3 border-t border-[#313244]' : ''}`}>
               <div className="flex items-center justify-between gap-2 pb-1">
                 {activeTab === 'all' ? (
                   <div className="flex items-center gap-2 text-xs font-semibold text-[#f38ba8]">
@@ -824,7 +1164,9 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                 </div>
               ) : (
                 <div className="divide-y divide-[#313244]">
-                  {videoEntries.map(({ item: vid, idx }) => (
+                  {videoEntries.map(({ item: vid, idx, subCat }) => {
+                    const subMeta = getSubCategoryMeta(subCat);
+                    return (
                     <div
                       key={vid.id}
                       className="py-2.5 first:pt-0 last:pb-0 flex items-center justify-between gap-2.5"
@@ -838,8 +1180,13 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                           <Play className="w-4 h-4 fill-current" />
                         </span>
                         <span className="min-w-0 flex-1">
-                          <span className="block text-sm font-medium text-[#cdd6f4] group-hover:text-[#89b4fa] truncate transition-colors">
-                            {vid.name}
+                          <span className="flex items-center gap-2">
+                            <span className="text-sm font-medium text-[#cdd6f4] group-hover:text-[#89b4fa] truncate transition-colors">
+                              {vid.name}
+                            </span>
+                            <span className={`shrink-0 px-1.5 py-0.5 rounded border text-[10px] font-semibold ${subMeta.badgeClass}`}>
+                              {subMeta.shortLabel}
+                            </span>
                           </span>
                           <span className="block text-[11px] text-[#a6adc8]">
                             Vidéo 9:16 · Toucher pour lire
@@ -856,7 +1203,8 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                         <MoreHorizontal className="w-4 h-4" />
                       </button>
                     </div>
-                  ))}
+                  );
+                  })}
                 </div>
               )}
             </div>
@@ -1305,6 +1653,157 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
           </div>
         )}
 
+        {/* Tiroir Actions Photo / Illustration */}
+        {activeImage && selectedImageIdx !== null && (
+          <div
+            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-4"
+            onClick={() => setSelectedImageIdx(null)}
+          >
+            <div
+              className="w-full sm:max-w-sm bg-[#1e1e2e] border-t sm:border border-[#313244] rounded-t-3xl sm:rounded-2xl p-5 space-y-3 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="w-10 h-1 bg-[#45475a] rounded-full mx-auto sm:hidden" />
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-[#cdd6f4] truncate">{activeImage.name}</h3>
+                <button
+                  type="button"
+                  onClick={() => setSelectedImageIdx(null)}
+                  className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-[#a6adc8] hover:text-white hover:bg-[#313244] cursor-pointer"
+                  aria-label="Fermer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = { item: activeImage, idx: selectedImageIdx };
+                    setSelectedImageIdx(null);
+                    setPreviewImageItem(target);
+                  }}
+                  className="w-full min-h-[48px] px-4 rounded-xl bg-[#89b4fa] text-[#11111b] flex items-center gap-3 text-sm font-bold cursor-pointer"
+                >
+                  <ImageIcon className="w-4 h-4" />
+                  <span>Afficher en grand</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const imgChoice = activeImage;
+                    setSelectedImageIdx(null);
+                    if (onSaveImageToGallery) {
+                      void onSaveImageToGallery(imgChoice.data, imgChoice.name, selectedProject);
+                    } else {
+                      void saveImageToPhoneGallery(imgChoice.data, imgChoice.name, selectedProject);
+                    }
+                  }}
+                  className="w-full min-h-[48px] px-4 rounded-xl bg-[#181825] border border-[#a6e3a1]/40 hover:border-[#a6e3a1] flex items-center gap-3 text-sm font-semibold text-[#a6e3a1] cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Enregistrer dans la Galerie du téléphone</span>
+                </button>
+
+                {onRenameImage && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const idx = selectedImageIdx;
+                      setSelectedImageIdx(null);
+                      onRenameImage(selectedProject, idx);
+                    }}
+                    className="w-full min-h-[48px] px-4 rounded-xl bg-[#181825] border border-[#313244] flex items-center gap-3 text-sm font-medium text-[#cdd6f4] cursor-pointer"
+                  >
+                    <Pencil className="w-4 h-4 text-[#89b4fa]" />
+                    <span>Renommer</span>
+                  </button>
+                )}
+
+                {onDeleteImage && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const idx = selectedImageIdx;
+                      setSelectedImageIdx(null);
+                      onDeleteImage(selectedProject, idx);
+                    }}
+                    className="w-full min-h-[48px] px-4 rounded-xl bg-red-500/10 border border-red-500/30 flex items-center gap-3 text-sm font-medium text-red-400 cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    <span>Supprimer</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Aperçu Photo Plein Écran */}
+        {previewImageItem && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-md p-4"
+            onClick={() => setPreviewImageItem(null)}
+          >
+            <div
+              className="w-full max-w-lg rounded-2xl bg-[#1e1e2e] border border-[#313244] p-4 space-y-3 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-[#cdd6f4] truncate">{previewImageItem.item.name}</h3>
+                <button
+                  type="button"
+                  onClick={() => setPreviewImageItem(null)}
+                  className="min-h-[36px] min-w-[36px] rounded-xl flex items-center justify-center text-[#a6adc8] hover:text-white hover:bg-[#313244] cursor-pointer"
+                  aria-label="Fermer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="w-full max-h-[65vh] rounded-xl overflow-hidden bg-black flex items-center justify-center">
+                <ResolvedImage
+                  src={previewImageItem.item.data}
+                  alt={previewImageItem.item.name}
+                  className="max-h-[65vh] w-auto object-contain"
+                />
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (onSaveImageToGallery) {
+                      void onSaveImageToGallery(
+                        previewImageItem.item.data,
+                        previewImageItem.item.name,
+                        selectedProject
+                      );
+                    } else {
+                      void saveImageToPhoneGallery(
+                        previewImageItem.item.data,
+                        previewImageItem.item.name,
+                        selectedProject
+                      );
+                    }
+                  }}
+                  className="flex-1 min-h-[44px] px-4 rounded-xl bg-[#a6e3a1] text-[#11111b] font-bold text-xs flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Enregistrer dans la Galerie</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewImageItem(null)}
+                  className="min-h-[44px] px-4 rounded-xl bg-[#313244] text-[#cdd6f4] font-semibold text-xs cursor-pointer"
+                >
+                  Fermer
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         <LibraryExportModal
           target={exportDialogTarget}
           onClose={() => setExportDialogTarget(null)}
@@ -1363,12 +1862,13 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
             )}
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
             {(
               [
                 { id: 'all', label: 'Tous', count: categoryTotals.all, icon: null },
                 { id: 'audios', label: 'Audio', count: categoryTotals.audios, icon: Music },
                 { id: 'texts', label: 'Script', count: categoryTotals.texts, icon: FileText },
+                { id: 'images', label: 'Photo', count: categoryTotals.images, icon: ImageIcon },
                 { id: 'videos', label: 'Vidéo', count: categoryTotals.videos, icon: Film },
               ] as const
             ).map((cat) => {
@@ -1378,7 +1878,7 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                 <button
                   key={cat.id}
                   type="button"
-                  onClick={() => setHubCategoryFilter(cat.id)}
+                  onClick={() => handleSelectHubCategory(cat.id)}
                   className={`min-h-[38px] px-2.5 py-1.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap border ${
                     isSelected
                       ? 'bg-[#89b4fa] text-[#11111b] border-[#89b4fa]'
@@ -1391,6 +1891,34 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                 </button>
               );
             })}
+          </div>
+
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+            <button
+              type="button"
+              onClick={() => setSubCategoryFilter('all')}
+              className={`shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                subCategoryFilter === 'all'
+                  ? 'bg-[#cdd6f4] text-[#11111b] border-[#cdd6f4]'
+                  : 'bg-[#181825] text-[#a6adc8] border-[#313244] hover:text-[#cdd6f4]'
+              }`}
+            >
+              Toutes catégories
+            </button>
+            {visibleSubCategories.map((sub) => (
+              <button
+                key={sub.id}
+                type="button"
+                onClick={() => setSubCategoryFilter((prev) => (prev === sub.id ? 'all' : sub.id))}
+                className={`shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                  subCategoryFilter === sub.id
+                    ? 'bg-[#89b4fa] text-[#11111b] border-[#89b4fa]'
+                    : 'bg-[#181825] text-[#a6adc8] border-[#313244] hover:text-[#cdd6f4]'
+                }`}
+              >
+                {sub.shortLabel}
+              </button>
+            ))}
           </div>
         </div>
       )}
@@ -1415,7 +1943,8 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
             type="button"
             onClick={() => {
               setHubSearchQuery('');
-              setHubCategoryFilter('all');
+              setSubCategoryFilter('all');
+              handleSelectHubCategory('all');
             }}
             className="min-h-[40px] px-4 py-2 rounded-xl bg-[#313244] hover:bg-[#45475a] text-[#89b4fa] text-xs font-semibold cursor-pointer"
           >
@@ -1427,6 +1956,7 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
           {filteredHubProjects.map(({ proj, pData, matchCount }) => {
             const audioCount = pData.audios.length;
             const textCount = pData.texts.length;
+            const imageCount = pData.images?.length || 0;
             const videoCount = pData.videos?.length || 0;
 
             return (
@@ -1444,9 +1974,9 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                     <div className="text-sm font-semibold text-[#cdd6f4] truncate">{proj}</div>
                     <div className="text-xs text-[#a6adc8] tabular-nums truncate mt-0.5">
                       {audioCount} audio{audioCount > 1 ? 's' : ''} · {textCount} script
-                      {textCount > 1 ? 's' : ''} · {videoCount} vidéo{videoCount > 1 ? 's' : ''}
+                      {textCount > 1 ? 's' : ''} · {imageCount} photo{imageCount > 1 ? 's' : ''} · {videoCount} vidéo{videoCount > 1 ? 's' : ''}
                     </div>
-                    {hubSearchQuery.trim() && matchCount > 0 && (
+                    {(hubSearchQuery.trim() || subCategoryFilter !== 'all') && matchCount > 0 && (
                       <div className="text-[11px] text-[#a6e3a1] font-medium tabular-nums mt-0.5">
                         {matchCount} correspondance{matchCount > 1 ? 's' : ''}
                       </div>

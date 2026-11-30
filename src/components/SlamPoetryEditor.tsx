@@ -12,18 +12,26 @@ import {
   Eraser,
   BookOpen,
   Gauge,
+  Mic,
+  Play,
+  Pause,
+  RefreshCw,
+  Pencil,
+  Eye,
 } from 'lucide-react';
 import {
   SLAM_CADENCE_PRESETS,
   SLAM_QUICK_MARKERS,
   SlamQuickMarker,
   applyQuickMarkerToText,
+  buildWordPlaybackTimeline,
   computeAutoTempoForDuration,
   computeSlamMetrics,
   formatMinutesSeconds,
   getCadenceZoneInfo,
 } from '../utils/slamMetrics';
 import { stripProsodyMarkersForSubtitles } from '../utils/textCleaner';
+import { TextToneBadge } from './TextToneBadge';
 
 interface SlamPoetryEditorProps {
   value: string;
@@ -37,7 +45,19 @@ interface SlamPoetryEditorProps {
   onOpenLiteraryAssistant?: () => void;
   accentColor?: 'amber' | 'blue';
   label?: string;
+  showToneBadge?: boolean;
   onNotify?: (msg: string, type?: 'info' | 'success' | 'error') => void;
+  // Synchronisation lecture & génération vocale Gemini TTS
+  isAudioPlaying?: boolean;
+  playbackTimeSec?: number;
+  playbackDurationSec?: number;
+  audioElementRef?: React.RefObject<HTMLAudioElement | null>;
+  hasGeneratedAudio?: boolean;
+  onToggleAudioPlay?: () => void;
+  onSeekAudioSec?: (sec: number) => void;
+  onGenerateVoice?: () => void;
+  isGeneratingVoice?: boolean;
+  selectedVoiceLabel?: string;
 }
 
 export const SlamPoetryEditor: React.FC<SlamPoetryEditorProps> = ({
@@ -52,10 +72,25 @@ export const SlamPoetryEditor: React.FC<SlamPoetryEditorProps> = ({
   onOpenLiteraryAssistant,
   accentColor = 'amber',
   label = 'Éditeur Slam & Poésie',
+  showToneBadge = true,
   onNotify,
+  isAudioPlaying = false,
+  playbackTimeSec,
+  playbackDurationSec,
+  audioElementRef,
+  hasGeneratedAudio = false,
+  onToggleAudioPlay,
+  onSeekAudioSec,
+  onGenerateVoice,
+  isGeneratingVoice = false,
+  selectedVoiceLabel,
 }) => {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const lineRefs = useRef<Record<number, HTMLDivElement | null>>({});
   const [localTargetDuration, setLocalTargetDuration] = useState<number>(30);
+  const [followMode, setFollowMode] = useState<boolean>(false);
+  const [liveTimeSec, setLiveTimeSec] = useState<number>(0);
+  const [probedAudioDur, setProbedAudioDur] = useState<number>(0);
 
   const effectiveTargetDuration =
     typeof targetDurationSec === 'number' && targetDurationSec > 0
@@ -67,6 +102,59 @@ export const SlamPoetryEditor: React.FC<SlamPoetryEditorProps> = ({
   useEffect(() => {
     setDurationDraft(String(effectiveTargetDuration));
   }, [effectiveTargetDuration]);
+
+  // Bascule automatiquement sur la lecture mot par mot fluide dès que l'audio démarre
+  useEffect(() => {
+    if (isAudioPlaying) {
+      setFollowMode(true);
+    }
+  }, [isAudioPlaying]);
+
+  // Synchronisation haute fluidité (60 fps) avec <audio> ou playbackTimeSec externe
+  useEffect(() => {
+    if (typeof playbackTimeSec === 'number' && Number.isFinite(playbackTimeSec)) {
+      setLiveTimeSec(playbackTimeSec);
+    }
+  }, [playbackTimeSec]);
+
+  useEffect(() => {
+    const el = audioElementRef?.current;
+    if (!el) return;
+
+    const syncFromAudio = () => {
+      if (Number.isFinite(el.currentTime)) {
+        setLiveTimeSec(el.currentTime);
+      }
+      if (Number.isFinite(el.duration) && el.duration > 0) {
+        setProbedAudioDur(el.duration);
+      }
+    };
+
+    syncFromAudio();
+    el.addEventListener('timeupdate', syncFromAudio);
+    el.addEventListener('loadedmetadata', syncFromAudio);
+    el.addEventListener('seeked', syncFromAudio);
+    el.addEventListener('ended', syncFromAudio);
+
+    let rafId = 0;
+    const tick = () => {
+      if (el && !el.paused) {
+        setLiveTimeSec(el.currentTime || 0);
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+    if (isAudioPlaying) {
+      rafId = requestAnimationFrame(tick);
+    }
+
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      el.removeEventListener('timeupdate', syncFromAudio);
+      el.removeEventListener('loadedmetadata', syncFromAudio);
+      el.removeEventListener('seeked', syncFromAudio);
+      el.removeEventListener('ended', syncFromAudio);
+    };
+  }, [audioElementRef, isAudioPlaying, hasGeneratedAudio]);
 
   const updateTargetDuration = (nextSec: number) => {
     const safe = Math.max(5, Math.min(600, Math.round(nextSec || 30)));
@@ -82,6 +170,57 @@ export const SlamPoetryEditor: React.FC<SlamPoetryEditorProps> = ({
     [cadenceWpm]
   );
 
+  const effectiveTimelineDuration =
+    typeof playbackDurationSec === 'number' && playbackDurationSec > 0
+      ? playbackDurationSec
+      : probedAudioDur > 0
+        ? probedAudioDur
+        : Math.max(2, metrics.estimatedSeconds);
+
+  const timeline = useMemo(
+    () => buildWordPlaybackTimeline(value, effectiveTimelineDuration, cadenceWpm),
+    [value, effectiveTimelineDuration, cadenceWpm]
+  );
+
+  const activeTokenState = useMemo(() => {
+    if (!isAudioPlaying && liveTimeSec <= 0.02) {
+      return { activeTokenId: null as string | null, activeLineIdx: -1, progress: 0 };
+    }
+    const clampedTime = Math.max(0, Math.min(liveTimeSec, timeline.totalDurationSec));
+    for (const line of timeline.lines) {
+      for (const tok of line.tokens) {
+        if (clampedTime >= tok.startSec && clampedTime <= tok.endSec + 0.001) {
+          const span = Math.max(0.04, tok.endSec - tok.startSec);
+          const progress = Math.max(0, Math.min(1, (clampedTime - tok.startSec) / span));
+          return {
+            activeTokenId: tok.id,
+            activeLineIdx: tok.lineIndex,
+            progress,
+          };
+        }
+      }
+    }
+    const lastLine = [...timeline.lines].reverse().find((l) => l.tokens.length > 0);
+    if (lastLine && clampedTime >= lastLine.endSec) {
+      const lastTok = lastLine.tokens[lastLine.tokens.length - 1];
+      return {
+        activeTokenId: lastTok.id,
+        activeLineIdx: lastLine.lineIndex,
+        progress: 1,
+      };
+    }
+    return { activeTokenId: null as string | null, activeLineIdx: -1, progress: 0 };
+  }, [timeline, liveTimeSec, isAudioPlaying]);
+
+  // Défilement doux de la ligne active pendant la lecture
+  useEffect(() => {
+    if (!followMode || !isAudioPlaying || activeTokenState.activeLineIdx < 0) return;
+    const node = lineRefs.current[activeTokenState.activeLineIdx];
+    if (node) {
+      node.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+  }, [followMode, isAudioPlaying, activeTokenState.activeLineIdx]);
+
   const breathMarkers = useMemo(
     () => SLAM_QUICK_MARKERS.filter((m) => m.category === 'breath'),
     []
@@ -94,6 +233,7 @@ export const SlamPoetryEditor: React.FC<SlamPoetryEditorProps> = ({
   const hasMarkers = metrics.breathCount > 0 || metrics.emphasisCount > 0 || /\[[^\]]+\]/.test(value);
 
   const handleInsertMarker = (marker: SlamQuickMarker) => {
+    if (followMode) setFollowMode(false);
     const el = textareaRef.current;
     const selStart = el ? el.selectionStart : value.length;
     const selEnd = el ? el.selectionEnd : value.length;
@@ -122,12 +262,25 @@ export const SlamPoetryEditor: React.FC<SlamPoetryEditorProps> = ({
     onNotify?.('Marqueurs scéniques retirés du texte.', 'info');
   };
 
+  const handleSeekToToken = (startSec: number) => {
+    setLiveTimeSec(startSec);
+    if (onSeekAudioSec) {
+      onSeekAudioSec(startSec);
+    } else if (audioElementRef?.current) {
+      audioElementRef.current.currentTime = startSec;
+    }
+  };
+
   const accentBorder = accentColor === 'amber' ? 'focus:border-[#f59e0b]' : 'focus:border-[#89b4fa]';
   const accentText = accentColor === 'amber' ? 'text-[#f59e0b]' : 'text-[#89b4fa]';
   const badgeBg =
     accentColor === 'amber'
       ? 'bg-[#f59e0b]/15 border-[#f59e0b]/40 text-[#fbbf24]'
       : 'bg-[#89b4fa]/15 border-[#89b4fa]/40 text-[#89b4fa]';
+  const activeWordHighlightBg = accentColor === 'amber' ? 'bg-[#f59e0b]/28' : 'bg-[#89b4fa]/28';
+  const activeWordBarColor = accentColor === 'amber' ? 'bg-[#fbbf24]' : 'bg-[#89b4fa]';
+  const activeWordGlowRing =
+    accentColor === 'amber' ? 'ring-[#f59e0b]/55 text-[#fde68a]' : 'ring-[#89b4fa]/55 text-[#e0f2fe]';
 
   const handleAutoTempo = () => {
     if (!value.trim() || metrics.wordCount === 0) {
@@ -150,6 +303,8 @@ export const SlamPoetryEditor: React.FC<SlamPoetryEditorProps> = ({
     }
   };
 
+  const showKaraokeStage = followMode && metrics.wordCount > 0;
+
   return (
     <div className="space-y-3">
       {/* En-tête + Compteur de temps de parole estimé */}
@@ -170,6 +325,7 @@ export const SlamPoetryEditor: React.FC<SlamPoetryEditorProps> = ({
               <span>Assistant Poète Expert</span>
             </button>
           )}
+          {showToneBadge && <TextToneBadge text={value} compact />}
         </div>
 
         {/* Compteur de temps de parole estimé + sélecteur de débit slam */}
@@ -375,15 +531,190 @@ export const SlamPoetryEditor: React.FC<SlamPoetryEditorProps> = ({
         </div>
       </div>
 
-      {/* Zone de saisie poétique */}
-      <textarea
-        ref={textareaRef}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        rows={rows}
-        placeholder={placeholder}
-        className={`w-full p-3.5 rounded-xl bg-[#11111b] border border-[#45475a] text-sm leading-relaxed text-[#cdd6f4] placeholder:text-[#6c7086] focus:outline-none ${accentBorder} resize-y font-sans`}
-      />
+      {/* Mode Saisie OU Scène Suivi Mot à Mot Synchronisée Audio */}
+      {showKaraokeStage ? (
+        <div
+          aria-live="off"
+          className="rounded-xl bg-[#11111b] border border-[#f59e0b]/40 p-3.5 space-y-2.5 shadow-inner"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#313244]/70">
+            <div className="flex items-center gap-2 text-[11px] font-bold text-[#cdd6f4]">
+              <Eye className={`w-3.5 h-3.5 ${accentText}`} />
+              <span>Suivi du débit mot à mot</span>
+              <span className="font-mono text-[10px] text-[#a6adc8] tabular-nums">
+                {liveTimeSec.toFixed(1)}s / {timeline.totalDurationSec.toFixed(1)}s
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setFollowMode(false)}
+              className="px-2.5 py-1 rounded-lg bg-[#181825] hover:bg-[#313244] border border-[#313244] text-[11px] font-semibold text-[#cdd6f4] flex items-center gap-1.5 cursor-pointer"
+            >
+              <Pencil className="w-3 h-3" />
+              <span>Éditer le texte</span>
+            </button>
+          </div>
+
+          <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
+            {timeline.lines.map((line) => {
+              if (line.tokens.length === 0) {
+                return <div key={`gap_${line.lineIndex}`} className="h-2.5" />;
+              }
+              const isLineActive = activeTokenState.activeLineIdx === line.lineIndex;
+              return (
+                <div
+                  key={`line_${line.lineIndex}`}
+                  ref={(el) => {
+                    lineRefs.current[line.lineIndex] = el;
+                  }}
+                  className={`flex flex-wrap items-baseline gap-x-1.5 gap-y-1.5 px-2.5 py-1.5 rounded-lg transition-colors duration-200 ${
+                    isLineActive ? 'bg-white/[0.05]' : ''
+                  }`}
+                >
+                  {line.tokens.map((tok) => {
+                    const isActive = activeTokenState.activeTokenId === tok.id;
+                    const isPast =
+                      !isActive && (isAudioPlaying || liveTimeSec > 0.02) && liveTimeSec > tok.endSec;
+
+                    if (tok.kind === 'marker') {
+                      return (
+                        <span
+                          key={tok.id}
+                          onClick={() => handleSeekToToken(tok.startSec)}
+                          title={`Marqueur scénique (${tok.startSec.toFixed(1)}s)`}
+                          className={`inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-mono cursor-pointer transition-all duration-150 ${
+                            isActive
+                              ? 'bg-[#94e2d5]/25 text-[#94e2d5] scale-[1.04] font-bold'
+                              : isPast
+                                ? 'bg-[#181825] text-[#6c7086]'
+                                : 'bg-[#181825] text-[#94e2d5]/75 hover:text-[#94e2d5]'
+                          }`}
+                        >
+                          {tok.text}
+                        </span>
+                      );
+                    }
+
+                    return (
+                      <button
+                        key={tok.id}
+                        type="button"
+                        onClick={() => handleSeekToToken(tok.startSec)}
+                        title={`${tok.startSec.toFixed(1)}s`}
+                        className={`relative inline-block px-1 py-0.5 rounded-md text-sm leading-relaxed transition-transform duration-150 cursor-pointer will-change-transform ${
+                          isActive
+                            ? `scale-[1.06] font-extrabold ring-1 ${activeWordHighlightBg} ${activeWordGlowRing}`
+                            : isPast
+                              ? 'text-[#a6adc8] opacity-70 hover:opacity-100'
+                              : 'text-[#cdd6f4] hover:text-white'
+                        }`}
+                      >
+                        <span className="relative z-10">{tok.text}</span>
+                        {isActive && (
+                          <span
+                            aria-hidden="true"
+                            className={`absolute left-0.5 right-0.5 bottom-0 h-[2.5px] rounded-full origin-left ${activeWordBarColor}`}
+                            style={{
+                              transform: `scaleX(${Math.max(0.08, activeTokenState.progress).toFixed(3)})`,
+                            }}
+                          />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : (
+        <textarea
+          ref={textareaRef}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          rows={rows}
+          placeholder={placeholder}
+          className={`w-full p-3.5 rounded-xl bg-[#11111b] border border-[#45475a] text-sm leading-relaxed text-[#cdd6f4] placeholder:text-[#6c7086] focus:outline-none ${accentBorder} resize-y font-sans`}
+        />
+      )}
+
+      {/* Barre de génération directe Gemini TTS + Contrôle lecture & suivi mot par mot */}
+      {(onGenerateVoice || onToggleAudioPlay || hasGeneratedAudio) && (
+        <div className="flex flex-wrap items-center gap-2">
+          {onGenerateVoice && (
+            <button
+              type="button"
+              onClick={onGenerateVoice}
+              disabled={isGeneratingVoice || !value.trim()}
+              className={`flex-1 min-w-[200px] min-h-[44px] px-4 py-2 rounded-xl font-extrabold text-xs flex items-center justify-center gap-2 shadow-md transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap ${
+                accentColor === 'amber'
+                  ? 'bg-gradient-to-r from-[#f59e0b] to-[#fbbf24] text-[#11111b] hover:brightness-105'
+                  : 'bg-[#89b4fa] hover:bg-[#b4befe] text-[#11111b]'
+              }`}
+            >
+              {isGeneratingVoice ? (
+                <>
+                  <RefreshCw className="w-4 h-4 animate-spin shrink-0" />
+                  <span>Génération vocale Gemini...</span>
+                </>
+              ) : (
+                <>
+                  <Mic className="w-4 h-4 shrink-0" />
+                  <span>
+                    Générer la voix{selectedVoiceLabel ? ` (${selectedVoiceLabel})` : ''}
+                  </span>
+                </>
+              )}
+            </button>
+          )}
+
+          {hasGeneratedAudio && onToggleAudioPlay && (
+            <button
+              type="button"
+              onClick={onToggleAudioPlay}
+              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/45 text-emerald-300 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              {isAudioPlaying ? (
+                <>
+                  <Pause className="w-4 h-4 shrink-0" />
+                  <span>Pause</span>
+                </>
+              ) : (
+                <>
+                  <Play className="w-4 h-4 shrink-0" />
+                  <span>Écouter</span>
+                </>
+              )}
+            </button>
+          )}
+
+          {metrics.wordCount > 0 && (hasGeneratedAudio || isAudioPlaying || followMode) && (
+            <button
+              type="button"
+              onClick={() => setFollowMode((prev) => !prev)}
+              className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors ${
+                followMode
+                  ? 'bg-[#f59e0b]/20 border-[#f59e0b]/60 text-[#fbbf24]'
+                  : 'bg-[#181825] border-[#313244] text-[#cdd6f4] hover:border-[#89b4fa]/50'
+              }`}
+              title="Basculer entre l'édition et l'animation fluide mot par mot"
+            >
+              {followMode ? (
+                <>
+                  <Pencil className="w-3.5 h-3.5 shrink-0" />
+                  <span>Éditer</span>
+                </>
+              ) : (
+                <>
+                  <Eye className="w-3.5 h-3.5 shrink-0" />
+                  <span>Suivi mot à mot</span>
+                </>
+              )}
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Barre de métriques détaillées en direct */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-[#a6adc8] tabular-nums">

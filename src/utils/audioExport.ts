@@ -10,6 +10,8 @@ import {
   embedId3v2TagsInMp3Bytes,
   resolveAudioMetadata,
 } from './audioMetadata';
+import { getMediaBlobByUri, isIdbMediaUri } from './indexedDBStorage';
+import { authFetch } from '../services/apiAuth';
 export type { AudioMetadataOptions } from './audioMetadata';
 
 /**
@@ -179,6 +181,8 @@ export function inferMimeFromFilename(filename: string, fallbackType?: string): 
   if (lower.endsWith('.zip')) return 'application/zip';
   if (lower.endsWith('.json')) return 'application/json; charset=utf-8';
   if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
   return fallbackType && fallbackType !== 'application/octet-stream'
     ? fallbackType
     : 'application/octet-stream';
@@ -197,14 +201,31 @@ export function sanitizeNativeMimeType(filename: string, mimeType?: string): str
   if (lower.endsWith('.json')) return 'application/json';
   if (lower.endsWith('.png')) return 'image/png';
   if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
   const base = (mimeType || '').split(';')[0].trim().toLowerCase();
   return base || 'application/octet-stream';
 }
 
+export type AndroidSaveTarget = 'downloads' | 'gallery';
+
 export interface AndroidBlobDownloaderBridge {
   saveBase64?: (base64Data: string, fileName: string, mimeType: string) => void;
+  saveBase64ToTarget?: (
+    base64Data: string,
+    fileName: string,
+    mimeType: string,
+    saveTarget: string,
+    projectFolder: string
+  ) => void;
   setPendingDownloadInfo?: (fileName: string, mimeType: string) => void;
   beginChunkedSave?: (transferId: string, fileName: string, mimeType: string) => boolean;
+  beginChunkedSaveToTarget?: (
+    transferId: string,
+    fileName: string,
+    mimeType: string,
+    saveTarget: string,
+    projectFolder: string
+  ) => boolean;
   appendChunkedSave?: (transferId: string, base64Chunk: string) => boolean;
   finishChunkedSave?: (transferId: string) => boolean;
 }
@@ -260,7 +281,8 @@ export function blobToBase64DataUrl(blob: Blob): Promise<string> {
 export async function saveBlobViaAndroidBridge(
   blob: Blob,
   filename: string,
-  mimeType?: string
+  mimeType?: string,
+  options?: { saveTarget?: AndroidSaveTarget; projectFolder?: string }
 ): Promise<boolean> {
   const bridge = getAndroidBlobDownloader();
   if (!bridge) return false;
@@ -269,6 +291,8 @@ export async function saveBlobViaAndroidBridge(
     (filename || 'VoxArt_Export.mp3').replace(/[\\/:*?"<>|\r\n]+/g, '_').trim() ||
     'VoxArt_Export.mp3';
   const cleanMime = sanitizeNativeMimeType(safeName, mimeType || blob.type);
+  const saveTarget = options?.saveTarget || (cleanMime.startsWith('image/') ? 'gallery' : 'downloads');
+  const projectFolder = (options?.projectFolder || '').replace(/[\\/:*?"<>|\r\n]+/g, '_').trim();
 
   try {
     bridge.setPendingDownloadInfo?.(safeName, cleanMime);
@@ -276,9 +300,13 @@ export async function saveBlobViaAndroidBridge(
     // older APK versions do not expose setPendingDownloadInfo
   }
 
-  // Prefer chunked transfer when available (handles large MP4 videos without JNI string bloat)
+  // Prefer chunked transfer when available (handles large MP4 videos & HD photos without JNI string bloat)
+  const hasChunkBegin =
+    typeof bridge.beginChunkedSaveToTarget === 'function' ||
+    typeof bridge.beginChunkedSave === 'function';
+
   if (
-    typeof bridge.beginChunkedSave === 'function' &&
+    hasChunkBegin &&
     typeof bridge.appendChunkedSave === 'function' &&
     typeof bridge.finishChunkedSave === 'function'
   ) {
@@ -286,7 +314,10 @@ export async function saveBlobViaAndroidBridge(
       const ab = await blob.arrayBuffer();
       const bytes = new Uint8Array(ab);
       const transferId = `vx-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      const started = bridge.beginChunkedSave(transferId, safeName, cleanMime);
+      const started =
+        typeof bridge.beginChunkedSaveToTarget === 'function'
+          ? bridge.beginChunkedSaveToTarget(transferId, safeName, cleanMime, saveTarget, projectFolder)
+          : bridge.beginChunkedSave!(transferId, safeName, cleanMime);
       if (started) {
         // Multiple of 3 bytes (768 KB) so each chunk encodes cleanly without padding mid-stream
         const chunkBytesSize = 786432;
@@ -308,6 +339,12 @@ export async function saveBlobViaAndroidBridge(
     }
   }
 
+  if (typeof bridge.saveBase64ToTarget === 'function') {
+    const dataUrl = await blobToBase64DataUrl(blob);
+    bridge.saveBase64ToTarget(dataUrl, safeName, cleanMime, saveTarget, projectFolder);
+    return true;
+  }
+
   if (typeof bridge.saveBase64 === 'function') {
     const dataUrl = await blobToBase64DataUrl(blob);
     bridge.saveBase64(dataUrl, safeName, cleanMime);
@@ -315,6 +352,48 @@ export async function saveBlobViaAndroidBridge(
   }
 
   return false;
+}
+
+/**
+ * Saves a generated or imported photo/artwork directly to the phone Gallery (Android APK
+ * via MediaStore.Images -> Pictures/VoxArt) or presents the mobile Share/Save drawer on Web/PWA.
+ */
+export async function saveImageToPhoneGallery(
+  source: Blob | string,
+  rawName: string,
+  projectName?: string
+): Promise<'apk_gallery' | 'modal' | 'download'> {
+  let blob: Blob;
+  if (source instanceof Blob) {
+    blob = source;
+  } else {
+    const { buffer, mimeType } = await readSourceUrlToArrayBuffer(source);
+    blob = new Blob([buffer], { type: mimeType || 'image/png' });
+  }
+
+  const ext = blob.type.includes('jpeg') || blob.type.includes('jpg')
+    ? 'jpg'
+    : blob.type.includes('webp')
+      ? 'webp'
+      : 'png';
+  const stripped = (rawName || 'VoxArt_Photo')
+    .replace(/\.(png|jpg|jpeg|webp|bin)$/i, '')
+    .replace(/[\\/:*?"<>|\r\n]+/g, '_')
+    .trim();
+  const safeName = `${stripped || 'VoxArt_Photo'}.${ext}`;
+  const cleanMime = sanitizeNativeMimeType(safeName, blob.type);
+  const typedBlob = blob.type === cleanMime ? blob : new Blob([blob], { type: cleanMime });
+
+  if (getAndroidBlobDownloader()) {
+    const ok = await saveBlobViaAndroidBridge(typedBlob, safeName, cleanMime, {
+      saveTarget: 'gallery',
+      projectFolder: projectName,
+    });
+    if (ok) return 'apk_gallery';
+  }
+
+  await presentReadyDownload(typedBlob, safeName);
+  return isMobileOrStandaloneEnvironment() ? 'modal' : 'download';
 }
 
 export const VOXART_DOWNLOAD_READY_EVENT = 'voxart:download-ready';
@@ -368,10 +447,43 @@ export function triggerHttpUrlDownload(url: string, filename: string): void {
   document.body.removeChild(a);
 }
 
+export async function prepareDownloadRelayUrl(
+  blob: Blob,
+  filename: string,
+  mimeType?: string
+): Promise<string | null> {
+  if (typeof window === 'undefined' || !blob || blob.size <= 0 || blob.size > 35 * 1024 * 1024) {
+    return null;
+  }
+  const cleanMime = sanitizeNativeMimeType(filename, mimeType || blob.type);
+  try {
+    const relayRes = await postFormDataForArrayBuffer('/api/prepare-download', () => {
+      const formData = new FormData();
+      formData.append('file', blob, filename);
+      formData.append('filename', filename);
+      formData.append('mimeType', cleanMime);
+      return formData;
+    });
+
+    if (relayRes.ok && relayRes.buffer.byteLength > 0) {
+      const raw = new TextDecoder().decode(relayRes.buffer);
+      if (raw && !raw.trim().startsWith('<')) {
+        const parsed = JSON.parse(raw);
+        if (parsed?.url) {
+          return String(parsed.url);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('Relay download preparation fallback:', err);
+  }
+  return null;
+}
+
 /**
  * Presents a compiled media Blob (like a freshly compiled MP4) to the user:
  * - On mobile / Android APK / standalone PWA, opens DownloadReadyModal with genuine
- *   user-gesture Share Sheet (Fichiers / InShot / CapCut) + direct tap anchors.
+ *   HTTPS relay link (for Android WebView DownloadManager) + native Share Sheet.
  * - On desktop, immediately triggers the download via HTTP relay or blob fallback.
  */
 export async function presentReadyDownload(
@@ -382,16 +494,19 @@ export async function presentReadyDownload(
   const safeName =
     (filename || 'VoxArt_Export.mp4').replace(/[\\/:*?"<>|\r\n]+/g, '_').trim() ||
     'VoxArt_Export.mp4';
-  const mime = inferMimeFromFilename(safeName, blob.type);
+  const mime = sanitizeNativeMimeType(safeName, inferMimeFromFilename(safeName, blob.type));
   const typedBlob = blob.type === mime ? blob : new Blob([blob], { type: mime });
+  const hasBridge = Boolean(getAndroidBlobDownloader());
 
   try {
-    getAndroidBlobDownloader()?.setPendingDownloadInfo?.(
-      safeName,
-      sanitizeNativeMimeType(safeName, mime)
-    );
+    getAndroidBlobDownloader()?.setPendingDownloadInfo?.(safeName, mime);
   } catch {
     // ignore optional method
+  }
+
+  let resolvedHttpUrl = httpUrl || null;
+  if (!resolvedHttpUrl && !hasBridge && typedBlob.size > 0 && typedBlob.size <= 35 * 1024 * 1024) {
+    resolvedHttpUrl = await prepareDownloadRelayUrl(typedBlob, safeName, mime);
   }
 
   if (isMobileOrStandaloneEnvironment()) {
@@ -400,13 +515,13 @@ export async function presentReadyDownload(
       mimeType: mime,
       sizeBytes: typedBlob.size,
       blob: typedBlob,
-      httpUrl: httpUrl || null,
+      httpUrl: resolvedHttpUrl,
     });
     return;
   }
 
-  if (httpUrl) {
-    triggerHttpUrlDownload(httpUrl, safeName);
+  if (resolvedHttpUrl) {
+    triggerHttpUrlDownload(resolvedHttpUrl, safeName);
     return;
   }
 
@@ -663,6 +778,7 @@ export async function triggerSafeDownload(
     finalBlob = await embedAudioMetadataInBlob(finalBlob, safeName, options?.metadata);
   }
 
+  const hasBridge = Boolean(getAndroidBlobDownloader());
   try {
     getAndroidBlobDownloader()?.setPendingDownloadInfo?.(
       safeName,
@@ -672,31 +788,11 @@ export async function triggerSafeDownload(
     // ignore optional method
   }
 
-  // Only relay through server when NOT inside an isolated Android APK WebView
-  // (DownloadManager on APK frequently strips Cloud Run session cookies -> <uuid>.bin)
-  const inAndroidApk = isAndroidApkEnvironment();
-  if (!inAndroidApk && finalBlob.size > 0 && finalBlob.size <= 18 * 1024 * 1024) {
-    try {
-      const relayRes = await postFormDataForArrayBuffer('/api/prepare-download', () => {
-        const formData = new FormData();
-        formData.append('file', finalBlob, safeName);
-        formData.append('filename', safeName);
-        formData.append('mimeType', mime);
-        return formData;
-      });
-
-      if (relayRes.ok && relayRes.buffer.byteLength > 0) {
-        const raw = new TextDecoder().decode(relayRes.buffer);
-        if (raw && !raw.trim().startsWith('<')) {
-          const parsed = JSON.parse(raw);
-          if (parsed?.url) {
-            relayUrl = parsed.url;
-          }
-        }
-      }
-    } catch (err) {
-      console.warn('Relay download fallback to local blob URL:', err);
-    }
+  // Always prepare a real HTTPS /api/download/:id/:filename relay URL when there is no
+  // native JavascriptInterface bridge (including Android APK WebViews!), because Android
+  // DownloadManager cannot save blob: or data: URIs and turns them into .bin files.
+  if (!hasBridge && finalBlob.size > 0 && finalBlob.size <= 35 * 1024 * 1024) {
+    relayUrl = await prepareDownloadRelayUrl(finalBlob, safeName, mime);
   }
 
   if (isMobileOrStandaloneEnvironment()) {
@@ -849,6 +945,17 @@ export async function readSourceUrlToArrayBuffer(
 ): Promise<{ buffer: ArrayBuffer; mimeType: string }> {
   if (!sourceUrl) {
     throw new Error('Source multimédia introuvable.');
+  }
+
+  if (isIdbMediaUri(sourceUrl)) {
+    const blob = await getMediaBlobByUri(sourceUrl);
+    if (!blob) {
+      throw new Error('Média local introuvable dans le stockage IndexedDB.');
+    }
+    return {
+      buffer: await blob.arrayBuffer(),
+      mimeType: blob.type || 'application/octet-stream',
+    };
   }
 
   if (sourceUrl.startsWith('data:')) {
@@ -1010,3 +1117,66 @@ export async function exportAudioDataAsWav(
   await exportAudioBlobAsWav(new Blob([buffer], { type: mimeType }), rawName, metadata);
 }
 
+/**
+ * Adapte la durée d'une voix off à la longueur cible (ex: durée d'un morceau musical)
+ * via FFmpeg atempo (préservation de la hauteur / pitch vocal naturel).
+ */
+export async function adaptAudioDurationToTarget(
+  sourceBlob: Blob,
+  targetDurationSec: number,
+  sourceDurationSec?: number
+): Promise<{
+  blob: Blob;
+  durationSec: number;
+  tempoRatio: number;
+  clamped: boolean;
+}> {
+  const uploadBlob = await compressWavForUpload(sourceBlob, 22050, 8 * 1024 * 1024);
+  const ext = uploadBlob.type.includes('mp3') || uploadBlob.type.includes('mpeg')
+    ? 'mp3'
+    : uploadBlob.type.includes('mp4') || uploadBlob.type.includes('m4a')
+    ? 'm4a'
+    : 'wav';
+
+  const formData = new FormData();
+  formData.append('file', uploadBlob, `voice-adapt.${ext}`);
+  formData.append('targetDurationSec', String(Math.max(1.5, targetDurationSec)));
+  if (typeof sourceDurationSec === 'number' && Number.isFinite(sourceDurationSec) && sourceDurationSec > 0) {
+    formData.append('sourceDurationSec', String(sourceDurationSec));
+  }
+
+  const res = await authFetch('/api/adapt-audio-duration', {
+    method: 'POST',
+    body: formData,
+  });
+
+  if (!res.ok) {
+    let errDetail = "Impossible d'adapter la durée de la voix off.";
+    try {
+      const txt = await res.text();
+      if (txt && !txt.trim().startsWith('<')) {
+        const parsed = JSON.parse(txt);
+        if (parsed?.error) errDetail = parsed.error;
+      }
+    } catch {
+      // ignore fallback
+    }
+    throw new Error(errDetail);
+  }
+
+  const outBuf = await res.arrayBuffer();
+  if (!outBuf || outBuf.byteLength === 0) {
+    throw new Error('Fichier audio adapté vide.');
+  }
+
+  const appliedDuration = parseFloat(res.headers.get('X-Applied-Duration') || '') || targetDurationSec;
+  const appliedTempo = parseFloat(res.headers.get('X-Applied-Tempo') || '') || 1;
+  const clamped = res.headers.get('X-Clamped') === 'true';
+
+  return {
+    blob: new Blob([outBuf], { type: 'audio/wav' }),
+    durationSec: appliedDuration,
+    tempoRatio: appliedTempo,
+    clamped,
+  };
+}

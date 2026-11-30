@@ -4,6 +4,8 @@ import {
   BookOpen,
   ChevronRight,
   Compass,
+  Edit3,
+  FileText,
   Image as ImageIcon,
   Layers,
   MapPin,
@@ -96,6 +98,7 @@ export const AboutPage: React.FC<AboutPageProps> = ({
   const [galleryFilter, setGalleryFilter] = useState<'all' | ArtworkCategory>('all');
   const [selectedArtwork, setSelectedArtwork] = useState<PortfolioArtwork | null>(null);
   const [showAddArtworkModal, setShowAddArtworkModal] = useState(false);
+  const [editingArtworkId, setEditingArtworkId] = useState<string | null>(null);
   const [artTitle, setArtTitle] = useState('');
   const [artYear, setArtYear] = useState(String(new Date().getFullYear()));
   const [artCategory, setArtCategory] = useState<ArtworkCategory>('visuel');
@@ -164,14 +167,86 @@ export const AboutPage: React.FC<AboutPageProps> = ({
     }
   };
 
+  const resetArtworkForm = () => {
+    setEditingArtworkId(null);
+    setArtTitle('');
+    setArtYear(String(new Date().getFullYear()));
+    setArtCategory('visuel');
+    setArtTechnique('');
+    setArtDimensions('');
+    setArtInstrument('');
+    setArtDesc('');
+    setArtImageUrl('');
+  };
+
+  const handleOpenNewArtwork = () => {
+    resetArtworkForm();
+    setShowAddArtworkModal(true);
+  };
+
+  const handleOpenEditArtwork = (art: PortfolioArtwork) => {
+    setEditingArtworkId(art.id);
+    setArtTitle(art.title);
+    setArtYear(art.year || String(new Date().getFullYear()));
+    setArtCategory(art.category);
+    setArtTechnique(art.technique || '');
+    setArtDimensions(art.dimensions || '');
+    setArtInstrument(art.instrumentConcept || '');
+    setArtDesc(art.description || '');
+    setArtImageUrl(art.imageUrl || '');
+    setShowAddArtworkModal(true);
+  };
+
+  const handleApplyPortfolioTemplate = () => {
+    const tTitle = artTitle.trim() || 'Sans titre';
+    const tTech = artTechnique.trim() || 'techniques mixtes';
+    const tInst = artInstrument.trim()
+      ? ` en dialogue avec les résonances de ${artInstrument.trim()}`
+      : '';
+    const template = `« ${tTitle} » explore la rencontre entre matière picturale (${tTech}) et vibration rythmique${tInst}.\n\nDémarche : À travers le geste expressif, les contrastes de texture et l'équilibre des formes traduisent une pulsation visuelle vivante inscrite dans le langage de l'Atelier RidiaLArt-Vision.`;
+    setArtDesc((prev) => (prev.trim() ? `${prev.trim()}\n\n${template}` : template));
+  };
+
   const handleSaveArtwork = () => {
     const title = artTitle.trim();
+    const presentation = artDesc.trim();
     if (!title) {
       onNotify?.("Veuillez saisir le titre de l'œuvre.", 'error');
       return;
     }
     if (!artImageUrl) {
       onNotify?.("Veuillez sélectionner une image pour l'œuvre.", 'error');
+      return;
+    }
+    if (!presentation) {
+      onNotify?.("Veuillez rédiger l'écrit qui présente cette œuvre (comme dans un portfolio professionnel).", 'error');
+      return;
+    }
+
+    if (editingArtworkId) {
+      const existing = artworks.find((a) => a.id === editingArtworkId);
+      const updatedItem: PortfolioArtwork = {
+        id: editingArtworkId,
+        title,
+        year: artYear.trim() || String(new Date().getFullYear()),
+        category: artCategory,
+        technique: artTechnique.trim() || 'Techniques mixtes',
+        dimensions: artDimensions.trim() || undefined,
+        instrumentConcept: artInstrument.trim() || undefined,
+        description: presentation,
+        imageUrl: artImageUrl,
+        createdAt: existing?.createdAt || Date.now(),
+      };
+      const nextList = artworks.map((a) => (a.id === editingArtworkId ? updatedItem : a));
+      setArtworks(nextList);
+      saveLocalArtworks(nextList);
+      syncPortfolioToCloud(nextList, customWritings);
+      if (selectedArtwork?.id === editingArtworkId) {
+        setSelectedArtwork(updatedItem);
+      }
+      resetArtworkForm();
+      setShowAddArtworkModal(false);
+      onNotify?.(`Œuvre "${title}" et son écrit mis à jour.`, 'success');
       return;
     }
 
@@ -183,7 +258,7 @@ export const AboutPage: React.FC<AboutPageProps> = ({
       technique: artTechnique.trim() || 'Techniques mixtes',
       dimensions: artDimensions.trim() || undefined,
       instrumentConcept: artInstrument.trim() || undefined,
-      description: artDesc.trim(),
+      description: presentation,
       imageUrl: artImageUrl,
       createdAt: Date.now(),
     };
@@ -193,12 +268,7 @@ export const AboutPage: React.FC<AboutPageProps> = ({
     saveLocalArtworks(nextList);
     syncPortfolioToCloud(nextList, customWritings);
 
-    setArtTitle('');
-    setArtTechnique('');
-    setArtDimensions('');
-    setArtInstrument('');
-    setArtDesc('');
-    setArtImageUrl('');
+    resetArtworkForm();
     setShowAddArtworkModal(false);
     onNotify?.(`Œuvre "${title}" ajoutée à la galerie.`, 'success');
   };
@@ -397,7 +467,7 @@ export const AboutPage: React.FC<AboutPageProps> = ({
 
           <button
             type="button"
-            onClick={() => setShowAddArtworkModal(true)}
+            onClick={handleOpenNewArtwork}
             className="min-h-[44px] px-4 py-2 rounded-xl bg-[#89b4fa] hover:bg-[#b4befe] text-[#11111b] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
           >
             <Plus className="w-4 h-4" />
@@ -435,15 +505,15 @@ export const AboutPage: React.FC<AboutPageProps> = ({
             <ImageIcon className="w-8 h-8 text-[#89b4fa] mx-auto" />
             <div className="space-y-1">
               <p className="text-sm font-semibold text-[#cdd6f4]">
-                Galerie prête pour vos créations
+                Portfolio prêt pour vos créations
               </p>
               <p className="text-xs text-[#a6adc8] max-w-md mx-auto leading-relaxed">
-                Importez vos photographies d’œuvres (Canon EOS R6 / galerie de votre téléphone) avec leur fiche technique (titre, année, médium, instrument associé).
+                Exposez chaque œuvre avec sa photographie, sa fiche technique (titre, année, médium, résonance) et son écrit de présentation éditorial.
               </p>
             </div>
             <button
               type="button"
-              onClick={() => setShowAddArtworkModal(true)}
+              onClick={handleOpenNewArtwork}
               className="min-h-[44px] px-4 py-2 rounded-xl bg-[#89b4fa] hover:bg-[#b4befe] text-[#11111b] text-xs font-bold inline-flex items-center gap-2 cursor-pointer"
             >
               <Plus className="w-4 h-4" />
@@ -451,53 +521,134 @@ export const AboutPage: React.FC<AboutPageProps> = ({
             </button>
           </div>
         ) : (
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-            {filteredArtworks.map((art) => (
-              <button
-                key={art.id}
-                type="button"
-                onClick={() => setSelectedArtwork(art)}
-                className="group text-left bg-[#1e1e2e] border border-[#313244] hover:border-[#89b4fa]/60 rounded-2xl overflow-hidden transition-all cursor-pointer flex flex-col"
-              >
-                <div className="aspect-[4/3] w-full bg-[#11111b] overflow-hidden">
-                  <img
-                    src={art.imageUrl}
-                    alt={art.title}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform"
-                  />
-                </div>
-                <div className="p-3 space-y-0.5 min-w-0">
-                  <div className="text-xs sm:text-sm font-semibold text-[#cdd6f4] truncate">
-                    {art.title}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            {filteredArtworks.map((art) => {
+              const catLabel =
+                art.category === 'visuel'
+                  ? 'Art plastique'
+                  : art.category === 'son'
+                  ? 'Création sonore'
+                  : 'Numérique / Vidéo';
+              return (
+                <article
+                  key={art.id}
+                  className="group bg-[#1e1e2e] border border-[#313244] hover:border-[#89b4fa]/60 rounded-2xl overflow-hidden transition-all flex flex-col"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setSelectedArtwork(art)}
+                    className="aspect-[16/10] w-full bg-[#11111b] overflow-hidden cursor-pointer block text-left"
+                    title={`Ouvrir la fiche complète de « ${art.title} »`}
+                  >
+                    <img
+                      src={art.imageUrl}
+                      alt={art.title}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform"
+                    />
+                  </button>
+
+                  <div className="p-4 flex-1 flex flex-col justify-between gap-3">
+                    <div className="space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedArtwork(art)}
+                          className="text-left min-w-0 cursor-pointer"
+                        >
+                          <h3 className="text-sm sm:text-base font-bold text-[#cdd6f4] group-hover:text-[#89b4fa] transition-colors leading-snug">
+                            {art.title}
+                          </h3>
+                        </button>
+                        <span className="px-2 py-0.5 rounded-md bg-[#181825] border border-[#313244] text-[10px] font-semibold text-[#89b4fa] shrink-0">
+                          {art.year}
+                        </span>
+                      </div>
+
+                      <div className="text-[11px] text-[#a6adc8] flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <span className="font-medium text-[#cdd6f4]/80">{catLabel}</span>
+                        <span>·</span>
+                        <span>{art.technique}</span>
+                        {art.dimensions && (
+                          <>
+                            <span>·</span>
+                            <span>{art.dimensions}</span>
+                          </>
+                        )}
+                      </div>
+
+                      {art.instrumentConcept && (
+                        <div className="text-[11px] text-[#fbbf24]/90 font-medium">
+                          Résonance : {art.instrumentConcept}
+                        </div>
+                      )}
+
+                      {art.description ? (
+                        <p className="text-xs text-[#cdd6f4]/85 leading-relaxed line-clamp-4 whitespace-pre-line border-l-2 border-[#89b4fa]/40 pl-2.5">
+                          {art.description}
+                        </p>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenEditArtwork(art)}
+                          className="w-full text-left text-[11px] italic text-[#f59e0b] hover:underline flex items-center gap-1.5 cursor-pointer py-1"
+                        >
+                          <FileText className="w-3.5 h-3.5 shrink-0" />
+                          <span>Rédiger l’écrit de présentation de cette œuvre...</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="pt-2.5 border-t border-[#313244]/70 flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedArtwork(art)}
+                        className="text-[11px] font-semibold text-[#89b4fa] hover:underline flex items-center gap-1 cursor-pointer"
+                      >
+                        <BookOpen className="w-3.5 h-3.5" />
+                        <span>Lire la fiche complète</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleOpenEditArtwork(art)}
+                        className="px-2.5 py-1 rounded-lg bg-[#181825] hover:bg-[#313244] border border-[#313244] hover:border-[#89b4fa]/50 text-[#cdd6f4] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                        title="Éditer cette œuvre et son écrit de présentation"
+                      >
+                        <Edit3 className="w-3 h-3 text-[#89b4fa]" />
+                        <span>Éditer</span>
+                      </button>
+                    </div>
                   </div>
-                  <div className="text-[11px] text-[#a6adc8] tabular-nums truncate">
-                    {art.year} · {art.technique}
-                  </div>
-                </div>
-              </button>
-            ))}
+                </article>
+              );
+            })}
           </div>
         )}
 
-        {/* Modale fiche détaillée d'œuvre */}
+        {/* Modale fiche détaillée d'œuvre (Portfolio professionnel) */}
         {selectedArtwork && (
           <div
             className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
             onClick={() => setSelectedArtwork(null)}
           >
             <div
-              className="w-full sm:max-w-lg max-h-[90vh] overflow-y-auto bg-[#1e1e2e] border-t sm:border border-[#313244] rounded-t-3xl sm:rounded-2xl p-5 space-y-4 shadow-2xl"
+              className="w-full sm:max-w-xl max-h-[92vh] overflow-y-auto bg-[#1e1e2e] border-t sm:border border-[#313244] rounded-t-3xl sm:rounded-2xl p-5 space-y-4 shadow-2xl"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-center justify-between gap-2">
-                <h3 className="text-base font-bold text-[#cdd6f4] truncate">
-                  {selectedArtwork.title}
-                </h3>
+                <div className="min-w-0">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-[#89b4fa]">
+                    Notice d’œuvre · Portfolio
+                  </div>
+                  <h3 className="text-base sm:text-lg font-bold text-[#cdd6f4] truncate">
+                    {selectedArtwork.title}
+                  </h3>
+                </div>
                 <button
                   type="button"
                   onClick={() => setSelectedArtwork(null)}
-                  className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-[#a6adc8] hover:text-white hover:bg-[#313244] cursor-pointer"
+                  className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-[#a6adc8] hover:text-white hover:bg-[#313244] cursor-pointer shrink-0"
                   aria-label="Fermer"
                 >
                   <X className="w-4 h-4" />
@@ -509,54 +660,102 @@ export const AboutPage: React.FC<AboutPageProps> = ({
                   src={selectedArtwork.imageUrl}
                   alt={selectedArtwork.title}
                   referrerPolicy="no-referrer"
-                  className="w-full max-h-[50vh] object-contain mx-auto"
+                  className="w-full max-h-[45vh] object-contain mx-auto"
                 />
               </div>
 
-              <div className="space-y-1.5 text-xs">
+              <div className="p-3.5 rounded-xl bg-[#181825] border border-[#313244] space-y-2 text-xs">
                 <div className="text-[#89b4fa] font-semibold tabular-nums">
                   {selectedArtwork.year} · {selectedArtwork.technique}
                   {selectedArtwork.dimensions ? ` · ${selectedArtwork.dimensions}` : ''}
                 </div>
                 {selectedArtwork.instrumentConcept && (
-                  <div className="text-[#a6adc8]">
+                  <div className="text-[#fbbf24]/90 font-medium">
                     Résonance / Instrument : {selectedArtwork.instrumentConcept}
                   </div>
                 )}
-                {selectedArtwork.description && (
-                  <p className="text-[#cdd6f4]/90 leading-relaxed pt-1">
-                    {selectedArtwork.description}
-                  </p>
-                )}
+
+                <div className="pt-2 border-t border-[#313244]/70 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-[#a6adc8] flex items-center gap-1.5">
+                      <FileText className="w-3.5 h-3.5 text-[#89b4fa]" />
+                      <span>Présentation de l’œuvre</span>
+                    </span>
+                    {selectedArtwork.description && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const textToListen = selectedArtwork.description;
+                          const titleToListen = selectedArtwork.title;
+                          setSelectedArtwork(null);
+                          onListenWriting(textToListen, titleToListen);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-[#89b4fa]/15 hover:bg-[#89b4fa]/25 text-[#89b4fa] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Volume2 className="w-3 h-3" />
+                        <span>Écouter</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {selectedArtwork.description ? (
+                    <p className="text-xs sm:text-sm text-[#cdd6f4]/95 leading-relaxed whitespace-pre-line">
+                      {selectedArtwork.description}
+                    </p>
+                  ) : (
+                    <p className="text-xs italic text-[#a6adc8]">
+                      Aucun écrit de présentation enregistré pour le moment. Cliquez sur « Éditer l’œuvre » pour rédiger sa notice.
+                    </p>
+                  )}
+                </div>
               </div>
 
-              <button
-                type="button"
-                onClick={() => handleDeleteArtwork(selectedArtwork.id)}
-                className="w-full min-h-[44px] px-4 rounded-xl bg-red-500/10 border border-red-500/30 text-red-400 text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <Trash2 className="w-4 h-4" />
-                <span>Retirer de la galerie</span>
-              </button>
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => handleOpenEditArtwork(selectedArtwork)}
+                  className="min-h-[44px] px-4 rounded-xl bg-[#89b4fa] hover:bg-[#b4befe] text-[#11111b] text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Edit3 className="w-4 h-4" />
+                  <span>Éditer l’œuvre</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleDeleteArtwork(selectedArtwork.id)}
+                  className="min-h-[44px] px-4 rounded-xl bg-red-500/10 border border-red-500/30 text-red-400 text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  <span>Retirer</span>
+                </button>
+              </div>
             </div>
           </div>
         )}
 
-        {/* Modale ajout d'une œuvre */}
+        {/* Modale ajout / édition d'une œuvre */}
         {showAddArtworkModal && (
           <div
             className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
-            onClick={() => setShowAddArtworkModal(false)}
+            onClick={() => {
+              setShowAddArtworkModal(false);
+              resetArtworkForm();
+            }}
           >
             <div
-              className="w-full sm:max-w-md max-h-[90vh] overflow-y-auto bg-[#1e1e2e] border-t sm:border border-[#313244] rounded-t-3xl sm:rounded-2xl p-5 space-y-3 shadow-2xl"
+              className="w-full sm:max-w-lg max-h-[92vh] overflow-y-auto bg-[#1e1e2e] border-t sm:border border-[#313244] rounded-t-3xl sm:rounded-2xl p-5 space-y-3 shadow-2xl"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-center justify-between">
-                <h3 className="text-base font-bold text-[#cdd6f4]">Ajouter une œuvre</h3>
+                <h3 className="text-base font-bold text-[#cdd6f4]">
+                  {editingArtworkId ? 'Éditer l’œuvre & sa présentation' : 'Ajouter une œuvre au portfolio'}
+                </h3>
                 <button
                   type="button"
-                  onClick={() => setShowAddArtworkModal(false)}
+                  onClick={() => {
+                    setShowAddArtworkModal(false);
+                    resetArtworkForm();
+                  }}
                   className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-[#a6adc8] hover:text-white hover:bg-[#313244] cursor-pointer"
                   aria-label="Fermer"
                 >
@@ -568,14 +767,19 @@ export const AboutPage: React.FC<AboutPageProps> = ({
                 type="button"
                 onClick={() => photoInputRef.current?.click()}
                 disabled={isProcessingPhoto}
-                className="w-full min-h-[108px] rounded-xl bg-[#181825] border border-dashed border-[#313244] hover:border-[#89b4fa] flex flex-col items-center justify-center gap-1.5 overflow-hidden cursor-pointer"
+                className="w-full min-h-[108px] rounded-xl bg-[#181825] border border-dashed border-[#313244] hover:border-[#89b4fa] flex flex-col items-center justify-center gap-1.5 overflow-hidden cursor-pointer relative"
               >
                 {artImageUrl ? (
-                  <img
-                    src={artImageUrl}
-                    alt="Aperçu"
-                    className="w-full h-36 object-cover"
-                  />
+                  <>
+                    <img
+                      src={artImageUrl}
+                      alt="Aperçu"
+                      className="w-full h-36 object-cover"
+                    />
+                    <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded-md bg-black/70 text-[10px] font-semibold text-white">
+                      Changer la photo
+                    </span>
+                  </>
                 ) : (
                   <>
                     <ImageIcon className="w-6 h-6 text-[#89b4fa]" />
@@ -645,20 +849,35 @@ export const AboutPage: React.FC<AboutPageProps> = ({
                 className="w-full min-h-[44px] px-3 rounded-xl bg-[#181825] border border-[#313244] text-xs text-[#cdd6f4]"
               />
 
-              <textarea
-                rows={3}
-                value={artDesc}
-                onChange={(e) => setArtDesc(e.target.value)}
-                placeholder="Note d’intention (facultatif)..."
-                className="w-full p-3 rounded-xl bg-[#181825] border border-[#313244] text-xs text-[#cdd6f4] resize-none"
-              />
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-semibold text-[#cdd6f4] flex items-center gap-1.5">
+                    <FileText className="w-3.5 h-3.5 text-[#89b4fa]" />
+                    <span>Écrit de présentation de l’œuvre *</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handleApplyPortfolioTemplate}
+                    className="px-2 py-1 rounded-lg bg-[#181825] hover:bg-[#313244] border border-[#89b4fa]/40 text-[#89b4fa] text-[10px] font-semibold cursor-pointer"
+                  >
+                    Modèle portfolio
+                  </button>
+                </div>
+                <textarea
+                  rows={5}
+                  value={artDesc}
+                  onChange={(e) => setArtDesc(e.target.value)}
+                  placeholder="Présentez l’œuvre, son intention artistique, sa matière et son dialogue rythmique comme dans un portfolio professionnel..."
+                  className="w-full p-3 rounded-xl bg-[#181825] border border-[#313244] text-xs text-[#cdd6f4] leading-relaxed resize-y focus:outline-none focus:border-[#89b4fa]"
+                />
+              </div>
 
               <button
                 type="button"
                 onClick={handleSaveArtwork}
                 className="w-full min-h-[46px] rounded-xl bg-[#89b4fa] hover:bg-[#b4befe] text-[#11111b] font-bold text-sm cursor-pointer"
               >
-                Enregistrer dans la galerie
+                {editingArtworkId ? 'Enregistrer les modifications' : 'Enregistrer dans la galerie'}
               </button>
             </div>
           </div>

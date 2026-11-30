@@ -35,10 +35,18 @@ import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class MainActivity extends AppCompatActivity {
 
@@ -48,6 +56,10 @@ public class MainActivity extends AppCompatActivity {
     private static final int PERMISSION_REQUEST_CODE = 2001;
 
     private static final String APP_URL = "https://ais-pre-i3grmt5zrq7cmfq7wtekw6-386454114574.europe-west2.run.app";
+    private static final String ALLOWED_HOST_SUFFIX = ".europe-west2.run.app";
+
+    private volatile boolean trustedOriginActive = true;
+    private volatile boolean isImmersiveFullscreen = false;
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -72,6 +84,24 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private boolean isTrustedAppUrl(String url) {
+        if (url == null || url.isEmpty()) return false;
+        try {
+            Uri uri = Uri.parse(url);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (!"https".equalsIgnoreCase(scheme) || host == null) {
+                return false;
+            }
+            String lowerHost = host.toLowerCase();
+            return lowerHost.endsWith(ALLOWED_HOST_SUFFIX)
+                    || "localhost".equals(lowerHost)
+                    || "127.0.0.1".equals(lowerHost);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private void setupWebView() {
         WebSettings settings = webView.getSettings();
@@ -79,8 +109,9 @@ public class MainActivity extends AppCompatActivity {
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
         settings.setMediaPlaybackRequiresUserGesture(false);
-        settings.setAllowFileAccess(true);
+        settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(true);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setLoadWithOverviewMode(true);
         settings.setUseWideViewPort(true);
         settings.setSupportZoom(false);
@@ -95,17 +126,25 @@ public class MainActivity extends AppCompatActivity {
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                trustedOriginActive = isTrustedAppUrl(url);
+            }
+
+            @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 String url = request.getUrl().toString();
-                if (url.startsWith("https://") || url.startsWith("http://")) {
+                if (isTrustedAppUrl(url)) {
+                    trustedOriginActive = true;
                     return false;
                 }
+                // External links open in the device browser rather than inside the privileged WebView
                 try {
                     Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
                     startActivity(intent);
                     return true;
                 } catch (Exception e) {
-                    return false;
+                    return true;
                 }
             }
         });
@@ -113,7 +152,13 @@ public class MainActivity extends AppCompatActivity {
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onPermissionRequest(final PermissionRequest request) {
-                runOnUiThread(() -> request.grant(request.getResources()));
+                runOnUiThread(() -> {
+                    if (trustedOriginActive) {
+                        request.grant(request.getResources());
+                    } else {
+                        request.deny();
+                    }
+                });
             }
 
             @Override
@@ -142,25 +187,30 @@ public class MainActivity extends AppCompatActivity {
                 String guessedName = pendingName != null && !pendingName.isEmpty()
                         ? pendingName
                         : ensureNonBinFileName(URLUtil.guessFileName(url, contentDisposition, resolvedMime), resolvedMime);
+                String finalMime = mimeFromExtension(guessedName, resolvedMime);
 
                 if (url.startsWith("blob:") || url.startsWith("data:")) {
-                    String safeName = guessedName.replace("'", "").replace("\"", "");
-                    String safeMime = resolvedMime.replace("'", "").replace("\"", "");
+                    String safeName = sanitizeFileName(guessedName).replace("'", "").replace("\"", "");
+                    String safeMime = finalMime.replace("'", "").replace("\"", "");
+                    String target = safeMime.startsWith("image/") ? "gallery" : "downloads";
                     if (url.startsWith("data:")) {
-                        BlobDownloadInterface.saveDataUrlStatic(MainActivity.this, url, safeName, safeMime);
+                        BlobDownloadInterface.saveDataUrlStatic(MainActivity.this, url, safeName, safeMime, target, "");
                         return;
                     }
                     String js = "(function(){" +
                             "fetch('" + url + "').then(function(r){return r.blob();}).then(function(b){" +
                             "var rd=new FileReader();rd.onloadend=function(){" +
-                            "if(window.AndroidBlobDownloader){AndroidBlobDownloader.saveBase64(rd.result,'" + safeName + "','" + safeMime + "');}" +
+                            "if(window.AndroidBlobDownloader){" +
+                            "if(AndroidBlobDownloader.saveBase64ToTarget){AndroidBlobDownloader.saveBase64ToTarget(rd.result,'" + safeName + "','" + safeMime + "','" + target + "','');}" +
+                            "else{AndroidBlobDownloader.saveBase64(rd.result,'" + safeName + "','" + safeMime + "');}" +
+                            "}" +
                             "};rd.readAsDataURL(b);});})();";
                     webView.evaluateJavascript(js, null);
-                } else {
+                } else if (isTrustedAppUrl(url)) {
                     try {
                         DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
-                        if (!"application/octet-stream".equals(resolvedMime)) {
-                            req.setMimeType(resolvedMime);
+                        if (!"application/octet-stream".equals(finalMime)) {
+                            req.setMimeType(finalMime);
                         }
                         req.addRequestHeader("User-Agent", userAgent);
                         String cookies = CookieManager.getInstance().getCookie(url);
@@ -168,7 +218,8 @@ public class MainActivity extends AppCompatActivity {
                             req.addRequestHeader("Cookie", cookies);
                         }
                         req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-                        req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "VoxArt/" + guessedName);
+                        String subDir = resolveDownloadSubFolder(finalMime, "");
+                        req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, subDir + "/" + sanitizeFileName(guessedName));
                         DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
                         if (dm != null) {
                             dm.enqueue(req);
@@ -206,6 +257,7 @@ public class MainActivity extends AppCompatActivity {
         if ("text/plain".equals(base)) return ".txt";
         if ("image/png".equals(base)) return ".png";
         if ("image/jpeg".equals(base)) return ".jpg";
+        if ("image/webp".equals(base)) return ".webp";
         return "";
     }
 
@@ -224,11 +276,30 @@ public class MainActivity extends AppCompatActivity {
         if (lower.endsWith(".txt")) return "text/plain";
         if (lower.endsWith(".png")) return "image/png";
         if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        if (lower.endsWith(".webp")) return "image/webp";
         return cleanBaseMime(fallbackMime);
     }
 
+    private static String sanitizePathSegment(String raw) {
+        if (raw == null) return "";
+        String cleaned = raw
+                .replace("..", "")
+                .replaceAll("[\\\\/:*?\"<>|\\r\\n]+", "_")
+                .replaceAll("^\\.+", "")
+                .trim();
+        if (cleaned.length() > 64) {
+            cleaned = cleaned.substring(0, 64);
+        }
+        return cleaned;
+    }
+
+    private static String sanitizeFileName(String raw) {
+        String cleaned = sanitizePathSegment(raw);
+        return cleaned.isEmpty() ? "VoxArt_Export.mp3" : cleaned;
+    }
+
     private static String ensureNonBinFileName(String rawName, String mimeType) {
-        String safe = (rawName == null ? "" : rawName).replaceAll("[\\\\/:*?\"<>|\\r\\n]+", "_").trim();
+        String safe = sanitizePathSegment(rawName);
         if (safe.isEmpty() || "downloadfile.bin".equalsIgnoreCase(safe) || safe.toLowerCase().endsWith(".bin")) {
             String ext = extensionFromMime(mimeType);
             if (ext.isEmpty()) ext = ".mp3";
@@ -241,16 +312,52 @@ public class MainActivity extends AppCompatActivity {
         return safe;
     }
 
+    private static String resolveDownloadSubFolder(String mimeType, String projectFolder) {
+        String baseMime = cleanBaseMime(mimeType);
+        String safeProject = sanitizePathSegment(projectFolder);
+        String typeDir = "Fichiers";
+        if (baseMime.startsWith("audio/")) {
+            typeDir = "Audios";
+        } else if (baseMime.startsWith("video/")) {
+            typeDir = "Videos";
+        } else if (baseMime.startsWith("text/") || "application/x-subrip".equals(baseMime) || "application/json".equals(baseMime)) {
+            typeDir = "Scripts";
+        } else if ("application/zip".equals(baseMime)) {
+            typeDir = "Projets_ZIP";
+        } else if (baseMime.startsWith("image/")) {
+            typeDir = "Images";
+        }
+        if (!safeProject.isEmpty()) {
+            return "VoxArt/" + safeProject + "/" + typeDir;
+        }
+        return "VoxArt/" + typeDir;
+    }
+
     public static class BlobDownloadInterface {
+        private final MainActivity activity;
         private final Context context;
         private static String pendingFileName = null;
         private static long pendingTimestamp = 0L;
-        private final java.util.Map<String, File> activeChunks = new java.util.concurrent.ConcurrentHashMap<>();
-        private final java.util.Map<String, String> activeNames = new java.util.concurrent.ConcurrentHashMap<>();
-        private final java.util.Map<String, String> activeMimes = new java.util.concurrent.ConcurrentHashMap<>();
+        private final Map<String, File> activeChunks = new ConcurrentHashMap<>();
+        private final Map<String, String> activeNames = new ConcurrentHashMap<>();
+        private final Map<String, String> activeMimes = new ConcurrentHashMap<>();
+        private final Map<String, String> activeTargets = new ConcurrentHashMap<>();
+        private final Map<String, String> activeProjects = new ConcurrentHashMap<>();
 
-        BlobDownloadInterface(Context context) {
-            this.context = context;
+        BlobDownloadInterface(MainActivity activity) {
+            this.activity = activity;
+            this.context = activity;
+        }
+
+        private boolean checkTrustedCaller() {
+            return activity != null && activity.trustedOriginActive;
+        }
+
+        @JavascriptInterface
+        public boolean setFullscreenMode(final boolean enabled) {
+            if (!checkTrustedCaller()) return false;
+            activity.runOnUiThread(() -> activity.applyNativeFullscreen(enabled));
+            return true;
         }
 
         static String consumePendingFileName() {
@@ -264,50 +371,117 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public void setPendingDownloadInfo(String fileName, String mimeType) {
+            if (!checkTrustedCaller()) return;
             pendingFileName = ensureNonBinFileName(fileName, mimeType);
             pendingTimestamp = System.currentTimeMillis();
         }
 
-        static void saveDataUrlStatic(Context context, String dataUrl, String fileName, String mimeType) {
-            new BlobDownloadInterface(context).saveBase64(dataUrl, fileName, mimeType);
+        static void saveDataUrlStatic(Context context, String dataUrl, String fileName, String mimeType, String target, String projectFolder) {
+            if (context instanceof MainActivity) {
+                new BlobDownloadInterface((MainActivity) context).saveBase64ToTarget(dataUrl, fileName, mimeType, target, projectFolder);
+            }
         }
 
-        private void writeBytesToDownloads(byte[] bytes, String fileName, String mimeType) throws Exception {
+        private String writeStreamToStorage(
+                File sourceTmpFile,
+                byte[] directBytes,
+                String fileName,
+                String mimeType,
+                String saveTarget,
+                String projectFolder
+        ) throws Exception {
             String cleanMime = mimeFromExtension(fileName, mimeType);
             String finalName = ensureNonBinFileName(fileName, cleanMime);
+            String safeProject = sanitizePathSegment(projectFolder);
+            boolean isGalleryImage = cleanMime.startsWith("image/") || ("gallery".equalsIgnoreCase(saveTarget) && cleanMime.startsWith("image/"));
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 ContentValues values = new ContentValues();
-                values.put(MediaStore.Downloads.DISPLAY_NAME, finalName);
-                values.put(MediaStore.Downloads.MIME_TYPE, cleanMime);
-                values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/VoxArt");
-                Uri uri = context.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                Uri collection;
+                String relativePath;
+
+                if (isGalleryImage) {
+                    relativePath = safeProject.isEmpty()
+                            ? Environment.DIRECTORY_PICTURES + "/VoxArt"
+                            : Environment.DIRECTORY_PICTURES + "/VoxArt/" + safeProject;
+                    values.put(MediaStore.Images.Media.DISPLAY_NAME, finalName);
+                    values.put(MediaStore.Images.Media.MIME_TYPE, cleanMime);
+                    values.put(MediaStore.Images.Media.RELATIVE_PATH, relativePath);
+                    collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+                } else {
+                    String subFolder = resolveDownloadSubFolder(cleanMime, safeProject);
+                    relativePath = Environment.DIRECTORY_DOWNLOADS + "/" + subFolder;
+                    values.put(MediaStore.Downloads.DISPLAY_NAME, finalName);
+                    values.put(MediaStore.Downloads.MIME_TYPE, cleanMime);
+                    values.put(MediaStore.Downloads.RELATIVE_PATH, relativePath);
+                    collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+                }
+
+                Uri uri = context.getContentResolver().insert(collection, values);
                 if (uri != null) {
                     try (OutputStream os = context.getContentResolver().openOutputStream(uri)) {
                         if (os != null) {
-                            os.write(bytes);
+                            if (sourceTmpFile != null) {
+                                try (FileInputStream fis = new FileInputStream(sourceTmpFile)) {
+                                    byte[] buf = new byte[65536];
+                                    int read;
+                                    while ((read = fis.read(buf)) != -1) {
+                                        os.write(buf, 0, read);
+                                    }
+                                }
+                            } else if (directBytes != null) {
+                                os.write(directBytes);
+                            }
                         }
                     }
                 }
+                return isGalleryImage
+                        ? "Galerie (" + relativePath + "/" + finalName + ")"
+                        : relativePath + "/" + finalName;
             } else {
-                File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "VoxArt");
+                File baseDir = isGalleryImage
+                        ? Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+                        : Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                String subFolder = isGalleryImage
+                        ? (safeProject.isEmpty() ? "VoxArt" : "VoxArt/" + safeProject)
+                        : resolveDownloadSubFolder(cleanMime, safeProject);
+                File dir = new File(baseDir, subFolder);
                 if (!dir.exists()) {
                     dir.mkdirs();
                 }
                 File outFile = new File(dir, finalName);
+                // Confinement guard ensuring canonical path remains inside target directory
+                if (!outFile.getCanonicalPath().startsWith(dir.getCanonicalPath() + File.separator)) {
+                    throw new SecurityException("Chemin de fichier invalide.");
+                }
                 try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                    fos.write(bytes);
+                    if (sourceTmpFile != null) {
+                        try (FileInputStream fis = new FileInputStream(sourceTmpFile)) {
+                            byte[] buf = new byte[65536];
+                            int read;
+                            while ((read = fis.read(buf)) != -1) {
+                                fos.write(buf, 0, read);
+                            }
+                        }
+                    } else if (directBytes != null) {
+                        fos.write(directBytes);
+                    }
                 }
                 MediaScannerConnection.scanFile(context, new String[]{ outFile.getAbsolutePath() }, new String[]{ cleanMime }, null);
+                return isGalleryImage
+                        ? "Galerie (Images/" + subFolder + "/" + finalName + ")"
+                        : "Téléchargements/" + subFolder + "/" + finalName;
             }
-
-            ((Activity) context).runOnUiThread(() ->
-                    Toast.makeText(context, "Enregistré dans Téléchargements/VoxArt : " + finalName, Toast.LENGTH_LONG).show()
-            );
         }
 
         @JavascriptInterface
         public void saveBase64(String base64Data, String fileName, String mimeType) {
+            saveBase64ToTarget(base64Data, fileName, mimeType, "downloads", "");
+        }
+
+        @JavascriptInterface
+        public void saveBase64ToTarget(String base64Data, String fileName, String mimeType, String saveTarget, String projectFolder) {
+            if (!checkTrustedCaller()) return;
             try {
                 String cleanBase64 = base64Data;
                 int commaIdx = base64Data.indexOf(",");
@@ -315,7 +489,10 @@ public class MainActivity extends AppCompatActivity {
                     cleanBase64 = base64Data.substring(commaIdx + 1);
                 }
                 byte[] bytes = Base64.decode(cleanBase64, Base64.DEFAULT);
-                writeBytesToDownloads(bytes, fileName, mimeType);
+                String savedLocation = writeStreamToStorage(null, bytes, fileName, mimeType, saveTarget, projectFolder);
+                ((Activity) context).runOnUiThread(() ->
+                        Toast.makeText(context, "Enregistré dans " + savedLocation, Toast.LENGTH_LONG).show()
+                );
             } catch (Exception e) {
                 ((Activity) context).runOnUiThread(() ->
                         Toast.makeText(context, "Impossible d'enregistrer le fichier", Toast.LENGTH_SHORT).show()
@@ -325,16 +502,25 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public boolean beginChunkedSave(String transferId, String fileName, String mimeType) {
+            return beginChunkedSaveToTarget(transferId, fileName, mimeType, "downloads", "");
+        }
+
+        @JavascriptInterface
+        public boolean beginChunkedSaveToTarget(String transferId, String fileName, String mimeType, String saveTarget, String projectFolder) {
+            if (!checkTrustedCaller()) return false;
             try {
                 String cleanMime = mimeFromExtension(fileName, mimeType);
                 String finalName = ensureNonBinFileName(fileName, cleanMime);
-                File tmp = new File(context.getCacheDir(), "dl_" + transferId.replaceAll("[^a-zA-Z0-9_-]", "_") + ".tmp");
+                String safeTransferId = transferId.replaceAll("[^a-zA-Z0-9_-]", "_");
+                File tmp = new File(context.getCacheDir(), "dl_" + safeTransferId + ".tmp");
                 if (tmp.exists()) {
                     tmp.delete();
                 }
                 activeChunks.put(transferId, tmp);
                 activeNames.put(transferId, finalName);
                 activeMimes.put(transferId, cleanMime);
+                activeTargets.put(transferId, saveTarget != null ? saveTarget : "downloads");
+                activeProjects.put(transferId, sanitizePathSegment(projectFolder));
                 return true;
             } catch (Exception e) {
                 return false;
@@ -343,6 +529,7 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public boolean appendChunkedSave(String transferId, String base64Chunk) {
+            if (!checkTrustedCaller()) return false;
             File tmp = activeChunks.get(transferId);
             if (tmp == null) return false;
             try {
@@ -358,56 +545,31 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public boolean finishChunkedSave(String transferId) {
+            if (!checkTrustedCaller()) return false;
             File tmp = activeChunks.remove(transferId);
             String finalName = activeNames.remove(transferId);
             String cleanMime = activeMimes.remove(transferId);
+            String saveTarget = activeTargets.remove(transferId);
+            String projectFolder = activeProjects.remove(transferId);
             if (tmp == null || !tmp.exists()) return false;
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    ContentValues values = new ContentValues();
-                    values.put(MediaStore.Downloads.DISPLAY_NAME, finalName != null ? finalName : "VoxArt_Export.mp4");
-                    values.put(MediaStore.Downloads.MIME_TYPE, cleanMime != null ? cleanMime : "application/octet-stream");
-                    values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/VoxArt");
-                    Uri uri = context.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-                    if (uri != null) {
-                        try (OutputStream os = context.getContentResolver().openOutputStream(uri);
-                             java.io.FileInputStream fis = new java.io.FileInputStream(tmp)) {
-                            byte[] buf = new byte[65536];
-                            int read;
-                            while ((read = fis.read(buf)) != -1) {
-                                if (os != null) os.write(buf, 0, read);
-                            }
-                        }
-                    }
-                } else {
-                    File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "VoxArt");
-                    if (!dir.exists()) dir.mkdirs();
-                    File outFile = new File(dir, finalName != null ? finalName : "VoxArt_Export.mp4");
-                    try (FileOutputStream fos = new FileOutputStream(outFile);
-                         java.io.FileInputStream fis = new java.io.FileInputStream(tmp)) {
-                        byte[] buf = new byte[65536];
-                        int read;
-                        while ((read = fis.read(buf)) != -1) {
-                            fos.write(buf, 0, read);
-                        }
-                    }
-                    MediaScannerConnection.scanFile(
-                            context,
-                            new String[]{ outFile.getAbsolutePath() },
-                            new String[]{ cleanMime != null ? cleanMime : "application/octet-stream" },
-                            null
-                    );
-                }
+                String savedLocation = writeStreamToStorage(
+                        tmp,
+                        null,
+                        finalName != null ? finalName : "VoxArt_Export.mp4",
+                        cleanMime != null ? cleanMime : "application/octet-stream",
+                        saveTarget,
+                        projectFolder
+                );
                 tmp.delete();
-                final String shownName = finalName != null ? finalName : "fichier";
                 ((Activity) context).runOnUiThread(() ->
-                        Toast.makeText(context, "Enregistré dans Téléchargements/VoxArt : " + shownName, Toast.LENGTH_LONG).show()
+                        Toast.makeText(context, "Enregistré dans " + savedLocation, Toast.LENGTH_LONG).show()
                 );
                 return true;
             } catch (Exception e) {
                 tmp.delete();
                 ((Activity) context).runOnUiThread(() ->
-                        Toast.makeText(context, "Erreur d'enregistrement vidéo", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "Erreur d'enregistrement du fichier", Toast.LENGTH_SHORT).show()
                 );
                 return false;
             }
@@ -415,21 +577,22 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void checkAndRequestPermissions() {
-        String[] permissions = {
-                Manifest.permission.RECORD_AUDIO,
-                Manifest.permission.MODIFY_AUDIO_SETTINGS
-        };
+        List<String> needed = new ArrayList<>();
+        needed.add(Manifest.permission.RECORD_AUDIO);
+        needed.add(Manifest.permission.MODIFY_AUDIO_SETTINGS);
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            needed.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+        }
 
-        boolean allGranted = true;
-        for (String perm : permissions) {
+        List<String> toRequest = new ArrayList<>();
+        for (String perm : needed) {
             if (ContextCompat.checkSelfPermission(this, perm) != PackageManager.PERMISSION_GRANTED) {
-                allGranted = false;
-                break;
+                toRequest.add(perm);
             }
         }
 
-        if (!allGranted) {
-            ActivityCompat.requestPermissions(this, permissions, PERMISSION_REQUEST_CODE);
+        if (!toRequest.isEmpty()) {
+            ActivityCompat.requestPermissions(this, toRequest.toArray(new String[0]), PERMISSION_REQUEST_CODE);
         }
     }
 
@@ -463,6 +626,30 @@ public class MainActivity extends AppCompatActivity {
             webView.goBack();
         } else {
             super.onBackPressed();
+        }
+    }
+
+    private void applyNativeFullscreen(boolean enabled) {
+        isImmersiveFullscreen = enabled;
+        Window window = getWindow();
+        if (window == null) return;
+        WindowCompat.setDecorFitsSystemWindows(window, !enabled);
+        WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(window, window.getDecorView());
+        if (controller != null) {
+            controller.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            if (enabled) {
+                controller.hide(WindowInsetsCompat.Type.systemBars());
+            } else {
+                controller.show(WindowInsetsCompat.Type.systemBars());
+            }
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && isImmersiveFullscreen) {
+            applyNativeFullscreen(true);
         }
     }
 

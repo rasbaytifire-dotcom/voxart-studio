@@ -8,7 +8,7 @@ import {
   Music, Sliders, Disc, Play, Pause, Volume2, Upload, 
   Folder, Sparkles, RefreshCw, X, Headphones, Mic, 
   Layers, Plus, Check, Waves, Radio, Trash2, ArrowRight,
-  Subtitles, Film
+  Subtitles, Film, Repeat, Repeat1
 } from 'lucide-react';
 import { 
   TRADITIONAL_RHYTHM_PRESETS, 
@@ -19,6 +19,7 @@ import {
 import { audioBufferToWavBlob } from '../utils/audioExport';
 import { FrequencySpectrumAnalyzer } from './FrequencySpectrumAnalyzer';
 import { SoundscapeId } from '../types/rhythm';
+import { formatMinutesSeconds } from '../utils/slamMetrics';
 
 export interface BackingTrackInfo {
   url: string;
@@ -40,6 +41,12 @@ interface BackgroundMusicStudioProps {
   setEnableCrossfade: (v: boolean) => void;
   crossfadeDuration: number;
   setCrossfadeDuration: (d: number) => void;
+  loopEnabled?: boolean;
+  setLoopEnabled?: (val: boolean) => void;
+  loopCrossfadeDuration?: number;
+  setLoopCrossfadeDuration?: (d: number) => void;
+  enableLoopCrossfade?: boolean;
+  setEnableLoopCrossfade?: (v: boolean) => void;
   currentAudioBlob: Blob | null;
   onPreviewMix: () => void;
   isPreviewingMix: boolean;
@@ -71,6 +78,12 @@ export const BackgroundMusicStudio: React.FC<BackgroundMusicStudioProps> = ({
   setEnableCrossfade,
   crossfadeDuration,
   setCrossfadeDuration,
+  loopEnabled,
+  setLoopEnabled,
+  loopCrossfadeDuration,
+  setLoopCrossfadeDuration,
+  enableLoopCrossfade,
+  setEnableLoopCrossfade,
   currentAudioBlob,
   onPreviewMix,
   isPreviewingMix,
@@ -95,31 +108,171 @@ export const BackgroundMusicStudio: React.FC<BackgroundMusicStudioProps> = ({
   const [previewingPresetId, setPreviewingPresetId] = useState<string | null>(null);
   const [isGeneratingWav, setIsGeneratingWav] = useState<boolean>(false);
   const [isBackingPlaying, setIsBackingPlaying] = useState<boolean>(false);
+  const [backingCurrentTime, setBackingCurrentTime] = useState<number>(0);
+  const [backingDuration, setBackingDuration] = useState<number>(0);
+
+  // Infinite Loop & Crossfade state with local storage fallback
+  const [internalLoopEnabled, setInternalLoopEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('voxart_backing_loop_enabled') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const effectiveLoopEnabled = loopEnabled !== undefined ? loopEnabled : internalLoopEnabled;
+  const handleToggleLoop = (enabled: boolean) => {
+    if (setLoopEnabled) setLoopEnabled(enabled);
+    else setInternalLoopEnabled(enabled);
+    try {
+      localStorage.setItem('voxart_backing_loop_enabled', JSON.stringify(enabled));
+    } catch {}
+    showToast(
+      enabled
+        ? "🔁 Répétition infinie (Loop) activée pour le fond sonore."
+        : "⏹️ Répétition infinie désactivée : lecture unique (One-shot).",
+      "info"
+    );
+  };
+
+  const [internalEnableLoopCrossfade, setInternalEnableLoopCrossfade] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('voxart_enable_loop_crossfade') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const effectiveEnableLoopCrossfade = enableLoopCrossfade !== undefined ? enableLoopCrossfade : internalEnableLoopCrossfade;
+  const handleToggleLoopCrossfade = (val: boolean) => {
+    if (setEnableLoopCrossfade) setEnableLoopCrossfade(val);
+    else setInternalEnableLoopCrossfade(val);
+    try {
+      localStorage.setItem('voxart_enable_loop_crossfade', JSON.stringify(val));
+    } catch {}
+  };
+
+  const [internalLoopCrossfadeDuration, setInternalLoopCrossfadeDuration] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem('voxart_loop_crossfade_duration');
+      return raw ? Math.max(0.3, Math.min(5.0, JSON.parse(raw))) : 1.5;
+    } catch {
+      return 1.5;
+    }
+  });
+  const effectiveLoopCrossfadeDuration = loopCrossfadeDuration !== undefined ? loopCrossfadeDuration : internalLoopCrossfadeDuration;
+  const handleSetLoopCrossfadeDuration = (d: number) => {
+    const clamped = Math.max(0.3, Math.min(5.0, d));
+    if (setLoopCrossfadeDuration) setLoopCrossfadeDuration(clamped);
+    else setInternalLoopCrossfadeDuration(clamped);
+    try {
+      localStorage.setItem('voxart_loop_crossfade_duration', JSON.stringify(clamped));
+    } catch {}
+  };
 
   const localBackingAudioRef = useRef<HTMLAudioElement | null>(null);
+  const localBackingAudioSecondaryRef = useRef<HTMLAudioElement | null>(null);
+  const activeAudioChannelRef = useRef<'primary' | 'secondary'>('primary');
+  const isCrossfadingLoopRef = useRef<boolean>(false);
   const presetAudioRef = useRef<HTMLAudioElement | null>(null);
   const fileUploadInputRef = useRef<HTMLInputElement | null>(null);
 
   // Sync playing status of backing audio with safe [0, 1] volume clamp
   useEffect(() => {
-    if (localBackingAudioRef.current) {
-      try {
-        const safeVol = Math.max(0, Math.min(1, backingVolume));
-        localBackingAudioRef.current.volume = safeVol;
-      } catch (e) {
-        console.warn("Could not set local backing volume:", e);
+    const safeVol = Math.max(0, Math.min(1, backingVolume));
+    if (!isCrossfadingLoopRef.current) {
+      if (localBackingAudioRef.current) {
+        try {
+          localBackingAudioRef.current.volume = safeVol;
+        } catch (e) {
+          console.warn("Could not set local backing volume:", e);
+        }
+      }
+      if (localBackingAudioSecondaryRef.current) {
+        try {
+          localBackingAudioSecondaryRef.current.volume = safeVol;
+        } catch (e) {
+          console.warn("Could not set local secondary backing volume:", e);
+        }
       }
     }
   }, [backingVolume]);
 
   const handleToggleBackingPlay = () => {
-    if (!localBackingAudioRef.current || !activeBackingTrack) return;
-    if (localBackingAudioRef.current.paused) {
-      localBackingAudioRef.current.play().catch(e => console.warn("Backing play error:", e));
-      setIsBackingPlaying(true);
-    } else {
-      localBackingAudioRef.current.pause();
+    if (!activeBackingTrack) return;
+    const prim = localBackingAudioRef.current;
+    const sec = localBackingAudioSecondaryRef.current;
+    if (!prim) return;
+
+    if (isBackingPlaying) {
+      prim.pause();
+      if (sec) sec.pause();
       setIsBackingPlaying(false);
+      isCrossfadingLoopRef.current = false;
+    } else {
+      isCrossfadingLoopRef.current = false;
+      activeAudioChannelRef.current = 'primary';
+      prim.currentTime = 0;
+      prim.volume = Math.max(0, Math.min(1, backingVolume));
+      prim.play().catch(e => console.warn("Backing play error:", e));
+      if (sec) {
+        sec.pause();
+        sec.currentTime = 0;
+        sec.volume = 0;
+      }
+      setIsBackingPlaying(true);
+    }
+  };
+
+  // Real-time crossfade between loops during playback
+  const handleBackingTimeUpdate = (e: React.SyntheticEvent<HTMLAudioElement>) => {
+    const currentAudio = e.currentTarget;
+    setBackingCurrentTime(currentAudio.currentTime);
+    setBackingDuration(currentAudio.duration || 0);
+
+    if (!effectiveLoopEnabled || !effectiveEnableLoopCrossfade) return;
+    const dur = currentAudio.duration;
+    if (!dur || isNaN(dur) || dur < 2.0) return;
+
+    const fadeDur = Math.min(effectiveLoopCrossfadeDuration, dur / 2);
+    const remaining = dur - currentAudio.currentTime;
+
+    if (remaining <= fadeDur && !isCrossfadingLoopRef.current) {
+      isCrossfadingLoopRef.current = true;
+      const isPrimary = activeAudioChannelRef.current === 'primary';
+      const nextAudio = isPrimary ? localBackingAudioSecondaryRef.current : localBackingAudioRef.current;
+
+      if (nextAudio && activeBackingTrack) {
+        nextAudio.src = activeBackingTrack.url;
+        nextAudio.currentTime = 0;
+        nextAudio.volume = 0;
+        nextAudio.play().then(() => {
+          const startTime = performance.now();
+          const baseVol = Math.max(0, Math.min(1, backingVolume));
+
+          const stepFade = () => {
+            const elapsed = (performance.now() - startTime) / 1000;
+            const progress = Math.min(1, elapsed / fadeDur);
+
+            try {
+              currentAudio.volume = Math.max(0, baseVol * (1 - progress));
+              nextAudio.volume = Math.min(baseVol, baseVol * progress);
+            } catch {}
+
+            if (progress < 1) {
+              requestAnimationFrame(stepFade);
+            } else {
+              currentAudio.pause();
+              currentAudio.currentTime = 0;
+              currentAudio.volume = baseVol;
+              activeAudioChannelRef.current = isPrimary ? 'secondary' : 'primary';
+              isCrossfadingLoopRef.current = false;
+            }
+          };
+          requestAnimationFrame(stepFade);
+        }).catch(err => {
+          console.warn("Crossfade loop play error:", err);
+          isCrossfadingLoopRef.current = false;
+        });
+      }
     }
   };
 
@@ -441,8 +594,14 @@ export const BackgroundMusicStudio: React.FC<BackgroundMusicStudioProps> = ({
                 <div className="text-xs font-bold text-[#f9e2af] truncate">
                   {activeBackingTrack.title}
                 </div>
-                <div className="text-[10px] text-[#a6adc8] truncate">
-                  {activeBackingTrack.category || 'Piste audio'} • Boucle continue synchronisée
+                <div className="text-[10px] text-[#a6adc8] truncate flex items-center gap-1.5">
+                  <span>{activeBackingTrack.category || 'Piste audio'}</span>
+                  <span>•</span>
+                  <span className={effectiveLoopEnabled ? "text-[#a6e3a1] font-semibold" : "text-[#f9e2af] font-semibold"}>
+                    {effectiveLoopEnabled 
+                      ? `Boucle continue ${effectiveEnableLoopCrossfade ? `• Fondu ${effectiveLoopCrossfadeDuration.toFixed(1)}s` : ''}`
+                      : 'Lecture unique (1x)'}
+                  </span>
                 </div>
               </div>
             </div>
@@ -451,10 +610,59 @@ export const BackgroundMusicStudio: React.FC<BackgroundMusicStudioProps> = ({
               <audio
                 ref={localBackingAudioRef}
                 src={activeBackingTrack.url}
-                loop
+                loop={effectiveLoopEnabled && !effectiveEnableLoopCrossfade}
                 onPlay={() => setIsBackingPlaying(true)}
-                onPause={() => setIsBackingPlaying(false)}
+                onPause={() => {
+                  if (!isCrossfadingLoopRef.current) setIsBackingPlaying(false);
+                }}
+                onEnded={() => {
+                  if (!effectiveLoopEnabled) setIsBackingPlaying(false);
+                }}
+                onTimeUpdate={handleBackingTimeUpdate}
               />
+              <audio
+                ref={localBackingAudioSecondaryRef}
+                src={activeBackingTrack.url}
+                loop={effectiveLoopEnabled && !effectiveEnableLoopCrossfade}
+                onPlay={() => setIsBackingPlaying(true)}
+                onPause={() => {
+                  if (!isCrossfadingLoopRef.current) setIsBackingPlaying(false);
+                }}
+                onEnded={() => {
+                  if (!effectiveLoopEnabled) setIsBackingPlaying(false);
+                }}
+                onTimeUpdate={handleBackingTimeUpdate}
+                className="hidden"
+              />
+              {/* Commutateur rapide Répétition infinie (Loop) */}
+              <button
+                type="button"
+                onClick={() => handleToggleLoop(!effectiveLoopEnabled)}
+                className={`py-1.5 px-2.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-sm ${
+                  effectiveLoopEnabled
+                    ? 'bg-[#a6e3a1]/20 text-[#a6e3a1] border border-[#a6e3a1]/50'
+                    : 'bg-[#313244] text-[#a6adc8] hover:text-white border border-transparent'
+                }`}
+                title={effectiveLoopEnabled ? "Répétition infinie active : Cliquez pour désactiver" : "Lecture unique : Cliquez pour activer la répétition infinie (Loop)"}
+              >
+                {effectiveLoopEnabled ? <Repeat className="w-3.5 h-3.5" /> : <Repeat1 className="w-3.5 h-3.5" />}
+                <span>{effectiveLoopEnabled ? 'Loop' : '1x'}</span>
+              </button>
+
+              {/* Indicateur visuel de temps (progressbar) de la boucle */}
+              <div className="hidden xs:flex flex-col items-center justify-center bg-[#11111b] px-2.5 py-1 rounded-lg border border-[#313244] min-w-[85px]">
+                <div className="flex items-center justify-between w-full text-[9.5px] font-mono text-[#a6adc8] mb-0.5">
+                  <span className="text-[#f9e2af]">{formatMinutesSeconds(backingCurrentTime)}</span>
+                  <span className="text-[#6c7086]">/</span>
+                  <span>{formatMinutesSeconds(backingDuration || 0)}</span>
+                </div>
+                <div className="w-20 h-1.5 bg-[#313244] rounded-full overflow-hidden">
+                  <div 
+                    className="h-full bg-gradient-to-r from-[#d97706] to-[#a6e3a1] transition-all duration-150 rounded-full"
+                    style={{ width: `${backingDuration > 0 ? Math.min(100, Math.max(0, (backingCurrentTime / backingDuration) * 100)) : 0}%` }}
+                  />
+                </div>
+              </div>
               <button
                 type="button"
                 onClick={handleToggleBackingPlay}
@@ -476,6 +684,7 @@ export const BackgroundMusicStudio: React.FC<BackgroundMusicStudioProps> = ({
                 type="button"
                 onClick={() => {
                   if (localBackingAudioRef.current) localBackingAudioRef.current.pause();
+                  if (localBackingAudioSecondaryRef.current) localBackingAudioSecondaryRef.current.pause();
                   setActiveBackingTrack(null);
                   setIsBackingPlaying(false);
                   showToast("Musique de fond retirée.", "info");
@@ -830,100 +1039,251 @@ export const BackgroundMusicStudio: React.FC<BackgroundMusicStudioProps> = ({
         </div>
       </div>
 
-      {/* CROSSFADE AUTOMATIQUE (TRANSITION FLUIDE VOIX / FOND SONORE) */}
-      <div className="p-3.5 rounded-xl bg-[#181825] border border-[#a6e3a1]/30 hover:border-[#a6e3a1]/50 transition-all space-y-2.5 shadow-sm">
-        <div className="flex items-center justify-between">
+      {/* SECTION RÉPÉTITION INFINIE (LOOP) & FONDU ENCHAÎNÉ (CROSSFADE) */}
+      <div className="p-3.5 rounded-xl bg-[#181825] border border-[#a6e3a1]/30 hover:border-[#a6e3a1]/50 transition-all space-y-4 shadow-sm">
+        {/* EN-TÊTE DE LA SECTION */}
+        <div className="flex items-center justify-between pb-2 border-b border-[#313244]/60">
           <div className="flex items-center gap-2">
-            <div className={`w-6 h-6 rounded-lg flex items-center justify-center transition-colors ${
-              enableCrossfade ? 'bg-[#a6e3a1]/20 text-[#a6e3a1]' : 'bg-[#313244] text-[#a6adc8]'
-            }`}>
-              <Waves className="w-3.5 h-3.5" />
+            <div className="w-7 h-7 rounded-lg bg-[#a6e3a1]/20 text-[#a6e3a1] flex items-center justify-center">
+              <Repeat className="w-4 h-4" />
             </div>
             <div>
-              <div className="text-xs font-bold text-[#cdd6f4] flex items-center gap-2">
-                <span>Option Crossfade Automatique</span>
-                <span className={`text-[10px] px-1.5 py-0.5 rounded-md font-mono ${
-                  enableCrossfade 
-                    ? 'bg-[#a6e3a1]/20 text-[#a6e3a1] font-semibold' 
-                    : 'bg-[#313244] text-[#a6adc8]'
-                }`}>
-                  {enableCrossfade ? 'Actif' : 'Désactivé'}
-                </span>
-              </div>
-              <p className="text-[10.5px] text-[#a6adc8] leading-tight">
-                Transition fluide : fondu enchaîné à l'entrée et estompage progressif de la musique après la fin de la voix.
+              <h4 className="text-xs font-bold text-[#cdd6f4]">
+                Répétition Infinie (Loop) & Fondus Enchaînés
+              </h4>
+              <p className="text-[10px] text-[#a6adc8]">
+                Contrôle de la boucle continue du fond sonore et transitions douces entre les répétitions
               </p>
             </div>
+          </div>
+          <span className={`text-[10px] px-2 py-0.5 rounded-full font-mono font-bold ${
+            effectiveLoopEnabled 
+              ? 'bg-[#a6e3a1]/20 text-[#a6e3a1] border border-[#a6e3a1]/40' 
+              : 'bg-[#313244] text-[#a6adc8]'
+          }`}>
+            {effectiveLoopEnabled ? '🔁 Boucle Active' : '⏹️ Lecture Unique'}
+          </span>
+        </div>
+
+        {/* 1. COMMUTATEUR PRINCIPAL RÉPÉTITION INFINIE (LOOP) */}
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex-1">
+            <div className="text-xs font-bold text-[#cdd6f4] flex items-center gap-2">
+              <span>Répétition infinie (Loop) en lecture</span>
+              <span className={`text-[9.5px] px-1.5 py-0.2 rounded font-mono ${
+                effectiveLoopEnabled 
+                  ? 'bg-[#a6e3a1]/20 text-[#a6e3a1] font-semibold' 
+                  : 'bg-[#313244] text-[#a6adc8]'
+              }`}>
+                {effectiveLoopEnabled ? 'Actif' : 'Désactivé'}
+              </span>
+            </div>
+            <p className="text-[10.5px] text-[#a6adc8] leading-tight mt-0.5">
+              Rejoue le fond sonore en boucle continue pendant toute l'écoute. Si désactivé, la piste s'arrête à la fin de sa durée naturelle (One-shot).
+            </p>
           </div>
 
           <button
             type="button"
-            onClick={() => setEnableCrossfade(!enableCrossfade)}
+            onClick={() => handleToggleLoop(!effectiveLoopEnabled)}
             className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-              enableCrossfade ? 'bg-[#a6e3a1]' : 'bg-[#313244]'
+              effectiveLoopEnabled ? 'bg-[#a6e3a1]' : 'bg-[#313244]'
             }`}
-            title={enableCrossfade ? "Désactiver le Crossfade automatique" : "Activer le Crossfade automatique"}
+            title={effectiveLoopEnabled ? "Désactiver la répétition infinie (Passer en lecture unique)" : "Activer la répétition infinie (Loop)"}
           >
             <span
               className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-[#11111b] shadow-lg ring-0 transition duration-200 ease-in-out ${
-                enableCrossfade ? 'translate-x-5' : 'translate-x-0'
+                effectiveLoopEnabled ? 'translate-x-5' : 'translate-x-0'
               }`}
             />
           </button>
         </div>
 
-        {enableCrossfade && (
-          <div className="pt-2 border-t border-[#313244]/60 space-y-2 animate-fadeIn">
-            <div className="flex items-center justify-between text-[11px] text-[#a6adc8]">
-              <span className="font-medium flex items-center gap-1.5">
-                <span>Durée du fondu (Crossfade) :</span>
-              </span>
-              <span className="font-mono font-bold text-[#a6e3a1] bg-[#11111b] px-2 py-0.5 rounded border border-[#a6e3a1]/30">
-                {crossfadeDuration.toFixed(1)} s
-              </span>
+        {/* 2. OPTION FONDU ENCHAÎNÉ ENTRE LES BOUCLES (CROSSFADE PARAMÉTRABLE) - CONDITIONNÉE PAR LOOP ACTIF */}
+        {effectiveLoopEnabled && (
+          <div className="p-3 rounded-lg bg-[#11111b]/80 border border-[#313244] space-y-2.5 animate-fadeIn">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Waves className={`w-3.5 h-3.5 ${effectiveEnableLoopCrossfade ? 'text-[#89b4fa]' : 'text-[#6c7086]'}`} />
+                <div>
+                  <div className="text-xs font-bold text-[#cdd6f4] flex items-center gap-2">
+                    <span>Fondu enchaîné (Crossfade) entre les boucles</span>
+                    <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono ${
+                      effectiveEnableLoopCrossfade 
+                        ? 'bg-[#89b4fa]/20 text-[#89b4fa] font-semibold' 
+                        : 'bg-[#313244] text-[#a6adc8]'
+                    }`}>
+                      {effectiveEnableLoopCrossfade ? 'Actif' : 'Désactivé'}
+                    </span>
+                  </div>
+                  <p className="text-[10px] text-[#a6adc8]">
+                    Adoucit le raccord entre la fin et le début de chaque boucle pour supprimer les clics et ruptures sonores.
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => handleToggleLoopCrossfade(!effectiveEnableLoopCrossfade)}
+                className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                  effectiveEnableLoopCrossfade ? 'bg-[#89b4fa]' : 'bg-[#313244]'
+                }`}
+                title={effectiveEnableLoopCrossfade ? "Désactiver le fondu enchaîné entre les boucles" : "Activer le fondu enchaîné entre les boucles"}
+              >
+                <span
+                  className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-[#11111b] shadow-md ring-0 transition duration-200 ease-in-out ${
+                    effectiveEnableLoopCrossfade ? 'translate-x-4' : 'translate-x-0'
+                  }`}
+                />
+              </button>
             </div>
 
-            <input
-              type="range"
-              min={0.3}
-              max={4.0}
-              step={0.1}
-              value={crossfadeDuration}
-              onChange={(e) => setCrossfadeDuration(parseFloat(e.target.value))}
-              className="w-full accent-[#a6e3a1]"
-            />
+            {effectiveEnableLoopCrossfade && (
+              <div className="pt-2 border-t border-[#313244]/50 space-y-2">
+                <div className="flex items-center justify-between text-[11px] text-[#a6adc8]">
+                  <span className="font-medium">Durée du fondu entre boucles :</span>
+                  <span className="font-mono font-bold text-[#89b4fa] bg-[#181825] px-2 py-0.5 rounded border border-[#89b4fa]/30">
+                    {effectiveLoopCrossfadeDuration.toFixed(1)} s
+                  </span>
+                </div>
 
-            <div className="flex items-center justify-between text-[10px] text-[#a6adc8] pt-0.5">
-              <button
-                type="button"
-                onClick={() => setCrossfadeDuration(0.8)}
-                className={`px-2 py-0.5 rounded-md hover:bg-[#313244] transition-all cursor-pointer ${
-                  crossfadeDuration === 0.8 ? 'bg-[#a6e3a1]/20 text-[#a6e3a1] font-bold border border-[#a6e3a1]/40' : ''
-                }`}
-              >
-                ⚡ Rapide (0.8s)
-              </button>
-              <button
-                type="button"
-                onClick={() => setCrossfadeDuration(1.5)}
-                className={`px-2 py-0.5 rounded-md hover:bg-[#313244] transition-all cursor-pointer ${
-                  crossfadeDuration === 1.5 ? 'bg-[#a6e3a1]/20 text-[#a6e3a1] font-bold border border-[#a6e3a1]/40' : ''
-                }`}
-              >
-                🌊 Naturel (1.5s)
-              </button>
-              <button
-                type="button"
-                onClick={() => setCrossfadeDuration(2.5)}
-                className={`px-2 py-0.5 rounded-md hover:bg-[#313244] transition-all cursor-pointer ${
-                  crossfadeDuration === 2.5 ? 'bg-[#a6e3a1]/20 text-[#a6e3a1] font-bold border border-[#a6e3a1]/40' : ''
-                }`}
-              >
-                ✨ Progressif (2.5s)
-              </button>
-            </div>
+                <input
+                  type="range"
+                  min={0.3}
+                  max={4.0}
+                  step={0.1}
+                  value={effectiveLoopCrossfadeDuration}
+                  onChange={(e) => handleSetLoopCrossfadeDuration(parseFloat(e.target.value))}
+                  className="w-full accent-[#89b4fa]"
+                />
+
+                <div className="flex items-center justify-between text-[10px] text-[#a6adc8] pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => handleSetLoopCrossfadeDuration(0.8)}
+                    className={`px-2 py-0.5 rounded-md hover:bg-[#313244] transition-all cursor-pointer ${
+                      effectiveLoopCrossfadeDuration === 0.8 ? 'bg-[#89b4fa]/20 text-[#89b4fa] font-bold border border-[#89b4fa]/40' : ''
+                    }`}
+                  >
+                    ⚡ Rapide (0.8s)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSetLoopCrossfadeDuration(1.5)}
+                    className={`px-2 py-0.5 rounded-md hover:bg-[#313244] transition-all cursor-pointer ${
+                      effectiveLoopCrossfadeDuration === 1.5 ? 'bg-[#89b4fa]/20 text-[#89b4fa] font-bold border border-[#89b4fa]/40' : ''
+                    }`}
+                  >
+                    🌊 Naturel (1.5s)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSetLoopCrossfadeDuration(2.5)}
+                    className={`px-2 py-0.5 rounded-md hover:bg-[#313244] transition-all cursor-pointer ${
+                      effectiveLoopCrossfadeDuration === 2.5 ? 'bg-[#89b4fa]/20 text-[#89b4fa] font-bold border border-[#89b4fa]/40' : ''
+                    }`}
+                  >
+                    ✨ Progressif (2.5s)
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
+
+        {/* 3. OPTION CROSSFADE VOIX / MUSIQUE (ESTOMPAGE OUTRO FIN DE VOIX) */}
+        <div className="pt-2 border-t border-[#313244]/60 space-y-2">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <div className={`w-5 h-5 rounded-md flex items-center justify-center transition-colors ${
+                enableCrossfade ? 'bg-[#cba6f7]/20 text-[#cba6f7]' : 'bg-[#313244] text-[#a6adc8]'
+              }`}>
+                <Waves className="w-3 h-3" />
+              </div>
+              <div>
+                <div className="text-xs font-bold text-[#cdd6f4] flex items-center gap-2">
+                  <span>Fondu Voix / Fond (Entrée & Sortie Mix)</span>
+                  <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono ${
+                    enableCrossfade 
+                      ? 'bg-[#cba6f7]/20 text-[#cba6f7] font-semibold' 
+                      : 'bg-[#313244] text-[#a6adc8]'
+                  }`}>
+                    {enableCrossfade ? 'Actif' : 'Désactivé'}
+                  </span>
+                </div>
+                <p className="text-[10px] text-[#a6adc8]">
+                  Estompe progressivement la musique après l'arrêt de la voix lors du mixage.
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setEnableCrossfade(!enableCrossfade)}
+              className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                enableCrossfade ? 'bg-[#cba6f7]' : 'bg-[#313244]'
+              }`}
+              title={enableCrossfade ? "Désactiver le fondu de fin voix" : "Activer le fondu de fin voix"}
+            >
+              <span
+                className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-[#11111b] shadow-md ring-0 transition duration-200 ease-in-out ${
+                  enableCrossfade ? 'translate-x-4' : 'translate-x-0'
+                }`}
+              />
+            </button>
+          </div>
+
+          {enableCrossfade && (
+            <div className="p-2.5 rounded-lg bg-[#11111b]/80 border border-[#313244] space-y-1.5 animate-fadeIn">
+              <div className="flex items-center justify-between text-[11px] text-[#a6adc8]">
+                <span className="font-medium">Durée de l'estompage final :</span>
+                <span className="font-mono font-bold text-[#cba6f7] bg-[#181825] px-2 py-0.5 rounded border border-[#cba6f7]/30">
+                  {crossfadeDuration.toFixed(1)} s
+                </span>
+              </div>
+
+              <input
+                type="range"
+                min={0.3}
+                max={4.0}
+                step={0.1}
+                value={crossfadeDuration}
+                onChange={(e) => setCrossfadeDuration(parseFloat(e.target.value))}
+                className="w-full accent-[#cba6f7]"
+              />
+
+              <div className="flex items-center justify-between text-[10px] text-[#a6adc8] pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setCrossfadeDuration(0.8)}
+                  className={`px-2 py-0.5 rounded-md hover:bg-[#313244] transition-all cursor-pointer ${
+                    crossfadeDuration === 0.8 ? 'bg-[#cba6f7]/20 text-[#cba6f7] font-bold border border-[#cba6f7]/40' : ''
+                  }`}
+                >
+                  ⚡ 0.8s
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCrossfadeDuration(1.5)}
+                  className={`px-2 py-0.5 rounded-md hover:bg-[#313244] transition-all cursor-pointer ${
+                    crossfadeDuration === 1.5 ? 'bg-[#cba6f7]/20 text-[#cba6f7] font-bold border border-[#cba6f7]/40' : ''
+                  }`}
+                >
+                  🌊 1.5s
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCrossfadeDuration(2.5)}
+                  className={`px-2 py-0.5 rounded-md hover:bg-[#313244] transition-all cursor-pointer ${
+                    crossfadeDuration === 2.5 ? 'bg-[#cba6f7]/20 text-[#cba6f7] font-bold border border-[#cba6f7]/40' : ''
+                  }`}
+                >
+                  ✨ 2.5s
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* ANALYSEUR DE SPECTRE FRÉQUENTIEL EN TEMPS RÉEL */}

@@ -29,6 +29,7 @@ import {
 } from '../utils/customVoiceStorage';
 import { SlamPoetryEditor } from './SlamPoetryEditor';
 import { LiteraryExpertAssistant } from './LiteraryExpertAssistant';
+import { TextToneBadge } from './TextToneBadge';
 
 interface VoiceOption {
   id: string;
@@ -269,6 +270,7 @@ export const VocalSingleMinimalView: React.FC<VocalSingleMinimalViewProps> = ({
                 <BookOpen className="w-3 h-3" />
                 <span>Assistant Poète Expert</span>
               </button>
+              <TextToneBadge text={text} />
             </div>
 
             <div className="flex items-center gap-3 text-xs text-[#a6adc8]">
@@ -334,8 +336,30 @@ export const VocalSingleMinimalView: React.FC<VocalSingleMinimalViewProps> = ({
               rows={7}
               accentColor="blue"
               label="Éditeur Slam & Cadence"
+              showToneBadge={false}
               onOpenLiteraryAssistant={() => setShowLiteraryExpert((prev) => !prev)}
               onNotify={(msg, type) => showToast(msg, type)}
+              isAudioPlaying={isAudioPlaying}
+              audioElementRef={audioRef}
+              playbackDurationSec={audioDuration}
+              hasGeneratedAudio={Boolean(currentAudioUrl)}
+              onToggleAudioPlay={() => {
+                if (audioRef.current) {
+                  if (isAudioPlaying) {
+                    audioRef.current.pause();
+                  } else {
+                    audioRef.current.play().catch(() => {});
+                  }
+                }
+              }}
+              onSeekAudioSec={(sec) => {
+                if (audioRef.current) {
+                  audioRef.current.currentTime = sec;
+                }
+              }}
+              onGenerateVoice={onGenerate}
+              isGeneratingVoice={isGenerating}
+              selectedVoiceLabel={voiceName}
             />
           ) : (
             <textarea

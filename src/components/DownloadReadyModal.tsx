@@ -11,6 +11,7 @@ import {
   Film,
   FileText,
   FolderDown,
+  Image as ImageIcon,
   Music,
   RefreshCw,
   Share2,
@@ -22,6 +23,7 @@ import {
   VOXART_DOWNLOAD_READY_EVENT,
   getAndroidBlobDownloader,
   isAndroidApkEnvironment,
+  prepareDownloadRelayUrl,
   sanitizeNativeMimeType,
   saveBlobViaAndroidBridge,
 } from '../utils/audioExport';
@@ -41,6 +43,8 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
   const [payload, setPayload] = useState<DownloadReadyPayload | null>(null);
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [dataUrl, setDataUrl] = useState<string | null>(null);
+  const [resolvedHttpPath, setResolvedHttpPath] = useState<string | null>(null);
+  const [isPreparingRelay, setIsPreparingRelay] = useState(false);
   const [shareBusy, setShareBusy] = useState(false);
   const [apkSaveBusy, setApkSaveBusy] = useState(false);
   const [apkSavedName, setApkSavedName] = useState<string | null>(null);
@@ -67,16 +71,32 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
     if (!payload) {
       setBlobUrl(null);
       setDataUrl(null);
+      setResolvedHttpPath(null);
+      setIsPreparingRelay(false);
       return;
     }
 
     const nextBlobUrl = URL.createObjectURL(payload.blob);
     setBlobUrl(nextBlobUrl);
     setDataUrl(null);
+    setResolvedHttpPath(payload.httpUrl || null);
 
     let cancelled = false;
-    // Generate local base64 data: URI for non-bridge WebViews / iOS Safari up to 24 MB
-    if (!hasAndroidBridge && payload.blob.size > 0 && payload.blob.size <= 24 * 1024 * 1024) {
+    if (!hasAndroidBridge && !payload.httpUrl && payload.blob.size > 0 && payload.blob.size <= 35 * 1024 * 1024) {
+      setIsPreparingRelay(true);
+      void prepareDownloadRelayUrl(payload.blob, payload.filename, payload.mimeType)
+        .then((url) => {
+          if (!cancelled && url) setResolvedHttpPath(url);
+        })
+        .finally(() => {
+          if (!cancelled) setIsPreparingRelay(false);
+        });
+    } else {
+      setIsPreparingRelay(false);
+    }
+
+    // Generate local base64 data: URI only as offline fallback for iOS Safari / non-relay environments
+    if (!hasAndroidBridge && payload.blob.size > 0 && payload.blob.size <= 16 * 1024 * 1024) {
       const reader = new FileReader();
       reader.onload = () => {
         if (!cancelled && typeof reader.result === 'string') {
@@ -128,6 +148,12 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
 
   const lower = payload.filename.toLowerCase();
   const isVideo = lower.endsWith('.mp4') || payload.mimeType.startsWith('video/');
+  const isImage =
+    lower.endsWith('.png') ||
+    lower.endsWith('.jpg') ||
+    lower.endsWith('.jpeg') ||
+    lower.endsWith('.webp') ||
+    payload.mimeType.startsWith('image/');
   const isAudio =
     lower.endsWith('.wav') ||
     lower.endsWith('.mp3') ||
@@ -144,12 +170,15 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
       const saved = await saveBlobViaAndroidBridge(
         payload.blob,
         payload.filename,
-        cleanNativeMime
+        cleanNativeMime,
+        { saveTarget: isImage ? 'gallery' : 'downloads' }
       );
       if (saved) {
         setApkSavedName(payload.filename);
         onToast?.(
-          `Enregistré dans Téléchargements/VoxArt/${payload.filename} !`,
+          isImage
+            ? `Photo enregistrée dans la Galerie (Pictures/VoxArt/${payload.filename}) !`
+            : `Enregistré dans Téléchargements/VoxArt/${payload.filename} !`,
           'success'
         );
       } else {
@@ -230,12 +259,13 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
     }
   };
 
+  const activeRelayPath = resolvedHttpPath || payload.httpUrl || null;
   const fullHttpUrl =
-    payload.httpUrl && typeof window !== 'undefined'
-      ? new URL(payload.httpUrl, window.location.origin).toString()
+    activeRelayPath && typeof window !== 'undefined'
+      ? new URL(activeRelayPath, window.location.origin).toString()
       : null;
 
-  const localHref: string = isWebView ? dataUrl || blobUrl : blobUrl || dataUrl || '';
+  const localHref: string = fullHttpUrl || (isWebView ? dataUrl || blobUrl : blobUrl || dataUrl || '');
 
   return (
     <div className="fixed inset-0 z-[120] bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 animate-fadeIn">
@@ -246,6 +276,8 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
             <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center shrink-0 text-emerald-400">
               {isVideo ? (
                 <Film className="w-5 h-5" />
+              ) : isImage ? (
+                <ImageIcon className="w-5 h-5" />
               ) : isAudio ? (
                 <Music className="w-5 h-5" />
               ) : (
@@ -281,6 +313,11 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
             <video src={blobUrl} controls playsInline className="w-full max-h-52 object-contain" />
           </div>
         )}
+        {isImage && (
+          <div className="rounded-xl overflow-hidden bg-black border border-[#313244] max-h-52 flex items-center justify-center">
+            <img src={blobUrl} alt={payload.filename} className="w-full max-h-52 object-contain" />
+          </div>
+        )}
         {isAudio && (
           <div className="p-2.5 rounded-xl bg-[#11111b] border border-[#313244]">
             <audio src={blobUrl} controls className="w-full h-9" />
@@ -291,7 +328,9 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
           <div className="px-3 py-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-xs text-emerald-200 flex items-center gap-2 font-semibold">
             <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
             <span className="truncate">
-              Enregistré : Téléchargements / VoxArt / {apkSavedName}
+              {isImage
+                ? `Enregistré dans la Galerie : Pictures / VoxArt / ${apkSavedName}`
+                : `Enregistré : Téléchargements / VoxArt / ${apkSavedName}`}
             </span>
           </div>
         )}
@@ -313,7 +352,11 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
               ) : (
                 <>
                   <Smartphone className="w-4 h-4 shrink-0" />
-                  <span>Enregistrer dans Téléchargements/VoxArt (.{extLabel.toLowerCase()})</span>
+                  <span>
+                    {isImage
+                      ? `Enregistrer dans la Galerie (Pictures/VoxArt)`
+                      : `Enregistrer dans Téléchargements/VoxArt (.${extLabel.toLowerCase()})`}
+                  </span>
                 </>
               )}
             </button>
@@ -328,9 +371,11 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
             >
               <Share2 className="w-4 h-4 shrink-0" />
               <span className="text-left leading-tight">
-                {hasAndroidBridge
-                  ? 'Partager / Ouvrir (InShot, CapCut, WhatsApp)'
-                  : 'Enregistrer sur Téléphone / Ouvrir (Fichiers, InShot, CapCut)'}
+                {isImage
+                  ? 'Enregistrer dans la Galerie / Partager (Photos)'
+                  : hasAndroidBridge
+                    ? 'Partager / Ouvrir (InShot, CapCut, WhatsApp)'
+                    : 'Enregistrer sur Téléphone / Ouvrir (Fichiers, InShot, CapCut)'}
               </span>
             </button>
           )}
@@ -346,47 +391,50 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
             </button>
           )}
 
-          {/* For standard browsers/PWAs without AndroidBridge, expose direct local anchor */}
+          {/* Primary HTTPS DownloadManager anchor for Android APK / Mobile WebViews without bridge */}
           {!hasAndroidBridge && (
-            <a
-              href={localHref}
-              download={payload.filename}
-              onClick={() => {
-                onToast?.(`Enregistrement local de "${payload.filename}" lancé !`, 'success');
-              }}
-              className="w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-[#89b4fa] hover:bg-[#b4befe] text-[#11111b] font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-md"
-            >
-              <Download className="w-4 h-4 shrink-0" />
-              <span>Télécharger le fichier (.{extLabel.toLowerCase()})</span>
-            </a>
+            fullHttpUrl ? (
+              <a
+                href={fullHttpUrl}
+                download={payload.filename}
+                onClick={() => {
+                  onToast?.(`Téléchargement de "${payload.filename}" lancé !`, 'success');
+                }}
+                className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-400 hover:brightness-105 text-[#11111b] font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg"
+              >
+                <Download className="w-4 h-4 shrink-0" />
+                <span>Télécharger le fichier (.{extLabel.toLowerCase()})</span>
+              </a>
+            ) : isPreparingRelay ? (
+              <div className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-[#313244] text-[#cdd6f4] font-bold text-xs flex items-center justify-center gap-2">
+                <RefreshCw className="w-4 h-4 animate-spin text-[#89b4fa]" />
+                <span>Préparation du téléchargement (.{extLabel.toLowerCase()})...</span>
+              </div>
+            ) : (
+              <a
+                href={localHref}
+                download={payload.filename}
+                onClick={() => {
+                  onToast?.(`Enregistrement local de "${payload.filename}" lancé !`, 'success');
+                }}
+                className="w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-[#89b4fa] hover:bg-[#b4befe] text-[#11111b] font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-md"
+              >
+                <Download className="w-4 h-4 shrink-0" />
+                <span>Télécharger le fichier (.{extLabel.toLowerCase()})</span>
+              </a>
+            )
           )}
 
-          {/* Optional Data URI button when not already primary and outside APK bridge */}
-          {!hasAndroidBridge && dataUrl && localHref !== dataUrl && (
-            <a
-              href={dataUrl}
-              download={payload.filename}
-              onClick={() => {
-                onToast?.(`Export direct "${payload.filename}" lancé !`, 'info');
-              }}
-              className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-[#11111b] hover:bg-[#313244] text-emerald-300 border border-emerald-500/40 font-bold text-xs flex items-center justify-center gap-2"
-            >
-              <Smartphone className="w-3.5 h-3.5 shrink-0" />
-              <span>Mode WebView hors-ligne (.{extLabel.toLowerCase()})</span>
-            </a>
-          )}
-
-          {/* Secondary server HTTP link for Chrome mobile (hidden when APK bridge already handles native storage cleanly) */}
+          {/* External Browser / Chrome fallback for WebViews that ignore DownloadListener */}
           {!hasAndroidBridge && fullHttpUrl && (
             <a
               href={fullHttpUrl}
-              download={payload.filename}
               target="_blank"
               rel="noopener noreferrer"
-              className="w-full min-h-[40px] px-4 py-2 rounded-xl bg-[#11111b] hover:bg-[#313244] text-[#a6adc8] hover:text-[#cdd6f4] border border-[#313244] font-semibold text-xs flex items-center justify-center gap-1.5"
+              className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-[#11111b] hover:bg-[#313244] text-[#89b4fa] border border-[#89b4fa]/40 font-bold text-xs flex items-center justify-center gap-1.5"
             >
               <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-              <span>Télécharger via Chrome / Navigateur</span>
+              <span>Ouvrir dans Chrome / Navigateur (.{extLabel.toLowerCase()})</span>
             </a>
           )}
         </div>
@@ -394,7 +442,9 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
         <p className="text-[10px] text-[#a6adc8] text-center leading-relaxed">
           {hasAndroidBridge
             ? `Enregistrement natif APK : le fichier .${extLabel.toLowerCase()} complet est sauvegardé directement dans Téléchargements/VoxArt (compatible lecteur audio/vidéo, CapCut & InShot, sans aucun .bin).`
-            : `Si votre navigateur crée un fichier .bin, utilisez « Enregistrer sur Téléphone / Ouvrir » : le vrai fichier .${extLabel.toLowerCase()} est encodé localement sans coupure.`}
+            : fullHttpUrl
+              ? `Lien direct serveur prêt (.${extLabel.toLowerCase()}) : évite les fichiers .bin dans l'APK. Si l'APK ouvre le lecteur au lieu de sauver, touchez « Ouvrir dans Chrome / Navigateur ».`
+              : `Utilisez « Enregistrer sur Téléphone / Ouvrir » pour exporter un fichier .${extLabel.toLowerCase()} complet et lisible.`}
         </p>
       </div>
     </div>

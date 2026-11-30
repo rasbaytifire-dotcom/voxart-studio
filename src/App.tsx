@@ -8,7 +8,7 @@ import {
   Mic, Play, Pause, Download, Trash2, Sparkles, Volume2, 
   BookOpen, Users, Clock, Settings2, Sliders, Check, RefreshCw, 
   Music, Radio, Headphones, FileText, Bookmark, Info, ArrowRight, ArrowLeft, Settings, Scissors, AlertTriangle, Cpu, Timer, Package, Share2, Upload, Edit3, Folder, Copy,
-  Layers, ListOrdered, PlayCircle, PauseCircle, Square, Plus, FileUp, AlertCircle, CheckCircle2, X, Disc, Save, Bot, Waves, Film, Search, Smartphone, Feather, Bell
+  Layers, ListOrdered, PlayCircle, PauseCircle, Square, Plus, FileUp, AlertCircle, CheckCircle2, X, Disc, Save, Bot, Waves, Film, Search, Smartphone, Feather, Bell, Image as ImageIcon, Maximize2, Minimize2, Tag, Repeat, Repeat1
 } from 'lucide-react';
 import JSZip from 'jszip';
 import { OfflineIndicator } from './components/OfflineIndicator';
@@ -16,7 +16,19 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { useHashRouter } from './hooks/useHashRouter';
 import { AppRouteId, InterfaceMode, ROUTE_TITLES } from './types/navigation';
 import { HomeHubView } from './components/HomeHubView';
-import { LibraryHubView } from './components/LibraryHubView';
+import { LibraryHubView, MediaCategoryTab } from './components/LibraryHubView';
+import {
+  LibraryAudioItem,
+  LibraryImageItem,
+  LibraryProjectData,
+  LibraryTextItem,
+  LibraryVideoItem,
+  MEDIA_SUBCATEGORY_LIST,
+  MediaSubCategory,
+  getSubCategoryMeta,
+  inferMediaSubCategory,
+} from './types/media';
+import { ResolvedImage, ResolvedVideo } from './components/ResolvedMedia';
 import { AboutPage, AboutSubRouteId } from './components/AboutPage';
 import { VocalSingleMinimalView } from './components/VocalSingleMinimalView';
 import { CustomVoiceStudio } from './components/CustomVoiceStudio';
@@ -58,12 +70,26 @@ import {
   getCleanAudioFilename,
   getLibraryExportFormatPreference,
   readSourceUrlToArrayBuffer,
+  saveImageToPhoneGallery,
   transcodeAudioBlobToMp3,
   triggerSafeDownload,
   triggerUrlSourceDownload,
 } from './utils/audioExport';
+import {
+  getAuthorBioForId3,
+  getDefaultAuthorBioForId3,
+  getIncludeRichProjectId3Preference,
+  setAuthorBioForId3,
+  setIncludeRichProjectId3Preference,
+} from './utils/audioMetadata';
 import { createBroadcastEQChain } from './utils/audioDuckingEngine';
-import { saveAudioBlob, saveProjectOffline, getAllProjectsOffline } from './utils/indexedDBStorage';
+import {
+  createImageThumbnailDataUrl,
+  getAllProjectsOffline,
+  offloadHeavyMediaDataUrl,
+  saveAudioBlob,
+  saveProjectOffline,
+} from './utils/indexedDBStorage';
 import type { BackingTrackInfo } from './components/BackgroundMusicStudio';
 
 import { AfricanRhythmStudio } from './components/AfricanRhythmStudio';
@@ -74,6 +100,7 @@ import { TranscriptionStudio, ProjectStudioLaunchContext } from './components/Tr
 import { SlamPoetryStudio } from './components/SlamPoetryStudio';
 import { SlamPoetryEditor } from './components/SlamPoetryEditor';
 import { LiteraryExpertAssistant } from './components/LiteraryExpertAssistant';
+import { TextToneBadge } from './components/TextToneBadge';
 import { 
   TRADITIONAL_RHYTHM_PRESETS, 
   DEFAULT_SOUNDSCAPES, 
@@ -117,6 +144,9 @@ interface SynthesisPresetConfig {
   backingVolume: number;
   enableCrossfade?: boolean;
   crossfadeDuration?: number;
+  backingLoopEnabled?: boolean;
+  loopCrossfadeDuration?: number;
+  enableLoopCrossfade?: boolean;
   model: string;
   defaultBackingTrackId?: string;
   savedAt?: string;
@@ -131,33 +161,11 @@ const getStoredDefaultPreset = (): SynthesisPresetConfig | null => {
   }
 };
 
-interface SavedAudioItem {
-  id: number;
-  name: string;
-  data: string;
-}
-
-interface SavedTextItem {
-  id: number;
-  name: string;
-  content: string;
-}
-
-interface SavedVideoItem {
-  id: number;
-  name: string;
-  data: string;
-}
-
-interface ProjectData {
-  audios: SavedAudioItem[];
-  texts: SavedTextItem[];
-  videos?: SavedVideoItem[];
-  category?: string;
-  folderPath?: string;
-  createdAt?: string;
-  updatedAt?: string;
-}
+type SavedAudioItem = LibraryAudioItem;
+type SavedTextItem = LibraryTextItem;
+type SavedVideoItem = LibraryVideoItem;
+type SavedImageItem = LibraryImageItem;
+type ProjectData = LibraryProjectData;
 
 interface BatchQueueItem {
   id: string;
@@ -274,6 +282,34 @@ export default function App() {
   };
   const [soundNotificationsEnabled, setSoundNotificationsEnabledState] = useState<boolean>(() => isSoundNotificationsEnabled());
   const [soundNotificationTone, setSoundNotificationToneState] = useState<SoundNotificationTone>(() => getSoundNotificationTone());
+
+  const [includeRichId3Setting, setIncludeRichId3Setting] = useState<boolean>(() =>
+    getIncludeRichProjectId3Preference()
+  );
+  const [authorBioDraft, setAuthorBioDraft] = useState<string>(() => getAuthorBioForId3());
+
+  const handleToggleRichId3Setting = (enabled: boolean) => {
+    setIncludeRichId3Setting(enabled);
+    setIncludeRichProjectId3Preference(enabled);
+    showToast(
+      enabled
+        ? "Métadonnées ID3 enrichies activées (Biographie auteur, Date de création, Catégorie)."
+        : "Métadonnées ID3 standard activées.",
+      "info"
+    );
+  };
+
+  const handleSaveAuthorBio = () => {
+    setAuthorBioForId3(authorBioDraft);
+    showToast("Biographie auteur enregistrée pour les tags ID3 !", "success");
+  };
+
+  const handleResetAuthorBio = () => {
+    const def = getDefaultAuthorBioForId3();
+    setAuthorBioDraft(def);
+    setAuthorBioForId3(def);
+    showToast("Biographie auteur réinitialisée par défaut.", "info");
+  };
 
   useEffect(() => initSoundNotifications(), []);
 
@@ -447,7 +483,47 @@ export default function App() {
   const [newProjectName, setNewProjectName] = useState('');
   const [libNewProjectName, setLibNewProjectName] = useState('');
   const [classicLibSearch, setClassicLibSearch] = useState('');
-  const [classicLibCategory, setClassicLibCategory] = useState<'all' | 'audios' | 'texts' | 'videos'>('all');
+  const [classicSubCategory, setClassicSubCategory] = useState<'all' | MediaSubCategory>('all');
+  const [defaultLibraryFilter, setDefaultLibraryFilter] = useState<MediaCategoryTab>(() => {
+    try {
+      const saved = localStorage.getItem('voxart_library_default_filter');
+      return saved === 'audios' || saved === 'texts' || saved === 'videos' || saved === 'images' ? saved : 'all';
+    } catch {
+      return 'all';
+    }
+  });
+  const [classicLibCategory, setClassicLibCategory] = useState<MediaCategoryTab>(() => {
+    try {
+      const saved = localStorage.getItem('voxart_library_default_filter');
+      return saved === 'audios' || saved === 'texts' || saved === 'videos' || saved === 'images' ? saved : 'all';
+    } catch {
+      return 'all';
+    }
+  });
+  const handleChangeDefaultLibraryFilter = (next: MediaCategoryTab, notify = false) => {
+    setDefaultLibraryFilter(next);
+    setClassicLibCategory(next);
+    if (next !== 'all') {
+      setClassicSubCategory((prev) =>
+        prev !== 'all' && getSubCategoryMeta(prev).macroType !== next ? 'all' : prev
+      );
+    }
+    try {
+      localStorage.setItem('voxart_library_default_filter', next);
+    } catch {
+      // ignore storage errors
+    }
+    if (notify) {
+      const labels: Record<MediaCategoryTab, string> = {
+        all: 'Tous les types (Audio, Script, Photo, Vidéo)',
+        audios: 'Audio',
+        texts: 'Script',
+        images: 'Photo / Illustration',
+        videos: 'Vidéo',
+      };
+      showToast(`Filtre bibliothèque réglé sur : ${labels[next]}`, 'info');
+    }
+  };
   const [classicExportTarget, setClassicExportTarget] = useState<LibraryExportDialogTarget | null>(null);
 
   // Initialisation et proposition clé API si non encore configurée
@@ -525,6 +601,63 @@ export default function App() {
     const d = initialPresetRef.current?.crossfadeDuration;
     return typeof d === 'number' ? Math.max(0.3, Math.min(4.0, d)) : 1.5;
   });
+  const [backingLoopEnabled, setBackingLoopEnabled] = useState<boolean>(() => {
+    const v = initialPresetRef.current?.backingLoopEnabled;
+    if (typeof v === 'boolean') return v;
+    try {
+      return localStorage.getItem('voxart_backing_loop_enabled') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const [enableLoopCrossfade, setEnableLoopCrossfade] = useState<boolean>(() => {
+    const v = initialPresetRef.current?.enableLoopCrossfade;
+    if (typeof v === 'boolean') return v;
+    try {
+      return localStorage.getItem('voxart_enable_loop_crossfade') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const [loopCrossfadeDuration, setLoopCrossfadeDuration] = useState<number>(() => {
+    const d = initialPresetRef.current?.loopCrossfadeDuration;
+    if (typeof d === 'number') return Math.max(0.3, Math.min(4.0, d));
+    try {
+      const raw = localStorage.getItem('voxart_loop_crossfade_duration');
+      return raw ? Math.max(0.3, Math.min(4.0, JSON.parse(raw))) : 1.5;
+    } catch {
+      return 1.5;
+    }
+  });
+
+  const handleToggleBackingLoop = (enabled: boolean) => {
+    setBackingLoopEnabled(enabled);
+    try {
+      localStorage.setItem('voxart_backing_loop_enabled', JSON.stringify(enabled));
+    } catch {}
+    showToast(
+      enabled
+        ? "🔁 Répétition infinie (Loop) activée pour le fond sonore."
+        : "⏹️ Répétition infinie désactivée : lecture unique (One-shot).",
+      "info"
+    );
+  };
+
+  const handleToggleLoopCrossfade = (enabled: boolean) => {
+    setEnableLoopCrossfade(enabled);
+    try {
+      localStorage.setItem('voxart_enable_loop_crossfade', JSON.stringify(enabled));
+    } catch {}
+  };
+
+  const handleSetLoopCrossfadeDuration = (duration: number) => {
+    const clamped = Math.max(0.3, Math.min(5.0, duration));
+    setLoopCrossfadeDuration(clamped);
+    try {
+      localStorage.setItem('voxart_loop_crossfade_duration', JSON.stringify(clamped));
+    } catch {}
+  };
+
   const [isMixingFinal, setIsMixingFinal] = useState<boolean>(false);
 
   // Save current synthesis settings as user default preset for future app launches
@@ -546,6 +679,9 @@ export default function App() {
       backingVolume,
       enableCrossfade,
       crossfadeDuration,
+      backingLoopEnabled,
+      loopCrossfadeDuration,
+      enableLoopCrossfade,
       model,
       defaultBackingTrackId: activeBackingTrack ? activeBackingTrack.title : undefined,
       savedAt: timeStr
@@ -829,17 +965,73 @@ export default function App() {
     reader.onload = () => {
       const base64 = reader.result as string;
       const updated = { ...library };
+      if (!updated[proj]) {
+        updated[proj] = { audios: [], texts: [], videos: [], images: [] };
+      }
       if (!updated[proj].videos) updated[proj].videos = [];
       updated[proj].videos.push({
         id: Date.now(),
         name: file.name.replace(/\.[^/.]+$/, ""),
-        data: base64
+        data: base64,
+        subCategory: 'video',
+        createdAt: new Date().toISOString(),
       });
-      saveLibraryToStorage(updated);
+      void saveLibraryToStorage(updated);
       showToast(`Vidéo "${file.name}" importée dans le projet "${proj}" !`, "success");
     };
     reader.readAsDataURL(file);
     e.target.value = '';
+  };
+
+  const handleImageUpload = (proj: string, e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const base64 = String(reader.result || '');
+      const cleanName = file.name.replace(/\.[^/.]+$/, "") || 'Photo_VoxArt';
+      const thumbnail = await createImageThumbnailDataUrl(base64, 360);
+      const storedUri = await offloadHeavyMediaDataUrl(
+        base64,
+        `img_${Date.now()}_${cleanName.replace(/[^a-zA-Z0-9_-]/g, '_')}`
+      );
+      const updated = { ...library };
+      if (!updated[proj]) {
+        updated[proj] = { audios: [], texts: [], videos: [], images: [] };
+      }
+      if (!updated[proj].images) updated[proj].images = [];
+      updated[proj].images.push({
+        id: Date.now(),
+        name: cleanName,
+        data: storedUri,
+        thumbnail: thumbnail || undefined,
+        subCategory: 'photo',
+        createdAt: new Date().toISOString(),
+      });
+      void saveLibraryToStorage(updated);
+      showToast(`Photo "${cleanName}" enregistrée dans le projet "${proj}" !`, "success");
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
+
+  const handleSaveImageToGallery = async (
+    dataUrl: string,
+    filename: string,
+    projectName?: string
+  ) => {
+    try {
+      const target = await saveImageToPhoneGallery(dataUrl, filename, projectName);
+      if (target === 'apk_gallery') {
+        showToast(`Photo « ${filename} » enregistrée dans la Galerie (Pictures/VoxArt) !`, 'success');
+      } else if (target === 'modal') {
+        showToast(`Photo « ${filename} » prête pour la Galerie / Photos !`, 'success');
+      } else {
+        showToast(`Photo « ${filename} » téléchargée sur l'appareil !`, 'success');
+      }
+    } catch {
+      showToast("Impossible d'enregistrer cette photo dans la Galerie.", 'error');
+    }
   };
 
   const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1106,6 +1298,90 @@ export default function App() {
       }
     };
   }, []);
+
+  // Mode Plein Écran (Web Fullscreen API + Repli Immersif iFrame/iOS + Pont Natif Android APK)
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+  const [isImmersiveExpanded, setIsImmersiveExpanded] = useState(false);
+  const isFullscreen = isNativeFullscreen || isImmersiveExpanded;
+
+  useEffect(() => {
+    const syncNativeFs = () => {
+      const doc = document as Document & {
+        webkitFullscreenElement?: Element | null;
+      };
+      const activeNative = Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+      setIsNativeFullscreen(activeNative);
+      if (!activeNative) {
+        setIsImmersiveExpanded(false);
+      }
+    };
+
+    const handleEscKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape' && isImmersiveExpanded && !isNativeFullscreen) {
+        setIsImmersiveExpanded(false);
+        const androidBridge = (window as unknown as {
+          AndroidBlobDownloader?: { setFullscreenMode?: (enabled: boolean) => boolean };
+        }).AndroidBlobDownloader;
+        androidBridge?.setFullscreenMode?.(false);
+      }
+    };
+
+    document.addEventListener('fullscreenchange', syncNativeFs);
+    document.addEventListener('webkitfullscreenchange', syncNativeFs);
+    window.addEventListener('keydown', handleEscKey);
+    return () => {
+      document.removeEventListener('fullscreenchange', syncNativeFs);
+      document.removeEventListener('webkitfullscreenchange', syncNativeFs);
+      window.removeEventListener('keydown', handleEscKey);
+    };
+  }, [isImmersiveExpanded, isNativeFullscreen]);
+
+  const toggleFullscreen = useCallback(async () => {
+    const next = !isFullscreen;
+    const androidBridge = (window as unknown as {
+      AndroidBlobDownloader?: { setFullscreenMode?: (enabled: boolean) => boolean };
+    }).AndroidBlobDownloader;
+
+    if (androidBridge?.setFullscreenMode) {
+      try {
+        androidBridge.setFullscreenMode(next);
+      } catch {
+        // Ignore bridge invocation error
+      }
+    }
+
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    const rootEl = document.documentElement as HTMLElement & {
+      webkitRequestFullscreen?: () => Promise<void> | void;
+    };
+
+    if (next) {
+      setIsImmersiveExpanded(true);
+      try {
+        if (rootEl.requestFullscreen) {
+          await rootEl.requestFullscreen();
+        } else if (rootEl.webkitRequestFullscreen) {
+          await rootEl.webkitRequestFullscreen();
+        }
+      } catch {
+        // Si l'iframe ou iOS Safari bloque l'API Fullscreen native, le mode immersif CSS reste actif
+      }
+    } else {
+      setIsImmersiveExpanded(false);
+      try {
+        if (doc.fullscreenElement && doc.exitFullscreen) {
+          await doc.exitFullscreen();
+        } else if (doc.webkitFullscreenElement && doc.webkitExitFullscreen) {
+          await doc.webkitExitFullscreen();
+        }
+      } catch {
+        // Ignore exitFullscreen error
+      }
+    }
+  }, [isFullscreen]);
 
   const handleRouteIncomingDestination = async (dest: IncomingDestination) => {
     setIncomingPayload(null);
@@ -1572,6 +1848,9 @@ export default function App() {
                   const localVideoById = new Map(
                     (localProj.videos || []).map((v) => [v.id, v])
                   );
+                  const localImageById = new Map(
+                    (localProj.images || []).map((img) => [img.id, img])
+                  );
                   merged[projName] = {
                     ...cloudProj,
                     audios: (cloudProj.audios || []).map((a) => {
@@ -1587,6 +1866,13 @@ export default function App() {
                         return localMatch;
                       }
                       return v;
+                    }),
+                    images: (cloudProj.images || []).map((img) => {
+                      const localMatch = localImageById.get(img.id);
+                      if ((!img.data || img.data === '__LOCAL_ONLY__') && localMatch?.data) {
+                        return localMatch;
+                      }
+                      return img;
                     }),
                   };
                 });
@@ -1628,14 +1914,67 @@ export default function App() {
     showToast("File d'attente automatique interrompue.", "info");
   };
 
+  const offloadLibraryHeavyBlobs = async (
+    lib: Record<string, ProjectData>
+  ): Promise<Record<string, ProjectData>> => {
+    const nextLib: Record<string, ProjectData> = {};
+    for (const [projName, proj] of Object.entries(lib)) {
+      const safeAudios: SavedAudioItem[] = [];
+      for (const a of proj.audios || []) {
+        if (a.data && a.data.startsWith('data:')) {
+          const uri = await offloadHeavyMediaDataUrl(a.data, `aud_${a.id}`);
+          safeAudios.push(uri === a.data ? a : { ...a, data: uri });
+        } else {
+          safeAudios.push(a);
+        }
+      }
+
+      const safeVideos: SavedVideoItem[] = [];
+      for (const v of proj.videos || []) {
+        if (v.data && v.data.startsWith('data:')) {
+          const uri = await offloadHeavyMediaDataUrl(v.data, `vid_${v.id}`);
+          safeVideos.push(uri === v.data ? v : { ...v, data: uri });
+        } else {
+          safeVideos.push(v);
+        }
+      }
+
+      const safeImages: SavedImageItem[] = [];
+      for (const img of proj.images || []) {
+        let nextImg = img;
+        if (img.data && img.data.startsWith('data:')) {
+          const thumb = img.thumbnail || (await createImageThumbnailDataUrl(img.data, 360));
+          const uri = await offloadHeavyMediaDataUrl(img.data, `img_${img.id}`);
+          nextImg = {
+            ...img,
+            data: uri,
+            thumbnail: thumb || img.thumbnail,
+          };
+        }
+        safeImages.push(nextImg);
+      }
+
+      nextLib[projName] = {
+        ...proj,
+        audios: safeAudios,
+        videos: safeVideos,
+        images: safeImages,
+      };
+    }
+    return nextLib;
+  };
+
   const compactLibraryForCloudSync = (lib: Record<string, ProjectData>): Record<string, ProjectData> => {
     const compacted: Record<string, ProjectData> = {};
     let runningChars = 0;
-    const MAX_CLOUD_CHARS = 750_000;
+    const MAX_CLOUD_CHARS = 700_000;
 
     for (const [projName, proj] of Object.entries(lib)) {
       const safeAudios = (proj.audios || []).map((a) => {
         const len = a.data?.length || 0;
+        if (a.data?.startsWith('idb://')) {
+          return { ...a, data: '__LOCAL_ONLY__' };
+        }
         if (len <= 60_000 && runningChars + len < MAX_CLOUD_CHARS) {
           runningChars += len;
           return a;
@@ -1644,16 +1983,32 @@ export default function App() {
       });
       const safeVideos = (proj.videos || []).map((v) => {
         const len = v.data?.length || 0;
+        if (v.data?.startsWith('idb://')) {
+          return { ...v, data: '__LOCAL_ONLY__' };
+        }
         if (len <= 60_000 && runningChars + len < MAX_CLOUD_CHARS) {
           runningChars += len;
           return v;
         }
         return { ...v, data: '__LOCAL_ONLY__' };
       });
+      const safeImages = (proj.images || []).map((img) => {
+        const thumb = img.thumbnail && img.thumbnail.length <= 28_000 ? img.thumbnail : undefined;
+        if (img.data?.startsWith('idb://')) {
+          return { ...img, data: '__LOCAL_ONLY__', thumbnail: thumb };
+        }
+        const len = img.data?.length || 0;
+        if (len <= 50_000 && runningChars + len < MAX_CLOUD_CHARS) {
+          runningChars += len;
+          return img;
+        }
+        return { ...img, data: '__LOCAL_ONLY__', thumbnail: thumb };
+      });
       compacted[projName] = {
         ...proj,
         audios: safeAudios,
         videos: safeVideos,
+        images: safeImages,
       };
     }
     return compacted;
@@ -1661,9 +2016,12 @@ export default function App() {
 
   const saveLibraryToStorage = async (lib: Record<string, ProjectData>) => {
     setLibrary(lib);
+    const normalizedLib = await offloadLibraryHeavyBlobs(lib).catch(() => lib);
+    setLibrary(normalizedLib);
+
     // 1. Save immediately to LocalStorage and IndexedDB (Primary Offline-First Persistence)
     try {
-      localStorage.setItem('voxart_library', JSON.stringify(lib));
+      localStorage.setItem('voxart_library', JSON.stringify(normalizedLib));
     } catch (e: any) {
       console.warn("Storage quota exceeded:", e);
       if (!hasWarnedLocalQuotaRef.current) {
@@ -1672,14 +2030,14 @@ export default function App() {
       }
     }
 
-    await saveProjectOffline({ id: 'main_library', library: lib }).catch(() => {});
+    await saveProjectOffline({ id: 'main_library', library: normalizedLib }).catch(() => {});
 
     // 2. Sync to Firebase Cloud Firestore only if online, keeping doc well under 1MB limit
     if (isCloudOnline()) {
       try {
         await ensureAuth();
         const docRef = doc(db, 'vox_library', 'main_library');
-        const cloudSafeLib = compactLibraryForCloudSync(lib);
+        const cloudSafeLib = compactLibraryForCloudSync(normalizedLib);
         await setDoc(docRef, { library: cloudSafeLib, updatedAt: new Date().toISOString() });
       } catch (e) {
         console.warn("Cloud sync save deferred (offline mode):", e);
@@ -2087,7 +2445,10 @@ export default function App() {
     backingVol: number,
     pitchRate: number = 1.0,
     useCrossfade: boolean = true,
-    crossfadeDur: number = 1.5
+    crossfadeDur: number = 1.5,
+    loopBacking: boolean = true,
+    useLoopCrossfade: boolean = false,
+    loopCrossfadeDur: number = 1.5
   ): Promise<Blob> => {
     const voiceArrayBuffer = await voiceBlob.arrayBuffer();
     const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
@@ -2158,9 +2519,6 @@ export default function App() {
     voiceSource.start(0);
 
     // 2. Backing track setup with Automated Crossfade & Sidechain Ducking
-    const backingSource = offlineCtx.createBufferSource();
-    backingSource.buffer = decodedBacking;
-    backingSource.loop = true;
     const backingGain = offlineCtx.createGain();
 
     // Professional ducking level: sitting -12dB under speech for maximum voice intelligibility
@@ -2186,10 +2544,60 @@ export default function App() {
       backingGain.gain.linearRampToValueAtTime(0, totalDuration);
     }
 
-    backingSource.connect(backingGain);
+    if (loopBacking) {
+      if (useLoopCrossfade && loopCrossfadeDur > 0 && decodedBacking.duration > loopCrossfadeDur * 1.5 && decodedBacking.duration < totalDuration) {
+        // High-fidelity seamless crossfaded loop sequence
+        const cycleStep = decodedBacking.duration - loopCrossfadeDur;
+        let t = 0;
+        while (t < totalDuration) {
+          const iterSource = offlineCtx.createBufferSource();
+          iterSource.buffer = decodedBacking;
+          const iterGain = offlineCtx.createGain();
+
+          const iterStart = t;
+          const iterEnd = Math.min(totalDuration, iterStart + decodedBacking.duration);
+
+          if (t > 0) {
+            // Fade-in at loop boundary
+            iterGain.gain.setValueAtTime(0, iterStart);
+            iterGain.gain.linearRampToValueAtTime(1.0, iterStart + loopCrossfadeDur);
+          } else {
+            iterGain.gain.setValueAtTime(1.0, 0);
+          }
+
+          if (iterEnd < totalDuration) {
+            // Fade-out at loop boundary
+            const fadeOutStart = Math.max(iterStart + loopCrossfadeDur, iterEnd - loopCrossfadeDur);
+            iterGain.gain.setValueAtTime(1.0, fadeOutStart);
+            iterGain.gain.linearRampToValueAtTime(0, iterEnd);
+          }
+
+          iterSource.connect(iterGain);
+          iterGain.connect(backingGain);
+          iterSource.start(iterStart);
+          iterSource.stop(iterEnd);
+
+          t += cycleStep;
+        }
+      } else {
+        const backingSource = offlineCtx.createBufferSource();
+        backingSource.buffer = decodedBacking;
+        backingSource.loop = true;
+        backingSource.connect(backingGain);
+        backingSource.start(0);
+        backingSource.stop(totalDuration);
+      }
+    } else {
+      // One-shot: plays once and stops at its natural duration
+      const backingSource = offlineCtx.createBufferSource();
+      backingSource.buffer = decodedBacking;
+      backingSource.loop = false;
+      backingSource.connect(backingGain);
+      backingSource.start(0);
+      backingSource.stop(Math.min(totalDuration, decodedBacking.duration));
+    }
+
     backingGain.connect(offlineCtx.destination);
-    backingSource.start(0);
-    backingSource.stop(totalDuration);
 
     const renderedBuffer = await offlineCtx.startRendering();
     return audioBufferToWavBlob(renderedBuffer);
@@ -2285,7 +2693,10 @@ export default function App() {
         backingVolume,
         voicePitch,
         enableCrossfade,
-        crossfadeDuration
+        crossfadeDuration,
+        backingLoopEnabled,
+        enableLoopCrossfade,
+        loopCrossfadeDuration
       );
       const mixedUrl = URL.createObjectURL(mixedBlob);
 
@@ -2378,13 +2789,19 @@ export default function App() {
         ? customVoices.find((v) => v.id === extractCustomVoiceId(voiceName))
         : undefined;
       const artistLabel = customVoiceMatch ? `${customVoiceMatch.name} · VoxArt` : `${voiceName} · VoxArt`;
+      const includeRichDetails = getIncludeRichProjectId3Preference();
+      const catLabel = style || domain || 'Voix Off & Studio';
       await triggerSafeDownload(blob, targetName, {
         convertToMp3: format === 'mp3',
         metadata: {
           title: displayTitle,
           artist: artistLabel,
           album: resolvedProj,
-          genre: style || domain || 'Voix Off & Studio',
+          genre: catLabel,
+          artworkCategory: catLabel,
+          creationDate: new Date().toISOString(),
+          authorBio: includeRichDetails ? getAuthorBioForId3() : undefined,
+          includeAuthorDetails: includeRichDetails,
           tags: ['VoxArt', style, language, resolvedProj].filter(Boolean),
         },
       });
@@ -2408,12 +2825,20 @@ export default function App() {
 
       // 1. Voice Blob (universal MP3 when encodable)
       const voiceBlob = await getTrimmedAudioBlob();
+      const includeRichPack = getIncludeRichProjectId3Preference();
+      const packBio = includeRichPack ? getAuthorBioForId3() : undefined;
+      const packCat = style || domain || 'Voix Off & Studio';
+      const packDate = new Date().toISOString();
       try {
         const voiceMp3 = await transcodeAudioBlobToMp3(voiceBlob, `01_Voix_Acapella_${fileName}.mp3`, {
           title: `${displayTitle} (Voix Acapella)`,
           artist: `${voiceName} · VoxArt`,
           album: displayTitle,
-          genre: style || 'Voix Off & Studio',
+          genre: packCat,
+          artworkCategory: packCat,
+          creationDate: packDate,
+          authorBio: packBio,
+          includeAuthorDetails: includeRichPack,
           tags: ['VoxArt', 'Voix Acapella', style].filter(Boolean),
         });
         folder.file(`01_Voix_Acapella_${fileName}.mp3`, voiceMp3);
@@ -2431,7 +2856,10 @@ export default function App() {
             backingVolume,
             voicePitch,
             enableCrossfade,
-            crossfadeDuration
+            crossfadeDuration,
+            backingLoopEnabled,
+            enableLoopCrossfade,
+            loopCrossfadeDuration
           );
           try {
             const mixMp3 = await transcodeAudioBlobToMp3(mixBlob, `02_Mix_Master_Ducked_${fileName}.mp3`, {
@@ -2531,21 +2959,58 @@ export default function App() {
     }
   };
 
-  const handleSaveAnyToLibrary = (project: string, category: 'audios' | 'texts' | 'videos', name: string, data: string) => {
+  const handleSaveAnyToLibrary = (
+    project: string,
+    category: 'audios' | 'texts' | 'videos' | 'images',
+    name: string,
+    data: string,
+    subCategory?: MediaSubCategory
+  ) => {
     const updatedLib = { ...library };
     if (!updatedLib[project]) {
-      updatedLib[project] = { audios: [], texts: [], videos: [] };
+      updatedLib[project] = { audios: [], texts: [], videos: [], images: [] };
     }
     if (!updatedLib[project][category]) {
       updatedLib[project][category] = [];
     }
-    updatedLib[project][category].push({
-      id: Date.now(),
-      name,
-      data: category === 'texts' ? undefined : data,
-      content: category === 'texts' ? data : undefined
-    } as any);
-    saveLibraryToStorage(updatedLib);
+    const resolvedSub = inferMediaSubCategory(category, name, subCategory);
+    const id = Date.now() + Math.floor(Math.random() * 1000);
+    if (category === 'texts') {
+      updatedLib[project].texts.push({
+        id,
+        name,
+        content: data,
+        subCategory: resolvedSub,
+        createdAt: new Date().toISOString(),
+      });
+    } else if (category === 'audios') {
+      updatedLib[project].audios.push({
+        id,
+        name,
+        data,
+        subCategory: resolvedSub,
+        createdAt: new Date().toISOString(),
+      });
+    } else if (category === 'videos') {
+      updatedLib[project].videos = updatedLib[project].videos || [];
+      updatedLib[project].videos.push({
+        id,
+        name,
+        data,
+        subCategory: resolvedSub,
+        createdAt: new Date().toISOString(),
+      });
+    } else if (category === 'images') {
+      updatedLib[project].images = updatedLib[project].images || [];
+      updatedLib[project].images.push({
+        id,
+        name,
+        data,
+        subCategory: resolvedSub,
+        createdAt: new Date().toISOString(),
+      });
+    }
+    void saveLibraryToStorage(updatedLib);
   };
 
   const handleSaveRhythmToLibrary = (
@@ -2642,20 +3107,32 @@ export default function App() {
       };
 
       const totalAudios = pData.audios.length;
+      const audiosFolder = folder.folder('Audios') || folder;
+      const textsFolder = folder.folder('Scripts') || folder;
+      const videosFolder = folder.folder('Videos') || folder;
+      const imagesFolder = folder.folder('Images') || folder;
+
       for (let i = 0; i < totalAudios; i++) {
         const audio = pData.audios[i];
+        const includeRichZip = getIncludeRichProjectId3Preference();
+        const artCat = pData.category || audio.subCategory || 'Voix Off & Studio';
+        const creationIso = audio.createdAt || pData.createdAt || pData.updatedAt || new Date().toISOString();
         const trackMeta = {
           title: audio.name,
           artist: 'VoxArt Studio',
           album: projectName,
-          genre: 'Voix Off & Studio',
-          tags: ['VoxArt', projectName].filter(Boolean),
+          genre: artCat,
+          artworkCategory: artCat,
+          creationDate: creationIso,
+          authorBio: includeRichZip ? getAuthorBioForId3() : undefined,
+          includeAuthorDetails: includeRichZip,
+          tags: ['VoxArt', projectName, artCat].filter(Boolean),
         };
         if (targetFormat === 'mp3') {
           options?.onProgress?.(`Encodage MP3 (${i + 1}/${totalAudios}) : ${audio.name}...`);
           try {
             const { blob, filename } = await convertAudioDataUrlToMp3(audio.data, audio.name, trackMeta);
-            folder.file(makeUnique(filename), blob);
+            audiosFolder.file(makeUnique(filename), blob);
             continue;
           } catch (convErr) {
             console.warn(`Fallback WAV dans ZIP pour "${audio.name}":`, convErr);
@@ -2664,22 +3141,53 @@ export default function App() {
           options?.onProgress?.(`Conversion M4A (${i + 1}/${totalAudios}) : ${audio.name}...`);
           try {
             const { blob, filename } = await convertAudioDataUrlToM4a(audio.data, audio.name, trackMeta);
-            folder.file(makeUnique(filename), blob);
+            audiosFolder.file(makeUnique(filename), blob);
             continue;
           } catch (convErr) {
             console.warn(`Fallback WAV dans ZIP pour "${audio.name}":`, convErr);
           }
         }
-        const base64Content = audio.data.split(',')[1] || audio.data;
-        folder.file(makeUnique(getCleanAudioFilename(audio.name, 'wav')), base64Content, {
-          base64: true,
-        });
+        try {
+          const { buffer, mimeType } = await readSourceUrlToArrayBuffer(audio.data);
+          audiosFolder.file(
+            makeUnique(getCleanAudioFilename(audio.name, mimeType.includes('mpeg') ? 'mp3' : 'wav')),
+            buffer
+          );
+        } catch {
+          const base64Content = audio.data.split(',')[1] || audio.data;
+          audiosFolder.file(makeUnique(getCleanAudioFilename(audio.name, 'wav')), base64Content, {
+            base64: true,
+          });
+        }
       }
 
       for (const txt of pData.texts) {
-        folder.file(`${txt.name}.txt`, txt.content);
+        const safeTxtName = txt.name.replace(/[\\/:*?"<>|]+/g, '_');
+        textsFolder.file(makeUnique(`${safeTxtName}.txt`), txt.content);
         const srt = generateSRT(txt.content);
-        folder.file(`${txt.name.replace('_script', '')}.srt`, srt);
+        textsFolder.file(makeUnique(`${safeTxtName.replace('_script', '')}.srt`), srt);
+      }
+
+      for (const vid of pData.videos || []) {
+        try {
+          const { buffer, mimeType } = await readSourceUrlToArrayBuffer(vid.data);
+          const ext = mimeType.includes('webm') ? 'webm' : 'mp4';
+          const safeVidName = (vid.name || 'video').replace(/[\\/:*?"<>|]+/g, '_');
+          videosFolder.file(makeUnique(`${safeVidName}.${ext}`), buffer);
+        } catch (vidErr) {
+          console.warn(`Vidéo ignorée dans ZIP (${vid.name}):`, vidErr);
+        }
+      }
+
+      for (const img of pData.images || []) {
+        try {
+          const { buffer, mimeType } = await readSourceUrlToArrayBuffer(img.data);
+          const ext = mimeType.includes('png') ? 'png' : mimeType.includes('webp') ? 'webp' : 'jpg';
+          const safeImgName = (img.name || 'image').replace(/[\\/:*?"<>|]+/g, '_');
+          imagesFolder.file(makeUnique(`${safeImgName}.${ext}`), buffer);
+        } catch (imgErr) {
+          console.warn(`Photo ignorée dans ZIP (${img.name}):`, imgErr);
+        }
       }
 
       options?.onProgress?.("Compression de l'archive ZIP...");
@@ -2812,8 +3320,23 @@ export default function App() {
       if (newName && newName.trim()) {
         const updated = { ...library };
         updated[proj].texts[idx].name = newName.trim();
-        saveLibraryToStorage(updated);
+        void saveLibraryToStorage(updated);
         showToast("Fichier texte renommé.", "success");
+      }
+    });
+  };
+
+  const renameImageItem = (proj: string, idx: number) => {
+    const item = library[proj]?.images?.[idx];
+    if (!item) return;
+    openPromptDialog("Renommer la photo", item.name, (newName) => {
+      if (newName && newName.trim()) {
+        const updated = { ...library };
+        if (updated[proj].images) {
+          updated[proj].images![idx].name = newName.trim();
+          void saveLibraryToStorage(updated);
+          showToast("Photo renommée.", "success");
+        }
       }
     });
   };
@@ -3339,7 +3862,11 @@ ${item.text}`;
         '--vox-header-alpha': String(headerAlpha),
         '--vox-blur': blurCss,
       } as React.CSSProperties}
-      className="min-h-screen relative bg-[#181825] text-[#cdd6f4] flex flex-col font-sans"
+      className={
+        isFullscreen
+          ? 'fixed inset-0 z-50 w-screen h-[100dvh] overflow-y-auto bg-[#181825] text-[#cdd6f4] flex flex-col font-sans'
+          : 'min-h-screen relative bg-[#181825] text-[#cdd6f4] flex flex-col font-sans'
+      }
     >
       {activeWallpaperUrl && (
         <div aria-hidden="true" className="fixed inset-0 z-0 pointer-events-none">
@@ -3383,6 +3910,20 @@ ${item.text}`;
                   hasUpdate={appUpdate.hasUpdate}
                   onApplyUpdate={appUpdate.applyUpdate}
                 />
+                <button
+                  type="button"
+                  onClick={toggleFullscreen}
+                  aria-label={isFullscreen ? 'Quitter le plein écran' : 'Passer en plein écran'}
+                  title={isFullscreen ? 'Quitter le plein écran (Échap)' : 'Passer en mode plein écran'}
+                  className={`min-h-[38px] min-w-[38px] px-2.5 rounded-lg border transition-all flex items-center justify-center gap-1.5 text-xs font-semibold cursor-pointer ${
+                    isFullscreen
+                      ? 'bg-[#89b4fa]/20 border-[#89b4fa]/60 text-[#89b4fa]'
+                      : 'bg-[#1e1e2e] border-[#313244] hover:border-[#89b4fa]/60 text-[#a6adc8] hover:text-[#cdd6f4]'
+                  }`}
+                >
+                  {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+                  <span className="hidden sm:inline">{isFullscreen ? 'Réduire' : 'Plein écran'}</span>
+                </button>
               </div>
             </>
           ) : (
@@ -3398,14 +3939,29 @@ ${item.text}`;
               <span className="text-sm font-semibold text-[#cdd6f4] truncate">
                 {ROUTE_TITLES[hashRoute]}
               </span>
-              <button
-                type="button"
-                onClick={() => navigateHash(hashRoute === 'settings' ? 'about' : 'settings')}
-                className="min-h-[40px] min-w-[40px] px-2.5 rounded-xl bg-[#1e1e2e] border border-[#313244] hover:border-[#89b4fa]/60 text-[#a6adc8] hover:text-[#cdd6f4] flex items-center justify-center shrink-0 cursor-pointer"
-                title={hashRoute === 'settings' ? 'À propos' : 'Réglages'}
-              >
-                {hashRoute === 'settings' ? <Info className="w-4 h-4" /> : <Settings className="w-4 h-4" />}
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={toggleFullscreen}
+                  aria-label={isFullscreen ? 'Quitter le plein écran' : 'Passer en plein écran'}
+                  title={isFullscreen ? 'Quitter le plein écran (Échap)' : 'Passer en mode plein écran'}
+                  className={`min-h-[40px] min-w-[40px] px-2.5 rounded-xl border flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
+                    isFullscreen
+                      ? 'bg-[#89b4fa]/20 border-[#89b4fa]/60 text-[#89b4fa]'
+                      : 'bg-[#1e1e2e] border-[#313244] hover:border-[#89b4fa]/60 text-[#a6adc8] hover:text-[#cdd6f4]'
+                  }`}
+                >
+                  {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigateHash(hashRoute === 'settings' ? 'about' : 'settings')}
+                  className="min-h-[40px] min-w-[40px] px-2.5 rounded-xl bg-[#1e1e2e] border border-[#313244] hover:border-[#89b4fa]/60 text-[#a6adc8] hover:text-[#cdd6f4] flex items-center justify-center shrink-0 cursor-pointer"
+                  title={hashRoute === 'settings' ? 'À propos' : 'Réglages'}
+                >
+                  {hashRoute === 'settings' ? <Info className="w-4 h-4" /> : <Settings className="w-4 h-4" />}
+                </button>
+              </div>
             </>
           )}
         </header>
@@ -3457,6 +4013,19 @@ ${item.text}`;
               hasUpdate={appUpdate.hasUpdate}
               onApplyUpdate={appUpdate.applyUpdate}
             />
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              aria-label={isFullscreen ? 'Quitter le plein écran' : 'Passer en plein écran'}
+              title={isFullscreen ? 'Quitter le plein écran (Échap)' : 'Passer en mode plein écran'}
+              className={`px-2 py-1 rounded-lg border transition-all flex items-center gap-1 text-xs font-semibold cursor-pointer ${
+                isFullscreen
+                  ? 'bg-[#89b4fa]/20 border-[#89b4fa]/60 text-[#89b4fa]'
+                  : 'bg-[#1e1e2e] border-[#313244] hover:border-[#89b4fa]/60 text-[#a6adc8] hover:text-[#cdd6f4]'
+              }`}
+            >
+              {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+            </button>
           </div>
         </div>
       )}
@@ -3466,15 +4035,25 @@ ${item.text}`;
         <audio
           ref={backingAudioRef}
           src={activeBackingTrack.url}
-          loop
+          loop={backingLoopEnabled}
           onPlay={() => setIsBackingTrackPlaying(true)}
           onPause={() => setIsBackingTrackPlaying(false)}
+          onEnded={() => {
+            if (!backingLoopEnabled) {
+              setIsBackingTrackPlaying(false);
+              setIsLiveMixPlaying(false);
+            }
+          }}
           className="hidden"
         />
       )}
 
       <main className={`relative z-10 flex-1 w-full mx-auto px-2.5 py-3 sm:p-5 transition-all ${
-        interfaceMode === 'hub' && hashRoute === 'home'
+        isFullscreen
+          ? interfaceMode === 'hub' && hashRoute === 'home'
+            ? 'max-w-5xl flex flex-col justify-center'
+            : 'max-w-5xl'
+          : interfaceMode === 'hub' && hashRoute === 'home'
           ? 'max-w-4xl flex flex-col justify-center'
           : currentView === 'rhythm_studio' || (currentView === 'home' && (homeMode === 'video_dubbing' || homeMode === 'transcription'))
           ? 'max-w-4xl'
@@ -3569,6 +4148,12 @@ ${item.text}`;
                 setEnableCrossfade={setEnableCrossfade}
                 crossfadeDuration={crossfadeDuration}
                 setCrossfadeDuration={setCrossfadeDuration}
+                loopEnabled={backingLoopEnabled}
+                setLoopEnabled={handleToggleBackingLoop}
+                loopCrossfadeDuration={loopCrossfadeDuration}
+                setLoopCrossfadeDuration={handleSetLoopCrossfadeDuration}
+                enableLoopCrossfade={enableLoopCrossfade}
+                setEnableLoopCrossfade={handleToggleLoopCrossfade}
                 currentAudioBlob={currentAudioBlob}
                 onPreviewMix={handlePreviewMix}
                 isPreviewingMix={isPreviewingMix}
@@ -4051,6 +4636,7 @@ ${item.text}`;
                         <BookOpen className="w-2.5 h-2.5" />
                         <span>Assistant Poète Expert</span>
                       </button>
+                      <TextToneBadge text={text} compact />
                       {/* Outil de nettoyage immédiat des astérisques et markdown */}
                       <button
                         type="button"
@@ -4126,8 +4712,22 @@ ${item.text}`;
                       rows={6}
                       accentColor="blue"
                       label="Éditeur Slam & Poésie"
+                      showToneBadge={false}
                       onOpenLiteraryAssistant={() => setClassicShowLiteraryExpert((prev) => !prev)}
                       onNotify={showToast}
+                      isAudioPlaying={isAudioPlaying}
+                      audioElementRef={audioRef}
+                      playbackDurationSec={audioDuration}
+                      hasGeneratedAudio={Boolean(currentAudioUrl)}
+                      onToggleAudioPlay={handleToggleGlobalPlayback}
+                      onSeekAudioSec={(sec) => {
+                        if (audioRef.current) {
+                          audioRef.current.currentTime = sec;
+                        }
+                      }}
+                      onGenerateVoice={handlePreview}
+                      isGeneratingVoice={isGenerating}
+                      selectedVoiceLabel={voiceName}
                     />
                   ) : (
                     <textarea
@@ -4758,6 +5358,12 @@ ${item.text}`;
                       setEnableCrossfade={setEnableCrossfade}
                       crossfadeDuration={crossfadeDuration}
                       setCrossfadeDuration={setCrossfadeDuration}
+                      loopEnabled={backingLoopEnabled}
+                      setLoopEnabled={handleToggleBackingLoop}
+                      loopCrossfadeDuration={loopCrossfadeDuration}
+                      setLoopCrossfadeDuration={handleSetLoopCrossfadeDuration}
+                      enableLoopCrossfade={enableLoopCrossfade}
+                      setEnableLoopCrossfade={handleToggleLoopCrossfade}
                       currentAudioBlob={currentAudioBlob}
                       onPreviewMix={handlePreviewMix}
                       isPreviewingMix={isPreviewingMix}
@@ -5275,55 +5881,15 @@ ${item.text}`;
               onCreateProject={(projName) => {
                 const trimmed = projName.trim();
                 if (!trimmed) return;
-                setLibrary((prev) => {
-                  if (prev[trimmed]) return prev;
-                  const updated = {
-                    ...prev,
-                    [trimmed]: { audios: [], texts: [], videos: [] },
-                  };
-                  try {
-                    localStorage.setItem('voxart_library', JSON.stringify(updated));
-                  } catch {
-                    if (!hasWarnedLocalQuotaRef.current) {
-                      hasWarnedLocalQuotaRef.current = true;
-                      showToast("Stockage local saturé. Sauvegarde IndexedDB prioritaire active.", "info");
-                    }
-                  }
-                  saveProjectOffline({ id: 'main_library', library: updated }).catch(() => {});
-                  return updated;
-                });
+                if (library[trimmed]) return;
+                const updated: Record<string, ProjectData> = {
+                  ...library,
+                  [trimmed]: { audios: [], texts: [], videos: [], images: [] },
+                };
+                void saveLibraryToStorage(updated);
               }}
-              onSaveAssetToProject={(proj, cat, name, data) => {
-                setLibrary((prev) => {
-                  const existing = prev[proj] || { audios: [], texts: [], videos: [] };
-                  const itemId = Date.now() + Math.floor(Math.random() * 1000);
-                  const nextProject = {
-                    ...existing,
-                    audios:
-                      cat === 'audios'
-                        ? [...(existing.audios || []), { id: itemId, name, data }]
-                        : existing.audios || [],
-                    texts:
-                      cat === 'texts'
-                        ? [...(existing.texts || []), { id: itemId, name, content: data }]
-                        : existing.texts || [],
-                    videos:
-                      cat === 'videos'
-                        ? [...(existing.videos || []), { id: itemId, name, data }]
-                        : existing.videos || [],
-                  };
-                  const updated = { ...prev, [proj]: nextProject };
-                  try {
-                    localStorage.setItem('voxart_library', JSON.stringify(updated));
-                  } catch {
-                    if (!hasWarnedLocalQuotaRef.current) {
-                      hasWarnedLocalQuotaRef.current = true;
-                      showToast("Stockage local saturé. Sauvegarde IndexedDB prioritaire active.", "info");
-                    }
-                  }
-                  saveProjectOffline({ id: 'main_library', library: updated }).catch(() => {});
-                  return updated;
-                });
+              onSaveAssetToProject={(proj, cat, name, data, subCategory) => {
+                handleSaveAnyToLibrary(proj, cat, name, data, subCategory);
                 showToast(`"${name}" enregistré dans "${proj}" !`, 'success');
               }}
               onBackToHome={() => navigateHash('home')}
@@ -5335,6 +5901,8 @@ ${item.text}`;
         {currentView === 'library' && interfaceMode === 'hub' && (
           <LibraryHubView
             library={library}
+            defaultCategoryFilter={defaultLibraryFilter}
+            onCategoryFilterChange={(cat) => handleChangeDefaultLibraryFilter(cat, false)}
             newProjectName={libNewProjectName}
             onNewProjectNameChange={setLibNewProjectName}
             onCreateProject={handleCreateLibraryProject}
@@ -5346,7 +5914,7 @@ ${item.text}`;
                 () => {
                   const updated = { ...library };
                   delete updated[proj];
-                  saveLibraryToStorage(updated);
+                  void saveLibraryToStorage(updated);
                   showToast(`Projet "${proj}" supprimé.`, "info");
                 }
               );
@@ -5410,7 +5978,7 @@ ${item.text}`;
                   ...updated[proj],
                   audios: updated[proj].audios.filter((_, i) => i !== idx),
                 };
-                saveLibraryToStorage(updated);
+                void saveLibraryToStorage(updated);
               }
             }}
             onEditRhythm={(itemName) => {
@@ -5456,7 +6024,7 @@ ${item.text}`;
                   ...updated[proj],
                   texts: updated[proj].texts.filter((_, i) => i !== idx),
                 };
-                saveLibraryToStorage(updated);
+                void saveLibraryToStorage(updated);
               }
             }}
             onDownloadTextSrt={(content, filename) => {
@@ -5473,10 +6041,24 @@ ${item.text}`;
                   ...updated[proj],
                   videos: updated[proj].videos!.filter((_, i) => i !== idx),
                 };
-                saveLibraryToStorage(updated);
+                void saveLibraryToStorage(updated);
                 showToast("Vidéo supprimée.", "info");
               }
             }}
+            onUploadImage={handleImageUpload}
+            onRenameImage={renameImageItem}
+            onDeleteImage={(proj, idx) => {
+              const updated = { ...library };
+              if (updated[proj]?.images) {
+                updated[proj] = {
+                  ...updated[proj],
+                  images: updated[proj].images!.filter((_, i) => i !== idx),
+                };
+                void saveLibraryToStorage(updated);
+                showToast("Photo supprimée.", "info");
+              }
+            }}
+            onSaveImageToGallery={handleSaveImageToGallery}
             onOpenProjectVideoStudio={handleOpenProjectVideoStudio}
           />
         )}
@@ -5594,19 +6176,20 @@ ${item.text}`;
                 )}
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
                 {(
                   [
                     { id: 'all', label: 'Tous' },
                     { id: 'audios', label: 'Audio' },
                     { id: 'texts', label: 'Script' },
+                    { id: 'images', label: 'Photo' },
                     { id: 'videos', label: 'Vidéo' },
                   ] as const
                 ).map((cat) => (
                   <button
                     key={cat.id}
                     type="button"
-                    onClick={() => setClassicLibCategory(cat.id)}
+                    onClick={() => handleChangeDefaultLibraryFilter(cat.id, false)}
                     className={`py-1.5 px-3 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
                       classicLibCategory === cat.id
                         ? 'bg-[#89b4fa] text-[#11111b] border-[#89b4fa] font-bold'
@@ -5614,6 +6197,36 @@ ${item.text}`;
                     }`}
                   >
                     {cat.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                <button
+                  type="button"
+                  onClick={() => setClassicSubCategory('all')}
+                  className={`shrink-0 px-2.5 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer ${
+                    classicSubCategory === 'all'
+                      ? 'bg-[#cdd6f4] text-[#11111b] border-[#cdd6f4]'
+                      : 'bg-[#1e1e2e] text-[#a6adc8] border-[#45475a] hover:text-[#cdd6f4]'
+                  }`}
+                >
+                  Toutes sous-catégories
+                </button>
+                {MEDIA_SUBCATEGORY_LIST.filter(
+                  (sub) => classicLibCategory === 'all' || sub.macroType === classicLibCategory
+                ).map((sub) => (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => setClassicSubCategory((prev) => (prev === sub.id ? 'all' : sub.id))}
+                    className={`shrink-0 px-2.5 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer ${
+                      classicSubCategory === sub.id
+                        ? 'bg-[#89b4fa] text-[#11111b] border-[#89b4fa]'
+                        : 'bg-[#1e1e2e] text-[#a6adc8] border-[#45475a] hover:text-[#cdd6f4]'
+                    }`}
+                  >
+                    {sub.shortLabel}
                   </button>
                 ))}
               </div>
@@ -5631,35 +6244,88 @@ ${item.text}`;
                     const pData = library[proj];
                     const projMetaMatch = !q || proj.toLowerCase().includes(q);
                     const audioEntries = (pData.audios || [])
-                      .map((item, idx) => ({ item, idx }))
-                      .filter(({ item }) => !q || projMetaMatch || item.name.toLowerCase().includes(q));
-                    const textEntries = (pData.texts || [])
-                      .map((item, idx) => ({ item, idx }))
-                      .filter(
-                        ({ item }) =>
-                          !q ||
-                          projMetaMatch ||
+                      .map((item, idx) => ({
+                        item,
+                        idx,
+                        subCat: inferMediaSubCategory('audios', item.name, item.subCategory),
+                      }))
+                      .filter(({ item, subCat }) => {
+                        if (classicSubCategory !== 'all' && subCat !== classicSubCategory) return false;
+                        if (!q || projMetaMatch) return true;
+                        return (
                           item.name.toLowerCase().includes(q) ||
-                          item.content.toLowerCase().includes(q)
-                      );
+                          getSubCategoryMeta(subCat).label.toLowerCase().includes(q)
+                        );
+                      });
+                    const textEntries = (pData.texts || [])
+                      .map((item, idx) => ({
+                        item,
+                        idx,
+                        subCat: inferMediaSubCategory('texts', item.name, item.subCategory),
+                      }))
+                      .filter(({ item, subCat }) => {
+                        if (classicSubCategory !== 'all' && subCat !== classicSubCategory) return false;
+                        if (!q || projMetaMatch) return true;
+                        return (
+                          item.name.toLowerCase().includes(q) ||
+                          item.content.toLowerCase().includes(q) ||
+                          getSubCategoryMeta(subCat).label.toLowerCase().includes(q)
+                        );
+                      });
+                    const imageEntries = (pData.images || [])
+                      .map((item, idx) => ({
+                        item,
+                        idx,
+                        subCat: inferMediaSubCategory('images', item.name, item.subCategory),
+                      }))
+                      .filter(({ item, subCat }) => {
+                        if (classicSubCategory !== 'all' && subCat !== classicSubCategory) return false;
+                        if (!q || projMetaMatch) return true;
+                        return (
+                          item.name.toLowerCase().includes(q) ||
+                          getSubCategoryMeta(subCat).label.toLowerCase().includes(q)
+                        );
+                      });
                     const videoEntries = (pData.videos || [])
-                      .map((item, idx) => ({ item, idx }))
-                      .filter(({ item }) => !q || projMetaMatch || item.name.toLowerCase().includes(q));
+                      .map((item, idx) => ({
+                        item,
+                        idx,
+                        subCat: inferMediaSubCategory('videos', item.name, item.subCategory),
+                      }))
+                      .filter(({ item, subCat }) => {
+                        if (classicSubCategory !== 'all' && subCat !== classicSubCategory) return false;
+                        if (!q || projMetaMatch) return true;
+                        return (
+                          item.name.toLowerCase().includes(q) ||
+                          getSubCategoryMeta(subCat).label.toLowerCase().includes(q)
+                        );
+                      });
 
                     if (classicLibCategory === 'audios' && audioEntries.length === 0) return null;
                     if (classicLibCategory === 'texts' && textEntries.length === 0) return null;
+                    if (classicLibCategory === 'images' && imageEntries.length === 0) return null;
                     if (classicLibCategory === 'videos' && videoEntries.length === 0) return null;
+                    if (
+                      classicSubCategory !== 'all' &&
+                      audioEntries.length === 0 &&
+                      textEntries.length === 0 &&
+                      imageEntries.length === 0 &&
+                      videoEntries.length === 0
+                    ) {
+                      return null;
+                    }
                     if (
                       q &&
                       !projMetaMatch &&
                       audioEntries.length === 0 &&
                       textEntries.length === 0 &&
+                      imageEntries.length === 0 &&
                       videoEntries.length === 0
                     ) {
                       return null;
                     }
 
-                    return { proj, pData, audioEntries, textEntries, videoEntries };
+                    return { proj, pData, audioEntries, textEntries, imageEntries, videoEntries };
                   })
                   .filter((e): e is NonNullable<typeof e> => e !== null);
 
@@ -5671,6 +6337,7 @@ ${item.text}`;
                         type="button"
                         onClick={() => {
                           setClassicLibSearch('');
+                          setClassicSubCategory('all');
                           setClassicLibCategory('all');
                         }}
                         className="px-3 py-1.5 rounded-lg bg-[#313244] hover:bg-[#45475a] text-[#89b4fa] font-semibold cursor-pointer"
@@ -5681,9 +6348,10 @@ ${item.text}`;
                   );
                 }
 
-                return filteredClassicEntries.map(({ proj, pData, audioEntries, textEntries, videoEntries }) => {
+                return filteredClassicEntries.map(({ proj, pData, audioEntries, textEntries, imageEntries, videoEntries }) => {
                   const showAudios = classicLibCategory === 'all' || classicLibCategory === 'audios';
                   const showTexts = classicLibCategory === 'all' || classicLibCategory === 'texts';
+                  const showImages = classicLibCategory === 'all' || classicLibCategory === 'images';
                   const showVideos = classicLibCategory === 'all' || classicLibCategory === 'videos';
                   return (
                     <div key={proj} className="bg-[#313244] p-4 rounded-xl border-l-4 border-[#89b4fa] space-y-3">
@@ -6034,6 +6702,91 @@ ${item.text}`;
                       </div>
                       )}
 
+                      {/* Photos & Illustrations */}
+                      {showImages && (
+                        <div className="space-y-1.5 pt-2 border-t border-[#45475a]/40">
+                          <div className="flex items-center justify-between pb-1">
+                            <div className="text-xs font-semibold text-[#fab387] flex items-center gap-1.5">
+                              <ImageIcon className="w-3.5 h-3.5" />
+                              <span>Photos &amp; Illustrations ({imageEntries.length}) :</span>
+                            </div>
+                            <label className="px-2.5 py-1 rounded bg-[#fab387] hover:opacity-90 text-[#11111b] text-[11px] font-bold cursor-pointer flex items-center gap-1 shadow-sm transition-all">
+                              <span>+ Importer Photo</span>
+                              <input
+                                type="file"
+                                accept="image/png,image/jpeg,image/webp,image/*"
+                                onChange={(e) => handleImageUpload(proj, e)}
+                                className="hidden"
+                              />
+                            </label>
+                          </div>
+                          {imageEntries.length === 0 ? (
+                            <div className="text-[11px] text-[#6c7086] italic py-1">
+                              Aucune photo dans ce projet.
+                            </div>
+                          ) : (
+                            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                              {imageEntries.map(({ item: img, idx, subCat }) => {
+                                const subMeta = getSubCategoryMeta(subCat);
+                                return (
+                                  <div
+                                    key={img.id}
+                                    className="rounded-lg bg-[#1e1e2e] border border-[#45475a]/50 overflow-hidden flex flex-col"
+                                  >
+                                    <div className="relative aspect-[4/3] bg-black/50">
+                                      <ResolvedImage
+                                        src={img.thumbnail || img.data}
+                                        alt={img.name}
+                                        className="w-full h-full object-cover"
+                                      />
+                                      <span className={`absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded border text-[9px] font-semibold backdrop-blur-sm ${subMeta.badgeClass}`}>
+                                        {subMeta.shortLabel}
+                                      </span>
+                                    </div>
+                                    <div className="p-2 space-y-1.5">
+                                      <div className="text-[11px] font-medium text-[#cdd6f4] truncate" title={img.name}>
+                                        {img.name}
+                                      </div>
+                                      <div className="flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          onClick={() => void handleSaveImageToGallery(img.data, img.name, proj)}
+                                          className="flex-1 py-1 px-1.5 bg-[#a6e3a1]/20 hover:bg-[#a6e3a1]/35 text-[#a6e3a1] rounded text-[10px] font-bold cursor-pointer truncate"
+                                          title="Enregistrer dans la Galerie"
+                                        >
+                                          Galerie
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => renameImageItem(proj, idx)}
+                                          className="p-1 bg-[#313244] hover:bg-[#45475a] text-[#89b4fa] rounded text-[10px]"
+                                          title="Renommer"
+                                        >
+                                          ✏️
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            const updated = { ...library };
+                                            updated[proj].images?.splice(idx, 1);
+                                            void saveLibraryToStorage(updated);
+                                            showToast("Photo supprimée.", "info");
+                                          }}
+                                          className="p-1 rounded bg-red-500/20 text-red-400 hover:bg-red-500/30"
+                                          title="Supprimer"
+                                        >
+                                          <Trash2 className="w-3 h-3" />
+                                        </button>
+                                      </div>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
                       {/* Videos (Google Flow / Veo 9:16) */}
                       {showVideos && (
                       <div className="space-y-1.5 pt-2 border-t border-[#45475a]/40">
@@ -6101,7 +6854,7 @@ ${item.text}`;
                                   onClick={() => {
                                     const updated = { ...library };
                                     updated[proj].videos?.splice(idx, 1);
-                                    saveLibraryToStorage(updated);
+                                    void saveLibraryToStorage(updated);
                                     showToast("Vidéo supprimée.", "info");
                                   }}
                                   className="p-1 rounded bg-red-500/20 text-red-400 hover:bg-red-500/30"
@@ -6189,6 +6942,153 @@ ${item.text}`;
                   Mode Classique
                 </button>
               </div>
+            </div>
+
+            {/* Filtre par type dans la Bibliothèque */}
+            {(() => {
+              const allProjects = Object.values(library);
+              const totalAudios = allProjects.reduce((acc, p) => acc + (p?.audios?.length || 0), 0);
+              const totalTexts = allProjects.reduce((acc, p) => acc + (p?.texts?.length || 0), 0);
+              const totalImages = allProjects.reduce((acc, p) => acc + (p?.images?.length || 0), 0);
+              const totalVideos = allProjects.reduce((acc, p) => acc + (p?.videos?.length || 0), 0);
+              return (
+                <div className="p-4 bg-[#181825] rounded-xl border border-[#313244] space-y-2.5">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <h3 className="text-xs font-bold text-[#cdd6f4]">
+                        Filtre de la Bibliothèque (Type de média)
+                      </h3>
+                      <p className="text-[11px] text-[#a6adc8] mt-0.5">
+                        Sélectionnez le type d&apos;éléments affiché par défaut dans la bibliothèque.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setCurrentView('library')}
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#313244] hover:bg-[#45475a] text-[11px] font-semibold text-[#89b4fa] shrink-0 cursor-pointer transition-colors"
+                    >
+                      Ouvrir
+                    </button>
+                  </div>
+
+                  <select
+                    aria-label="Filtrer par type dans la bibliothèque"
+                    value={defaultLibraryFilter}
+                    onChange={(e) =>
+                      handleChangeDefaultLibraryFilter(e.target.value as MediaCategoryTab, true)
+                    }
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-[#11111b] border border-[#313244] focus:border-[#89b4fa] focus:outline-none text-xs font-semibold text-[#cdd6f4] cursor-pointer"
+                  >
+                    <option value="all">Tous les types ({totalAudios + totalTexts + totalImages + totalVideos})</option>
+                    <option value="audios">Audio ({totalAudios})</option>
+                    <option value="texts">Script ({totalTexts})</option>
+                    <option value="images">Photo / Illustration ({totalImages})</option>
+                    <option value="videos">Vidéo ({totalVideos})</option>
+                  </select>
+
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#a6adc8]">
+                    <span className="inline-flex items-center gap-1">
+                      <Music className="w-3 h-3 text-[#89b4fa]" /> {totalAudios} audio{totalAudios > 1 ? 's' : ''}
+                    </span>
+                    <span className="text-[#45475a]">·</span>
+                    <span className="inline-flex items-center gap-1">
+                      <FileText className="w-3 h-3 text-[#a6e3a1]" /> {totalTexts} script{totalTexts > 1 ? 's' : ''}
+                    </span>
+                    <span className="text-[#45475a]">·</span>
+                    <span className="inline-flex items-center gap-1">
+                      <ImageIcon className="w-3 h-3 text-[#fab387]" /> {totalImages} photo{totalImages > 1 ? 's' : ''}
+                    </span>
+                    <span className="text-[#45475a]">·</span>
+                    <span className="inline-flex items-center gap-1">
+                      <Film className="w-3 h-3 text-[#cba6f7]" /> {totalVideos} vidéo{totalVideos > 1 ? 's' : ''}
+                    </span>
+                  </div>
+
+                  <div className="p-2.5 rounded-xl bg-[#11111b]/80 border border-[#313244] text-[11px] text-[#a6adc8] space-y-1">
+                    <div className="font-semibold text-[#cdd6f4] flex items-center gap-1.5">
+                      <Folder className="w-3.5 h-3.5 text-[#a6e3a1]" />
+                      <span>Dossiers téléphone (Android / Gestionnaire de fichiers)</span>
+                    </div>
+                    <p>
+                      Photos Galerie : <span className="text-[#fab387]">Images / Pictures/VoxArt</span> · Fichiers exportés : <span className="text-[#89b4fa]">Téléchargements / Download/VoxArt/</span> (Audios, Videos, Scripts, Projets_ZIP).
+                    </p>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Métadonnées ID3 enrichies (Export MP3) */}
+            <div className="p-4 bg-[#181825] rounded-xl border border-[#f59e0b]/40 space-y-3.5 shadow-lg">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="p-2 rounded-lg bg-[#f59e0b]/15 text-[#fbbf24] shrink-0">
+                    <Tag className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-xs sm:text-sm font-bold text-[#cdd6f4] truncate">
+                      Métadonnées ID3 enrichies (Export MP3)
+                    </h3>
+                    <p className="text-[11px] text-[#a6adc8] mt-0.5 leading-relaxed">
+                      Incorpore automatiquement la biographie de l&apos;auteur, la date de création et la catégorie de chaque œuvre dans les tags ID3 (TIT1, TPE2, TEXT, TCON, COMM, TXXX).
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={includeRichId3Setting}
+                  onClick={() => handleToggleRichId3Setting(!includeRichId3Setting)}
+                  className={`min-h-[36px] px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer shrink-0 ${
+                    includeRichId3Setting
+                      ? 'bg-[#f59e0b] text-[#11111b] shadow-md'
+                      : 'bg-[#313244] text-[#a6adc8] hover:text-[#cdd6f4]'
+                  }`}
+                >
+                  {includeRichId3Setting ? '✓ Activé' : 'Désactivé'}
+                </button>
+              </div>
+
+              {includeRichId3Setting && (
+                <div className="space-y-2.5 pt-2 border-t border-[#313244]/80">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-[11px] font-semibold text-[#fbbf24]">
+                      Biographie de l&apos;auteur pour les fichiers MP3 :
+                    </label>
+                    <button
+                      type="button"
+                      onClick={handleResetAuthorBio}
+                      className="text-[10px] text-[#89b4fa] hover:underline cursor-pointer"
+                    >
+                      Réinitialiser par défaut
+                    </button>
+                  </div>
+
+                  <textarea
+                    rows={3}
+                    value={authorBioDraft}
+                    onChange={(e) => setAuthorBioDraft(e.target.value)}
+                    placeholder="Biographie de l'artiste ou du créateur du projet..."
+                    className="w-full p-2.5 rounded-xl bg-[#11111b] border border-[#313244] focus:border-[#f59e0b] text-xs text-[#cdd6f4] leading-relaxed resize-y outline-none"
+                  />
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-[10px] text-[#a6adc8] space-x-2">
+                      <span>Artiste : <strong className="text-[#cdd6f4]">Arona Mbodji (RidiaLArt)</strong></span>
+                      <span>·</span>
+                      <span>Atelier : <strong className="text-[#cdd6f4]">RidiaLArt-Vision</strong></span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleSaveAuthorBio}
+                      className="min-h-[34px] px-3.5 py-1.5 rounded-lg bg-[#f59e0b]/20 hover:bg-[#f59e0b]/30 border border-[#f59e0b]/50 text-[#fbbf24] text-[11px] font-bold cursor-pointer transition-colors"
+                    >
+                      Enregistrer la biographie
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Apparence, Thème Noir & Or et Fond d'écran */}
@@ -6749,7 +7649,7 @@ ${item.text}`;
             </div>
             {/* 9:16 Vertical Container */}
             <div className="relative w-full aspect-[9/16] max-h-[70vh] bg-black rounded-2xl overflow-hidden shadow-2xl border-2 border-[#89b4fa]/40 flex items-center justify-center">
-              <video
+              <ResolvedVideo
                 src={activeVideoModal.url}
                 controls
                 autoPlay

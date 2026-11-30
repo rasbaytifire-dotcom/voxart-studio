@@ -83,11 +83,16 @@ export async function renderStudioMixWithDucking(
     duckingAmountDb?: number;
     eqEnabled?: boolean;
     sampleRate?: number;
+    loop?: boolean;
+    loopCrossfadeDuration?: number;
   }
 ): Promise<AudioBuffer> {
   const sampleRate = options?.sampleRate || 44100;
-  const duration = Math.max(voiceBuffer.duration, backingBuffer.duration);
-  const totalFrames = Math.ceil(duration * sampleRate);
+  const loopEnabled = options?.loop !== false;
+  const duration = loopEnabled
+    ? Math.max(voiceBuffer.duration, backingBuffer.duration)
+    : Math.min(voiceBuffer.duration, backingBuffer.duration);
+  const totalFrames = Math.ceil(Math.max(duration, voiceBuffer.duration) * sampleRate);
 
   const offlineCtx = new OfflineAudioContext(2, totalFrames, sampleRate);
 
@@ -98,11 +103,13 @@ export async function renderStudioMixWithDucking(
   const voiceGain = offlineCtx.createGain();
   voiceGain.gain.value = options?.voiceVolume ?? 1.0;
 
-  // Backing source (looped if shorter than voice)
+  // Backing source (looped if shorter than voice and loop is enabled)
   const backingSource = offlineCtx.createBufferSource();
   backingSource.buffer = backingBuffer;
-  if (backingBuffer.duration < voiceBuffer.duration) {
+  if (loopEnabled && backingBuffer.duration < voiceBuffer.duration) {
     backingSource.loop = true;
+  } else {
+    backingSource.loop = false;
   }
 
   const backingMasterGain = offlineCtx.createGain();
@@ -156,6 +163,9 @@ export async function renderStudioMixWithDucking(
 
   voiceSource.start(0);
   backingSource.start(0);
+  if (!loopEnabled) {
+    backingSource.stop(Math.min(duration, backingBuffer.duration));
+  }
 
   return offlineCtx.startRendering();
 }

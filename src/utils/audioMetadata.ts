@@ -3,6 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { ARTIST_PROFILE } from '../data/ridialartPortfolio';
+
+export const ID3_RICH_META_STORAGE_KEY = 'voxart_id3_include_rich_project_metadata';
+export const ID3_CUSTOM_BIO_STORAGE_KEY = 'voxart_id3_author_bio';
+
 export interface AudioMetadataOptions {
   title?: string;
   artist?: string;
@@ -11,16 +16,76 @@ export interface AudioMetadataOptions {
   tags?: string[] | string;
   comment?: string;
   year?: string;
+  authorBio?: string;
+  creationDate?: string;
+  artworkCategory?: string;
+  includeAuthorDetails?: boolean;
 }
 
 export interface NormalizedAudioMetadata {
   title: string;
   artist: string;
   album: string;
+  albumArtist: string;
+  lyricist: string;
   genre: string;
+  artworkCategory: string;
   tagsList: string[];
   comment: string;
   year: string;
+  creationDate: string;
+  creationDateDayMonth: string;
+  authorBio: string;
+  includeRichDetails: boolean;
+}
+
+export function getDefaultAuthorBioForId3(): string {
+  return `${ARTIST_PROFILE.fullName} (${ARTIST_PROFILE.alias}) — ${ARTIST_PROFILE.atelier} · ${ARTIST_PROFILE.bio}`;
+}
+
+export function getAuthorBioForId3(): string {
+  if (typeof window === 'undefined') return getDefaultAuthorBioForId3();
+  try {
+    const saved = localStorage.getItem(ID3_CUSTOM_BIO_STORAGE_KEY);
+    if (saved && saved.trim().length > 0) return saved.trim();
+  } catch {
+    // ignore storage limits
+  }
+  return getDefaultAuthorBioForId3();
+}
+
+export function setAuthorBioForId3(bio: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const clean = bio.trim();
+    if (clean) {
+      localStorage.setItem(ID3_CUSTOM_BIO_STORAGE_KEY, clean);
+    } else {
+      localStorage.removeItem(ID3_CUSTOM_BIO_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage limits
+  }
+}
+
+export function getIncludeRichProjectId3Preference(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    const raw = localStorage.getItem(ID3_RICH_META_STORAGE_KEY);
+    if (raw === 'false') return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+export function setIncludeRichProjectId3Preference(enabled: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(ID3_RICH_META_STORAGE_KEY, enabled ? 'true' : 'false');
+  } catch {
+    // ignore storage limits
+  }
 }
 
 const AUDIO_EXT_REGEX = /\.(wav|mp3|ogg|webm|m4a|aac|bin|mp4)$/i;
@@ -74,37 +139,104 @@ function inferGenreFromFilename(name: string): string {
   return 'Voix Off & Studio';
 }
 
+function resolveCreationDateParts(rawDate?: string, fallbackYear?: string): {
+  isoDate: string;
+  year: string;
+  ddmm: string;
+  displayFr: string;
+} {
+  let parsed: Date | null = null;
+  if (rawDate && rawDate.trim()) {
+    const attempt = new Date(rawDate.trim());
+    if (!Number.isNaN(attempt.getTime())) {
+      parsed = attempt;
+    }
+  }
+  if (!parsed) {
+    parsed = new Date();
+  }
+  const yyyy = (fallbackYear && /^\d{4}$/.test(fallbackYear.trim()))
+    ? fallbackYear.trim()
+    : String(parsed.getFullYear());
+  const mm = String(parsed.getMonth() + 1).padStart(2, '0');
+  const dd = String(parsed.getDate()).padStart(2, '0');
+  return {
+    isoDate: `${yyyy}-${mm}-${dd}`,
+    year: yyyy,
+    ddmm: `${dd}${mm}`,
+    displayFr: `${dd}/${mm}/${yyyy}`,
+  };
+}
+
 export function resolveAudioMetadata(
   filenameOrTitle: string,
   overrides?: AudioMetadataOptions
 ): NormalizedAudioMetadata {
+  const includeRichDetails =
+    typeof overrides?.includeAuthorDetails === 'boolean'
+      ? overrides.includeAuthorDetails
+      : getIncludeRichProjectId3Preference();
+
   const title = (overrides?.title || '').trim() || deriveReadableTitleFromFilename(filenameOrTitle);
-  const artist = (overrides?.artist || '').trim() || 'VoxArt Studio';
+  const rawArtist = (overrides?.artist || '').trim();
+  const artist = includeRichDetails
+    ? !rawArtist || rawArtist === 'VoxArt Studio' || rawArtist === 'VoxArt Slam Studio'
+      ? `${ARTIST_PROFILE.fullName} · ${ARTIST_PROFILE.atelier}`
+      : rawArtist.includes(ARTIST_PROFILE.fullName)
+        ? rawArtist
+        : `${rawArtist} (${ARTIST_PROFILE.fullName})`
+    : rawArtist || 'VoxArt Studio';
+
   const album = (overrides?.album || '').trim() || 'VoxArt Studio';
-  const genre = (overrides?.genre || '').trim() || inferGenreFromFilename(filenameOrTitle || title);
-  const year = (overrides?.year || '').trim() || String(new Date().getFullYear());
+  const inferredGenre = (overrides?.genre || '').trim() || inferGenreFromFilename(filenameOrTitle || title);
+  const artworkCategory = (overrides?.artworkCategory || '').trim() || inferredGenre;
+  const genre = includeRichDetails ? artworkCategory : inferredGenre;
+  const dateParts = resolveCreationDateParts(overrides?.creationDate, overrides?.year);
+  const authorBio = includeRichDetails
+    ? (overrides?.authorBio || '').trim() || getAuthorBioForId3()
+    : '';
 
   const mergedTags = normalizeTagsList([
     'VoxArt',
     genre,
+    ...(artworkCategory && artworkCategory !== genre ? [artworkCategory] : []),
     ...(overrides?.album ? [overrides.album] : []),
     ...normalizeTagsList(overrides?.tags),
   ]);
 
   const tagsSummary = mergedTags.map((t) => `#${t.replace(/\s+/g, '')}`).join(' ');
   const customComment = (overrides?.comment || '').trim();
-  const comment = customComment
+  const baseComment = customComment
     ? `${customComment}${tagsSummary ? ` · ${tagsSummary}` : ''}`
     : tagsSummary || 'Créé avec VoxArt Studio';
+
+  const comment = includeRichDetails
+    ? [
+        `Catégorie de l'œuvre : ${artworkCategory}`,
+        `Date de création : ${dateParts.displayFr} (${dateParts.isoDate})`,
+        `Auteur : ${ARTIST_PROFILE.fullName} (${ARTIST_PROFILE.alias})`,
+        `Biographie : ${authorBio}`,
+        baseComment,
+      ]
+        .filter(Boolean)
+        .join(' | ')
+    : baseComment;
 
   return {
     title,
     artist,
     album,
+    albumArtist: includeRichDetails ? ARTIST_PROFILE.atelier : 'VoxArt Studio',
+    lyricist: includeRichDetails ? ARTIST_PROFILE.fullName : 'VoxArt Studio',
     genre,
+    artworkCategory,
     tagsList: mergedTags,
     comment,
-    year,
+    year: dateParts.year,
+    creationDate: dateParts.isoDate,
+    creationDateDayMonth: dateParts.ddmm,
+    authorBio,
+    includeRichDetails,
   };
 }
 
@@ -140,6 +272,32 @@ function buildId3v23TextFrame(frameId: string, value: string): Uint8Array {
   frame[9] = 0x00;
   frame[10] = 0x01; // UTF-16 with BOM
   frame.set(encoded, 11);
+
+  return frame;
+}
+
+function buildId3v23UserTextFrame(description: string, value: string): Uint8Array {
+  const descEncoded = encodeUtf16LeWithBom(description);
+  const valEncoded = encodeUtf16LeWithBom(value);
+  // [encoding=1][desc UTF-16LE w/ BOM][0x00, 0x00 null terminator][value UTF-16LE w/ BOM]
+  const payloadLen = 1 + descEncoded.length + 2 + valEncoded.length;
+  const frame = new Uint8Array(10 + payloadLen);
+
+  writeAscii(frame, 0, 'TXXX');
+  frame[4] = (payloadLen >>> 24) & 0xff;
+  frame[5] = (payloadLen >>> 16) & 0xff;
+  frame[6] = (payloadLen >>> 8) & 0xff;
+  frame[7] = payloadLen & 0xff;
+  frame[8] = 0x00;
+  frame[9] = 0x00;
+
+  let pos = 10;
+  frame[pos++] = 0x01;
+  frame.set(descEncoded, pos);
+  pos += descEncoded.length;
+  frame[pos++] = 0x00;
+  frame[pos++] = 0x00;
+  frame.set(valEncoded, pos);
 
   return frame;
 }
@@ -195,7 +353,7 @@ function stripLeadingId3v2Header(mp3Bytes: Uint8Array): Uint8Array {
 }
 
 /**
- * Embeds standard ID3v2.3 UTF-16 tags (Title, Artist, Album, Genre, Year, Comment/Tags)
+ * Embeds standard ID3v2.3 UTF-16 tags (Title, Artist, Album, Genre/Category, Creation Date, Author Biography, Comment/Tags)
  * into raw MPEG audio bytes so Android MediaStore, iOS Files, VLC & CapCut index the track cleanly.
  */
 export function embedId3v2TagsInMp3Bytes(
@@ -212,8 +370,21 @@ export function embedId3v2TagsInMp3Bytes(
     buildId3v23TextFrame('TALB', meta.album),
     buildId3v23TextFrame('TCON', meta.genre),
     buildId3v23TextFrame('TYER', meta.year),
-    buildId3v23CommentFrame(meta.comment),
   ];
+
+  if (meta.includeRichDetails) {
+    frames.push(
+      buildId3v23TextFrame('TPE2', meta.albumArtist),
+      buildId3v23TextFrame('TEXT', meta.lyricist),
+      buildId3v23TextFrame('TIT1', meta.artworkCategory),
+      buildId3v23TextFrame('TDAT', meta.creationDateDayMonth),
+      buildId3v23UserTextFrame('ARTWORK_CATEGORY', meta.artworkCategory),
+      buildId3v23UserTextFrame('CREATION_DATE', meta.creationDate),
+      buildId3v23UserTextFrame('AUTHOR_BIO', meta.authorBio)
+    );
+  }
+
+  frames.push(buildId3v23CommentFrame(meta.comment));
 
   const framesSize = frames.reduce((sum, f) => sum + f.length, 0);
   const header = new Uint8Array(10);
@@ -328,7 +499,7 @@ export function embedRiffInfoInWavBytes(
     buildRiffInfoSubchunk('IPRD', meta.album),
     buildRiffInfoSubchunk('IGNR', meta.genre),
     buildRiffInfoSubchunk('ICMT', meta.comment),
-    buildRiffInfoSubchunk('ICRD', meta.year),
+    buildRiffInfoSubchunk('ICRD', meta.includeRichDetails ? meta.creationDate : meta.year),
     buildRiffInfoSubchunk('ISFT', 'VoxArt Studio'),
   ];
 

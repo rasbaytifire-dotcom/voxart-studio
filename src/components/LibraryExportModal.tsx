@@ -21,7 +21,12 @@ import {
   getLibraryExportFormatPreference,
   setLibraryExportFormatPreference,
 } from '../utils/audioExport';
-import { deriveReadableTitleFromFilename } from '../utils/audioMetadata';
+import {
+  deriveReadableTitleFromFilename,
+  getAuthorBioForId3,
+  getIncludeRichProjectId3Preference,
+  setIncludeRichProjectId3Preference,
+} from '../utils/audioMetadata';
 
 export type LibraryExportDialogTarget =
   | {
@@ -30,11 +35,15 @@ export type LibraryExportDialogTarget =
       audioName: string;
       audioData: string;
       projectName?: string;
+      projectCategory?: string;
+      createdAt?: string;
     }
   | {
       kind: 'project_zip';
       title: string;
       projectName: string;
+      projectCategory?: string;
+      createdAt?: string;
       audioCount: number;
       textCount: number;
       estimatedWavBytes?: number;
@@ -90,6 +99,16 @@ function formatReadableBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} Mo`;
 }
 
+function normalizeIsoDateForInput(rawDate?: string): string {
+  if (rawDate && rawDate.trim()) {
+    const parsed = new Date(rawDate);
+    if (!Number.isNaN(parsed.getTime())) {
+      return parsed.toISOString().slice(0, 10);
+    }
+  }
+  return new Date().toISOString().slice(0, 10);
+}
+
 export const LibraryExportModal: React.FC<LibraryExportModalProps> = ({
   target,
   onClose,
@@ -103,19 +122,34 @@ export const LibraryExportModal: React.FC<LibraryExportModalProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [metaTitle, setMetaTitle] = useState('');
   const [metaTags, setMetaTags] = useState('');
+  const [metaCategory, setMetaCategory] = useState('');
+  const [metaCreationDate, setMetaCreationDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [includeRichId3, setIncludeRichId3] = useState<boolean>(() =>
+    getIncludeRichProjectId3Preference()
+  );
 
   useEffect(() => {
     if (target) {
       setSelectedFormat(getLibraryExportFormatPreference());
+      setIncludeRichId3(getIncludeRichProjectId3Preference());
       setIsExporting(false);
       setProgressText('');
       setErrorMessage(null);
       if (target.kind === 'audio') {
         setMetaTitle(deriveReadableTitleFromFilename(target.audioName));
         setMetaTags(target.projectName ? `VoxArt, ${target.projectName}` : 'VoxArt');
+        setMetaCategory(target.projectCategory || 'Slam & Poésie');
+        setMetaCreationDate(normalizeIsoDateForInput(target.createdAt));
+      } else if (target.kind === 'project_zip') {
+        setMetaTitle(target.projectName);
+        setMetaTags('');
+        setMetaCategory(target.projectCategory || 'Création Studio');
+        setMetaCreationDate(normalizeIsoDateForInput(target.createdAt));
       } else {
         setMetaTitle('');
         setMetaTags('');
+        setMetaCategory('Collection');
+        setMetaCreationDate(new Date().toISOString().slice(0, 10));
       }
     }
   }, [target]);
@@ -141,8 +175,15 @@ export const LibraryExportModal: React.FC<LibraryExportModalProps> = ({
     setLibraryExportFormatPreference(fmt);
   };
 
+  const handleToggleRichId3 = () => {
+    const next = !includeRichId3;
+    setIncludeRichId3(next);
+    setIncludeRichProjectId3Preference(next);
+  };
+
   const handleConfirm = async () => {
     if (isExporting) return;
+    setIncludeRichProjectId3Preference(includeRichId3);
     setIsExporting(true);
     setErrorMessage(null);
     setProgressText(
@@ -155,11 +196,16 @@ export const LibraryExportModal: React.FC<LibraryExportModalProps> = ({
     try {
       if (target.kind === 'audio') {
         const cleanTitle = metaTitle.trim() || deriveReadableTitleFromFilename(target.audioName);
+        const categoryVal = metaCategory.trim() || target.projectCategory || 'Voix Off & Studio';
         const metadata: AudioMetadataOptions = {
           title: cleanTitle,
           artist: 'VoxArt Studio',
           album: target.projectName || 'Bibliothèque VoxArt',
-          genre: 'Voix Off & Studio',
+          genre: categoryVal,
+          artworkCategory: categoryVal,
+          creationDate: metaCreationDate,
+          authorBio: includeRichId3 ? getAuthorBioForId3() : undefined,
+          includeAuthorDetails: includeRichId3,
           tags: metaTags,
         };
         await onExportSingleAudio({
@@ -205,7 +251,7 @@ export const LibraryExportModal: React.FC<LibraryExportModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-labelledby="library-export-modal-title"
-        className="w-full sm:max-w-md bg-[#1e1e2e] border-t sm:border border-[#313244] rounded-t-3xl sm:rounded-2xl p-5 space-y-4 shadow-2xl"
+        className="w-full sm:max-w-md max-h-[92vh] overflow-y-auto bg-[#1e1e2e] border-t sm:border border-[#313244] rounded-t-3xl sm:rounded-2xl p-5 space-y-4 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="w-10 h-1 bg-[#45475a] rounded-full mx-auto sm:hidden" />
@@ -281,36 +327,92 @@ export const LibraryExportModal: React.FC<LibraryExportModalProps> = ({
           )}
         </div>
 
-        {/* Embedded ID3 / Audio Tags for Phone Search */}
-        {target.kind === 'audio' && (
-          <div className="bg-[#181825] border border-[#313244] rounded-xl p-3 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-bold text-[#cdd6f4] flex items-center gap-1.5">
-                <Tag className="w-3.5 h-3.5 text-[#f59e0b]" />
-                <span>Titre &amp; Tags intégrés (recherche téléphone)</span>
-              </span>
-              <span className="text-[10px] text-[#a6adc8]">ID3 / Métadonnées</span>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <input
-                type="text"
-                value={metaTitle}
-                onChange={(e) => setMetaTitle(e.target.value)}
+        {/* Option ID3 enrichie : Biographie auteur, Date de création, Catégorie de l'œuvre */}
+        {hasAudioItems && (
+          <div className="bg-[#181825] border border-[#313244] rounded-xl p-3 space-y-2.5">
+            <div className="flex items-start justify-between gap-2.5">
+              <div className="min-w-0 space-y-0.5">
+                <span className="text-[11px] font-bold text-[#cdd6f4] flex items-center gap-1.5">
+                  <Tag className="w-3.5 h-3.5 text-[#f59e0b] shrink-0" />
+                  <span>Métadonnées ID3 de l&apos;auteur &amp; du projet</span>
+                </span>
+                <p className="text-[10px] text-[#a6adc8] leading-snug">
+                  Inclure automatiquement biographie de l&apos;auteur, date de création et catégorie de l&apos;œuvre lors de l&apos;export MP3.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={includeRichId3}
                 disabled={isExporting}
-                placeholder="Titre du morceau"
-                aria-label="Titre du morceau"
-                className="w-full px-2.5 py-1.5 rounded-lg bg-[#11111b] border border-[#313244] focus:border-[#89b4fa] outline-none text-xs text-[#cdd6f4] placeholder:text-[#6c7086]"
-              />
-              <input
-                type="text"
-                value={metaTags}
-                onChange={(e) => setMetaTags(e.target.value)}
-                disabled={isExporting}
-                placeholder="Tags (ex: VoxArt, Slam, Podcast)"
-                aria-label="Tags audio"
-                className="w-full px-2.5 py-1.5 rounded-lg bg-[#11111b] border border-[#313244] focus:border-[#89b4fa] outline-none text-xs text-[#cdd6f4] placeholder:text-[#6c7086]"
-              />
+                onClick={handleToggleRichId3}
+                className={`min-h-[32px] px-2.5 py-1 rounded-lg text-[10px] font-bold border transition-colors shrink-0 cursor-pointer ${
+                  includeRichId3
+                    ? 'bg-[#f59e0b]/20 border-[#f59e0b]/60 text-[#fbbf24]'
+                    : 'bg-[#11111b] border-[#313244] text-[#6c7086]'
+                }`}
+              >
+                {includeRichId3 ? 'Inclus' : 'Désactivé'}
+              </button>
             </div>
+
+            {target.kind === 'audio' && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 border-t border-[#313244]/60">
+                <input
+                  type="text"
+                  value={metaTitle}
+                  onChange={(e) => setMetaTitle(e.target.value)}
+                  disabled={isExporting}
+                  placeholder="Titre du morceau"
+                  aria-label="Titre du morceau"
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#11111b] border border-[#313244] focus:border-[#89b4fa] outline-none text-xs text-[#cdd6f4] placeholder:text-[#6c7086]"
+                />
+                <input
+                  type="text"
+                  value={metaTags}
+                  onChange={(e) => setMetaTags(e.target.value)}
+                  disabled={isExporting}
+                  placeholder="Tags (ex: VoxArt, Slam)"
+                  aria-label="Tags audio"
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#11111b] border border-[#313244] focus:border-[#89b4fa] outline-none text-xs text-[#cdd6f4] placeholder:text-[#6c7086]"
+                />
+                {includeRichId3 && (
+                  <>
+                    <input
+                      type="text"
+                      value={metaCategory}
+                      onChange={(e) => setMetaCategory(e.target.value)}
+                      disabled={isExporting}
+                      placeholder="Catégorie (ex: Slam & Poésie)"
+                      aria-label="Catégorie de l'œuvre"
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#11111b] border border-[#313244] focus:border-[#f59e0b] outline-none text-xs text-[#cdd6f4] placeholder:text-[#6c7086]"
+                    />
+                    <input
+                      type="date"
+                      value={metaCreationDate}
+                      onChange={(e) => setMetaCreationDate(e.target.value)}
+                      disabled={isExporting}
+                      aria-label="Date de création"
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#11111b] border border-[#313244] focus:border-[#f59e0b] outline-none text-xs text-[#cdd6f4] tabular-nums"
+                    />
+                  </>
+                )}
+              </div>
+            )}
+
+            {target.kind !== 'audio' && includeRichId3 && (
+              <div className="pt-1 border-t border-[#313244]/60 text-[10px] text-[#a6adc8] flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span>
+                  Catégorie : <strong className="text-[#cdd6f4]">{metaCategory}</strong>
+                </span>
+                <span>
+                  Date : <strong className="text-[#cdd6f4] tabular-nums">{metaCreationDate}</strong>
+                </span>
+                <span>
+                  Auteur : <strong className="text-[#fbbf24]">RidiaLArt · Arona Mbodji</strong>
+                </span>
+              </div>
+            )}
           </div>
         )}
 

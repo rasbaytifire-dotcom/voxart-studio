@@ -23,11 +23,14 @@ import {
   triggerSafeDownload,
 } from '../utils/audioExport';
 import { LibraryExportDialogTarget, LibraryExportModal } from './LibraryExportModal';
+import { getAuthorBioForId3, getIncludeRichProjectId3Preference } from '../utils/audioMetadata';
 
 export interface SavedAudioItem {
   id: number;
   name: string;
   data: string;
+  createdAt?: string;
+  subCategory?: string;
 }
 
 export interface SavedTextItem {
@@ -596,12 +599,18 @@ export const LibraryManager: React.FC<LibraryManagerProps> = ({
 
           for (const audio of pData.audios || []) {
             processedAudio++;
+            const includeRich = getIncludeRichProjectId3Preference();
+            const artworkCat = pData.category || audio.subCategory || 'Voix Off & Studio';
             const trackMeta = {
               title: audio.name,
               artist: 'VoxArt Studio',
               album: projName,
-              genre: 'Voix Off & Studio',
-              tags: ['VoxArt', projName, norm].filter(Boolean),
+              genre: artworkCat,
+              artworkCategory: artworkCat,
+              creationDate: audio.createdAt || pData.createdAt || pData.updatedAt || new Date().toISOString(),
+              authorBio: includeRich ? getAuthorBioForId3() : undefined,
+              includeAuthorDetails: includeRich,
+              tags: ['VoxArt', projName, artworkCat, norm].filter(Boolean),
             };
             if (exportFormat === 'mp3') {
               onProgress(`Encodage MP3 (${processedAudio}/${audioCount}) : ${audio.name}...`);
@@ -1369,6 +1378,8 @@ export const LibraryManager: React.FC<LibraryManagerProps> = ({
                   kind: 'project_zip',
                   title: `Projet « ${proj} »`,
                   projectName: proj,
+                  projectCategory: pData.category || 'Création Studio',
+                  createdAt: pData.createdAt || pData.updatedAt,
                   audioCount: pData.audios?.length || 0,
                   textCount: pData.texts?.length || 0,
                   estimatedWavBytes,
@@ -1484,6 +1495,8 @@ export const LibraryManager: React.FC<LibraryManagerProps> = ({
                             audioName: item.name,
                             audioData: item.data,
                             projectName: proj,
+                            projectCategory: pData.category || item.subCategory || 'Voix Off & Studio',
+                            createdAt: item.createdAt || pData.createdAt || pData.updatedAt,
                           })
                         }
                         className="px-2 py-0.5 rounded bg-[#313244] hover:bg-[#45475a] text-[#a6e3a1] text-[11px] font-semibold flex items-center gap-1 cursor-pointer"

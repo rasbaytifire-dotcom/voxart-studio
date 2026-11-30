@@ -14,6 +14,7 @@ import {
 } from '../utils/africanAudioEngine';
 import { cleanTextForSpeech } from '../utils/textCleaner';
 import {
+  adaptAudioDurationToTarget,
   audioBufferToWavBlob,
   compressWavForUpload,
   presentReadyDownload,
@@ -455,6 +456,8 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   const [musicAudioBlob, setMusicAudioBlob] = useState<Blob | null>(null);
   const [isPreparingMusic, setIsPreparingMusic] = useState<boolean>(false);
   const [customMusicName, setCustomMusicName] = useState<string | null>(null);
+  const [musicDuration, setMusicDuration] = useState<number>(0);
+  const [isAdaptingVoiceover, setIsAdaptingVoiceover] = useState<boolean>(false);
 
   // Cover Visual / Artwork & Output Aspect Ratio State (for Audio + Voiceover + Image + Subtitles Video)
   const [coverImageUrl, setCoverImageUrl] = useState<string | null>(null);
@@ -528,6 +531,23 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       cancelled = true;
     };
   }, [initialVoiceoverFile]);
+
+  // Measure loaded background music track duration so voice-over can adapt to it
+  useEffect(() => {
+    if (!musicAudioBlob) {
+      setMusicDuration(0);
+      return;
+    }
+    let cancelled = false;
+    measureAudioBlobDuration(musicAudioBlob).then((dur) => {
+      if (!cancelled && dur > 0) {
+        setMusicDuration(dur);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [musicAudioBlob]);
 
   // React to initialText passed from Home Studio or phone share/open-with
   useEffect(() => {
@@ -1778,6 +1798,66 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
     setCustomMusicName(musicF.name);
     addToast(`Musique "${musicF.name}" chargée !`, 'success');
     e.target.value = '';
+  };
+
+  const targetTrackDurationSec = duration > 1.5 ? duration : musicDuration;
+
+  const handleAdaptVoiceoverToTrackDuration = async () => {
+    if (!voiceoverAudioBlob) {
+      addToast("Chargez ou générez d'abord une voix off.", 'info');
+      return;
+    }
+    if (targetTrackDurationSec < 1.5) {
+      addToast("Importez d'abord un morceau audio, une musique ou une vidéo dont la durée est connue.", 'info');
+      return;
+    }
+    const desiredVoiceDur = Math.max(1.5, targetTrackDurationSec - Math.max(0, voiceDelaySeconds));
+    setIsAdaptingVoiceover(true);
+    try {
+      const prevDur = voiceoverDuration > 0 ? voiceoverDuration : await measureAudioBlobDuration(voiceoverAudioBlob);
+      const res = await adaptAudioDurationToTarget(
+        voiceoverAudioBlob,
+        desiredVoiceDur,
+        prevDur > 0 ? prevDur : undefined
+      );
+
+      if (voiceoverAudioUrl?.startsWith('blob:')) URL.revokeObjectURL(voiceoverAudioUrl);
+      const nextUrl = URL.createObjectURL(res.blob);
+      setVoiceoverAudioBlob(res.blob);
+      setVoiceoverAudioUrl(nextUrl);
+      setVoiceoverDuration(res.durationSec);
+
+      if (rawText.trim()) {
+        const { segments: synced } = buildVoiceSynchronizedSRT(rawText, res.durationSec, voiceDelaySeconds);
+        if (synced.length > 0) setSegments(synced);
+      } else if (prevDur > 0 && segments.length > 0) {
+        const scale = res.durationSec / prevDur;
+        setSegments((prev) =>
+          prev.map((s) => ({
+            ...s,
+            start: Number((s.start * scale).toFixed(2)),
+            end: Number(Math.max(s.start * scale + 0.2, s.end * scale).toFixed(2)),
+          }))
+        );
+      }
+
+      if (res.clamped) {
+        addToast(
+          `Voix off adaptée au maximum naturel (${res.durationSec.toFixed(1)}s pour un morceau de ${targetTrackDurationSec.toFixed(1)}s) afin de préserver un timbre naturel.`,
+          'info'
+        );
+      } else {
+        addToast(
+          `Voix off adaptée à la durée du morceau (${res.durationSec.toFixed(1)}s, hauteur préservée) !`,
+          'success'
+        );
+      }
+    } catch (err: any) {
+      console.error('Voiceover adapt error:', err);
+      addToast(err?.message || "Erreur lors de l'adaptation de la durée vocale.", 'error');
+    } finally {
+      setIsAdaptingVoiceover(false);
+    }
   };
 
   // Render & Export final assembled MP4 video:
@@ -3102,6 +3182,27 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
             </div>
 
             <audio controls src={voiceoverAudioUrl} className="w-full h-9 accent-[#a6e3a1]" />
+
+            {targetTrackDurationSec >= 2 && voiceoverAudioBlob && (
+              <button
+                type="button"
+                onClick={handleAdaptVoiceoverToTrackDuration}
+                disabled={isAdaptingVoiceover}
+                className="w-full min-h-[36px] px-3 py-1.5 rounded-lg bg-[#89b4fa]/15 hover:bg-[#89b4fa]/25 border border-[#89b4fa]/45 text-[#89b4fa] text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                title="Adapte la vitesse de la voix off à la durée du morceau sans altérer le timbre vocal"
+              >
+                {isAdaptingVoiceover ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Clock className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {isAdaptingVoiceover
+                    ? 'Adaptation de la voix off en cours...'
+                    : `Adapter la voix off (${voiceoverDuration > 0 ? `${voiceoverDuration.toFixed(1)}s` : 'auto'}) à la durée du morceau (${targetTrackDurationSec.toFixed(1)}s)`}
+                </span>
+              </button>
+            )}
           </div>
         )}
 
