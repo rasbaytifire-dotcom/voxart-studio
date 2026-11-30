@@ -484,14 +484,62 @@ export default function App() {
   const [libNewProjectName, setLibNewProjectName] = useState('');
   const [classicLibSearch, setClassicLibSearch] = useState('');
   const [classicSubCategory, setClassicSubCategory] = useState<'all' | MediaSubCategory>('all');
-  const [defaultLibraryFilter, setDefaultLibraryFilter] = useState<MediaCategoryTab>(() => {
+  const [libraryFolders, setLibraryFolders] = useState<string[]>(() => {
     try {
-      const saved = localStorage.getItem('voxart_library_default_filter');
-      return saved === 'audios' || saved === 'texts' || saved === 'videos' || saved === 'images' ? saved : 'all';
+      const raw = localStorage.getItem('voxart_library_folders');
+      return raw ? JSON.parse(raw) : ['Racine', 'Slam', 'Poésie', 'Saison 1'];
     } catch {
-      return 'all';
+      return ['Racine', 'Slam', 'Poésie'];
     }
   });
+
+  const handleCreateFolder = (folderPath: string) => {
+    const trimmed = folderPath.trim();
+    if (!trimmed) return;
+    if (libraryFolders.includes(trimmed)) {
+      showToast("Ce dossier existe déjà.", "info");
+      return;
+    }
+    const updated = [...libraryFolders, trimmed];
+    setLibraryFolders(updated);
+    try {
+      localStorage.setItem('voxart_library_folders', JSON.stringify(updated));
+    } catch {}
+    showToast(`Dossier "${trimmed}" créé avec succès !`, "success");
+  };
+
+  const handleDeleteFolder = (folderPath: string) => {
+    if (folderPath === 'Racine') {
+      showToast("Impossible de supprimer le dossier Racine.", "error");
+      return;
+    }
+    const updatedFolders = libraryFolders.filter(f => f !== folderPath);
+    setLibraryFolders(updatedFolders);
+    try {
+      localStorage.setItem('voxart_library_folders', JSON.stringify(updatedFolders));
+    } catch {}
+    const updatedLib = { ...library };
+    Object.keys(updatedLib).forEach(proj => {
+      if (updatedLib[proj]?.folderPath === folderPath) {
+        updatedLib[proj] = { ...updatedLib[proj], folderPath: 'Racine' };
+      }
+    });
+    void saveLibraryToStorage(updatedLib);
+    showToast(`Dossier "${folderPath}" supprimé.`, "info");
+  };
+
+  const handleMoveProjectToFolder = (projectName: string, folderPath: string) => {
+    if (!library[projectName]) return;
+    const updated = {
+      ...library,
+      [projectName]: {
+        ...library[projectName],
+        folderPath: folderPath || 'Racine'
+      }
+    };
+    void saveLibraryToStorage(updated);
+    showToast(`Projet "${projectName}" déplacé vers "${folderPath || 'Racine'}".`, "success");
+  };
   const [classicLibCategory, setClassicLibCategory] = useState<MediaCategoryTab>(() => {
     try {
       const saved = localStorage.getItem('voxart_library_default_filter');
@@ -5901,6 +5949,10 @@ ${item.text}`;
         {currentView === 'library' && interfaceMode === 'hub' && (
           <LibraryHubView
             library={library}
+            folders={libraryFolders}
+            onCreateFolder={handleCreateFolder}
+            onDeleteFolder={handleDeleteFolder}
+            onMoveProjectToFolder={handleMoveProjectToFolder}
             defaultCategoryFilter={defaultLibraryFilter}
             onCategoryFilterChange={(cat) => handleChangeDefaultLibraryFilter(cat, false)}
             newProjectName={libNewProjectName}

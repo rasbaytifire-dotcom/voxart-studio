@@ -113,6 +113,10 @@ interface LibraryHubViewProps {
     audioItem?: LibraryAudioItem | null;
     focusSection?: 'subtitles' | 'voiceover' | 'mic';
   }) => void;
+  folders?: string[];
+  onCreateFolder?: (folderPath: string) => void;
+  onDeleteFolder?: (folderPath: string) => void;
+  onMoveProjectToFolder?: (projectName: string, folderPath: string) => void;
 }
 
 export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
@@ -153,6 +157,10 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
   onDeleteImage,
   onSaveImageToGallery,
   onOpenProjectVideoStudio,
+  folders = ['Racine', 'Slam', 'Poésie'],
+  onCreateFolder,
+  onDeleteFolder,
+  onMoveProjectToFolder,
 }) => {
   const projectNames = useMemo(() => Object.keys(library), [library]);
 
@@ -162,6 +170,9 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
   const [hubCategoryFilter, setHubCategoryFilter] = useState<MediaCategoryTab>(defaultCategoryFilter);
   const [subCategoryFilter, setSubCategoryFilter] = useState<'all' | MediaSubCategory>('all');
   const [projectSearchQuery, setProjectSearchQuery] = useState('');
+  const [activeFolderPath, setActiveFolderPath] = useState<string>('all');
+  const [showCreateFolderModal, setShowCreateFolderModal] = useState<boolean>(false);
+  const [newFolderName, setNewFolderName] = useState<string>('');
 
   useEffect(() => {
     setHubCategoryFilter(defaultCategoryFilter);
@@ -227,6 +238,13 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
   const filteredHubProjects = useMemo(() => {
     const q = hubSearchQuery.trim().toLowerCase();
     return projectNames
+      .filter((proj) => {
+        if (activeFolderPath !== 'all') {
+          const pFolder = library[proj]?.folderPath || 'Racine';
+          if (pFolder !== activeFolderPath && !pFolder.startsWith(activeFolderPath + '/')) return false;
+        }
+        return true;
+      })
       .map((proj) => {
         const pData = library[proj];
         const audios = pData?.audios || [];
@@ -1837,6 +1855,81 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
         </button>
       </div>
 
+      {/* GESTIONNAIRE DE DOSSIERS & HIÉRARCHIE IMBRIQUÉE */}
+      <div className="bg-[#1e1e2e] border border-[#313244] rounded-2xl p-3 space-y-2.5">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Folder className="w-4 h-4 text-[#89b4fa]" />
+            <span className="text-xs font-bold text-[#cdd6f4]">Dossiers &amp; Organisation</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowCreateFolderModal(true)}
+            className="min-h-[36px] px-2.5 py-1 rounded-xl bg-[#89b4fa]/15 hover:bg-[#89b4fa]/25 text-[#89b4fa] border border-[#89b4fa]/30 text-xs font-bold flex items-center gap-1 cursor-pointer"
+          >
+            <FolderPlus className="w-3.5 h-3.5" />
+            <span>Nouveau dossier</span>
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+          <button
+            type="button"
+            onClick={() => setActiveFolderPath('all')}
+            className={`shrink-0 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer flex items-center gap-1.5 ${
+              activeFolderPath === 'all'
+                ? 'bg-[#89b4fa] text-[#11111b] border-[#89b4fa]'
+                : 'bg-[#181825] text-[#a6adc8] border-[#313244] hover:text-[#cdd6f4]'
+            }`}
+          >
+            <Folder className="w-3.5 h-3.5" />
+            <span>Tous les dossiers ({projectNames.length})</span>
+          </button>
+
+          {(folders || ['Racine', 'Slam', 'Poésie']).map((folder) => {
+            const isSelected = activeFolderPath === folder;
+            const count = projectNames.filter(p => (library[p]?.folderPath || 'Racine') === folder).length;
+            return (
+              <div
+                key={folder}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const proj = e.dataTransfer.getData('text/plain');
+                  if (proj && onMoveProjectToFolder) {
+                    onMoveProjectToFolder(proj, folder);
+                  }
+                }}
+                className={`shrink-0 flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all cursor-pointer ${
+                  isSelected
+                    ? 'bg-[#f59e0b] text-[#11111b] border-[#f59e0b]'
+                    : 'bg-[#181825] text-[#a6adc8] border-[#313244] hover:border-[#89b4fa]/50 hover:text-[#cdd6f4]'
+                }`}
+                onClick={() => setActiveFolderPath(folder)}
+                title="Glissez-déposez un projet ici pour le ranger"
+              >
+                <Folder className="w-3.5 h-3.5" />
+                <span>{folder}</span>
+                <span className="opacity-80 tabular-nums">({count})</span>
+                {folder !== 'Racine' && onDeleteFolder && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onDeleteFolder(folder);
+                    }}
+                    className="ml-1 p-0.5 rounded hover:bg-black/20 text-red-400"
+                    title="Supprimer ce dossier"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
       {/* Barre de recherche et filtres de catégorie */}
       {projectNames.length > 0 && (
         <div className="bg-[#1e1e2e] border border-[#313244] rounded-2xl p-3 space-y-2.5">
@@ -1960,18 +2053,30 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
             const videoCount = pData.videos?.length || 0;
 
             return (
-              <button
+              <div
                 key={proj}
-                type="button"
-                onClick={() => openProject(proj)}
-                className="group text-left p-4 rounded-2xl bg-[#1e1e2e] border border-[#313244] hover:border-[#89b4fa]/60 active:scale-[0.98] transition-all flex items-center justify-between gap-3 min-h-[84px] cursor-pointer"
+                draggable
+                onDragStart={(e) => {
+                  e.dataTransfer.setData('text/plain', proj);
+                  e.dataTransfer.effectAllowed = 'move';
+                }}
+                className="group text-left p-4 rounded-2xl bg-[#1e1e2e] border border-[#313244] hover:border-[#89b4fa]/60 active:scale-[0.98] transition-all flex items-center justify-between gap-3 min-h-[84px] cursor-grab active:cursor-grabbing"
               >
-                <div className="flex items-center gap-3 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => openProject(proj)}
+                  className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
+                >
                   <div className="w-10 h-10 rounded-xl bg-[#89b4fa]/15 text-[#89b4fa] flex items-center justify-center shrink-0">
                     <Folder className="w-5 h-5" />
                   </div>
-                  <div className="min-w-0">
-                    <div className="text-sm font-semibold text-[#cdd6f4] truncate">{proj}</div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <div className="text-sm font-semibold text-[#cdd6f4] truncate">{proj}</div>
+                      <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-[#313244] text-[#fbbf24] font-mono">
+                        📁 {pData.folderPath || 'Racine'}
+                      </span>
+                    </div>
                     <div className="text-xs text-[#a6adc8] tabular-nums truncate mt-0.5">
                       {audioCount} audio{audioCount > 1 ? 's' : ''} · {textCount} script
                       {textCount > 1 ? 's' : ''} · {imageCount} photo{imageCount > 1 ? 's' : ''} · {videoCount} vidéo{videoCount > 1 ? 's' : ''}
@@ -1982,11 +2087,86 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                       </div>
                     )}
                   </div>
+                </button>
+
+                <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                  <select
+                    value={pData.folderPath || 'Racine'}
+                    onChange={(e) => {
+                      onMoveProjectToFolder?.(proj, e.target.value);
+                    }}
+                    className="text-[10px] bg-[#181825] text-[#a6adc8] border border-[#313244] rounded-lg px-2 py-1 focus:outline-none cursor-pointer"
+                    title="Déplacer vers un dossier"
+                  >
+                    {(folders || ['Racine', 'Slam', 'Poésie']).map(f => (
+                      <option key={f} value={f}>{f}</option>
+                    ))}
+                  </select>
+                  <ChevronRight className="w-4 h-4 text-[#6c7086] group-hover:text-[#cdd6f4] transition-colors shrink-0" />
                 </div>
-                <ChevronRight className="w-4 h-4 text-[#6c7086] group-hover:text-[#cdd6f4] transition-colors shrink-0" />
-              </button>
+              </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Modal Création de Dossier */}
+      {showCreateFolderModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-4"
+          onClick={() => setShowCreateFolderModal(false)}
+        >
+          <div
+            className="w-full sm:max-w-sm bg-[#1e1e2e] border-t sm:border border-[#313244] rounded-t-3xl sm:rounded-2xl p-5 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="w-10 h-1 bg-[#45475a] rounded-full mx-auto sm:hidden" />
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-[#cdd6f4]">Nouveau dossier</h3>
+              <button
+                type="button"
+                onClick={() => setShowCreateFolderModal(false)}
+                className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-[#a6adc8] hover:text-white hover:bg-[#313244] cursor-pointer"
+                aria-label="Fermer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <input
+              type="text"
+              value={newFolderName}
+              onChange={(e) => setNewFolderName(e.target.value)}
+              placeholder="Nom du dossier (ex: Poésie/Saison 2)..."
+              autoFocus
+              className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#181825] border border-[#313244] focus:border-[#89b4fa] focus:outline-none text-sm text-[#cdd6f4]"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  const trimmed = newFolderName.trim();
+                  if (trimmed && onCreateFolder) {
+                    onCreateFolder(trimmed);
+                    setNewFolderName('');
+                    setShowCreateFolderModal(false);
+                  }
+                }
+              }}
+            />
+
+            <button
+              type="button"
+              onClick={() => {
+                const trimmed = newFolderName.trim();
+                if (trimmed && onCreateFolder) {
+                  onCreateFolder(trimmed);
+                  setNewFolderName('');
+                  setShowCreateFolderModal(false);
+                }
+              }}
+              className="w-full min-h-[48px] rounded-xl bg-[#89b4fa] hover:bg-[#b4befe] text-[#11111b] font-bold text-sm cursor-pointer transition-colors"
+            >
+              Créer le dossier
+            </button>
+          </div>
         </div>
       )}
 
