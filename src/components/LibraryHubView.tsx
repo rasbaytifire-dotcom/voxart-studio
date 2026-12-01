@@ -114,7 +114,7 @@ interface LibraryHubViewProps {
     focusSection?: 'subtitles' | 'voiceover' | 'mic';
   }) => void;
   folders?: string[];
-  onCreateFolder?: (folderPath: string) => void;
+  onCreateFolder?: (folderPath: string, parentPath?: string) => void;
   onDeleteFolder?: (folderPath: string) => void;
   onMoveProjectToFolder?: (projectName: string, folderPath: string) => void;
 }
@@ -172,7 +172,94 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
   const [projectSearchQuery, setProjectSearchQuery] = useState('');
   const [activeFolderPath, setActiveFolderPath] = useState<string>('all');
   const [showCreateFolderModal, setShowCreateFolderModal] = useState<boolean>(false);
+  const [folderModalMode, setFolderModalMode] = useState<'folder' | 'subfolder'>('folder');
+  const [folderModalParent, setFolderModalParent] = useState<string>('Racine');
   const [newFolderName, setNewFolderName] = useState<string>('');
+  const [dragOverFolder, setDragOverFolder] = useState<string | null>(null);
+
+  const normalizeFolderPath = (raw: string): string => {
+    const cleaned = (raw || '')
+      .replace(/\s*>\s*/g, '/')
+      .replace(/\\/g, '/')
+      .split('/')
+      .map((s) => s.trim())
+      .filter((s) => s && s !== 'Racine');
+    return cleaned.length === 0 ? 'Racine' : cleaned.join('/');
+  };
+
+  const formatFolderDisplay = (path: string): string => {
+    const norm = normalizeFolderPath(path);
+    return norm === 'Racine' ? 'Racine' : norm.split('/').join(' > ');
+  };
+
+  const allNormalizedFolders = useMemo(() => {
+    const set = new Set<string>(['Racine']);
+    (folders || []).forEach((f) => {
+      const norm = normalizeFolderPath(f);
+      if (norm === 'Racine') return;
+      const parts = norm.split('/');
+      for (let i = 1; i <= parts.length; i++) {
+        set.add(parts.slice(0, i).join('/'));
+      }
+    });
+    projectNames.forEach((p) => {
+      const raw = library[p]?.folderPath;
+      if (raw) {
+        const norm = normalizeFolderPath(raw);
+        if (norm !== 'Racine') {
+          const parts = norm.split('/');
+          for (let i = 1; i <= parts.length; i++) {
+            set.add(parts.slice(0, i).join('/'));
+          }
+        }
+      }
+    });
+    const list = Array.from(set).filter((f) => f !== 'Racine').sort((a, b) => a.localeCompare(b, 'fr'));
+    return ['Racine', ...list];
+  }, [folders, projectNames, library]);
+
+  const displayedChildFolders = useMemo(() => {
+    if (activeFolderPath === 'all' || activeFolderPath === 'Racine') {
+      return allNormalizedFolders.filter((f) => f !== 'Racine' && !f.includes('/'));
+    }
+    const prefix = `${activeFolderPath}/`;
+    return allNormalizedFolders.filter(
+      (f) => f.startsWith(prefix) && !f.slice(prefix.length).includes('/')
+    );
+  }, [allNormalizedFolders, activeFolderPath]);
+
+  const activeBreadcrumbSegments = useMemo(() => {
+    if (activeFolderPath === 'all' || activeFolderPath === 'Racine') return [];
+    const parts = normalizeFolderPath(activeFolderPath).split('/');
+    return parts.map((label, idx) => ({
+      label,
+      path: parts.slice(0, idx + 1).join('/'),
+    }));
+  }, [activeFolderPath]);
+
+  const countProjectsInFolderTree = (folderPath: string): number => {
+    const norm = normalizeFolderPath(folderPath);
+    return projectNames.filter((p) => {
+      const pf = normalizeFolderPath(library[p]?.folderPath || 'Racine');
+      if (norm === 'Racine') return pf === 'Racine';
+      return pf === norm || pf.startsWith(`${norm}/`);
+    }).length;
+  };
+
+  const openCreateFolderDialog = (mode: 'folder' | 'subfolder') => {
+    setFolderModalMode(mode);
+    if (mode === 'subfolder') {
+      const defaultParent =
+        activeFolderPath !== 'all'
+          ? activeFolderPath
+          : allNormalizedFolders.find((f) => f !== 'Racine') || 'Racine';
+      setFolderModalParent(defaultParent);
+    } else {
+      setFolderModalParent('Racine');
+    }
+    setNewFolderName('');
+    setShowCreateFolderModal(true);
+  };
 
   useEffect(() => {
     setHubCategoryFilter(defaultCategoryFilter);
@@ -1856,70 +1943,204 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
       </div>
 
       {/* GESTIONNAIRE DE DOSSIERS & HIÉRARCHIE IMBRIQUÉE */}
-      <div className="bg-[#1e1e2e] border border-[#313244] rounded-2xl p-3 space-y-2.5">
-        <div className="flex items-center justify-between">
+      <div className="bg-[#1e1e2e] border border-[#313244] rounded-2xl p-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Folder className="w-4 h-4 text-[#89b4fa]" />
             <span className="text-xs font-bold text-[#cdd6f4]">Dossiers &amp; Organisation</span>
           </div>
-          <button
-            type="button"
-            onClick={() => setShowCreateFolderModal(true)}
-            className="min-h-[36px] px-2.5 py-1 rounded-xl bg-[#89b4fa]/15 hover:bg-[#89b4fa]/25 text-[#89b4fa] border border-[#89b4fa]/30 text-xs font-bold flex items-center gap-1 cursor-pointer"
-          >
-            <FolderPlus className="w-3.5 h-3.5" />
-            <span>Nouveau dossier</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => openCreateFolderDialog('folder')}
+              className="min-h-[36px] px-2.5 py-1 rounded-xl bg-[#89b4fa]/15 hover:bg-[#89b4fa]/25 text-[#89b4fa] border border-[#89b4fa]/30 text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors"
+            >
+              <FolderPlus className="w-3.5 h-3.5" />
+              <span>Nouveau dossier</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openCreateFolderDialog('subfolder')}
+              className="min-h-[36px] px-2.5 py-1 rounded-xl bg-[#f59e0b]/15 hover:bg-[#f59e0b]/25 text-[#fbbf24] border border-[#f59e0b]/40 text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors"
+              title="Créer un sous-dossier imbriqué (ex: Slam > 2026 > Janvier)"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Créer sous-dossier</span>
+            </button>
+          </div>
         </div>
 
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+        {/* Fil d'Ariane hiérarchique (cliquable et cible de glisser-déposer) */}
+        <div className="flex items-center gap-1 overflow-x-auto pb-1 text-xs">
           <button
             type="button"
             onClick={() => setActiveFolderPath('all')}
-            className={`shrink-0 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer flex items-center gap-1.5 ${
+            className={`shrink-0 px-2.5 py-1.5 rounded-xl font-semibold border transition-colors cursor-pointer flex items-center gap-1.5 ${
               activeFolderPath === 'all'
                 ? 'bg-[#89b4fa] text-[#11111b] border-[#89b4fa]'
                 : 'bg-[#181825] text-[#a6adc8] border-[#313244] hover:text-[#cdd6f4]'
             }`}
           >
             <Folder className="w-3.5 h-3.5" />
-            <span>Tous les dossiers ({projectNames.length})</span>
+            <span>Tous ({projectNames.length})</span>
           </button>
 
-          {(folders || ['Racine', 'Slam', 'Poésie']).map((folder) => {
-            const isSelected = activeFolderPath === folder;
-            const count = projectNames.filter(p => (library[p]?.folderPath || 'Racine') === folder).length;
+          <ChevronRight className="w-3.5 h-3.5 text-[#585b70] shrink-0" />
+
+          <button
+            type="button"
+            onClick={() => setActiveFolderPath('Racine')}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragOverFolder('Racine');
+            }}
+            onDragLeave={() => setDragOverFolder(null)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragOverFolder(null);
+              const proj = e.dataTransfer.getData('text/plain');
+              if (proj && onMoveProjectToFolder) {
+                onMoveProjectToFolder(proj, 'Racine');
+              }
+            }}
+            className={`shrink-0 px-2.5 py-1.5 rounded-xl font-semibold border transition-all cursor-pointer flex items-center gap-1 ${
+              dragOverFolder === 'Racine'
+                ? 'ring-2 ring-[#89b4fa] bg-[#89b4fa]/20 text-[#cdd6f4] border-[#89b4fa]'
+                : activeFolderPath === 'Racine'
+                ? 'bg-[#f59e0b] text-[#11111b] border-[#f59e0b]'
+                : 'bg-[#181825] text-[#a6adc8] border-[#313244] hover:text-[#cdd6f4]'
+            }`}
+            title="Glissez un projet ici pour le remettre à la Racine"
+          >
+            <span>Racine ({countProjectsInFolderTree('Racine')})</span>
+          </button>
+
+          {activeBreadcrumbSegments.map((seg, idx) => {
+            const isLast = idx === activeBreadcrumbSegments.length - 1;
+            const isOver = dragOverFolder === seg.path;
+            return (
+              <React.Fragment key={seg.path}>
+                <ChevronRight className="w-3.5 h-3.5 text-[#585b70] shrink-0" />
+                <button
+                  type="button"
+                  onClick={() => setActiveFolderPath(seg.path)}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragOverFolder(seg.path);
+                  }}
+                  onDragLeave={() => setDragOverFolder(null)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragOverFolder(null);
+                    const proj = e.dataTransfer.getData('text/plain');
+                    if (proj && onMoveProjectToFolder) {
+                      onMoveProjectToFolder(proj, seg.path);
+                    }
+                  }}
+                  className={`shrink-0 px-2.5 py-1.5 rounded-xl font-semibold border transition-all cursor-pointer flex items-center gap-1 ${
+                    isOver
+                      ? 'ring-2 ring-[#89b4fa] bg-[#89b4fa]/20 text-[#cdd6f4] border-[#89b4fa]'
+                      : isLast
+                      ? 'bg-[#f59e0b] text-[#11111b] border-[#f59e0b]'
+                      : 'bg-[#181825] text-[#a6adc8] border-[#313244] hover:text-[#cdd6f4]'
+                  }`}
+                  title={`Ouvrir ou déposer dans ${formatFolderDisplay(seg.path)}`}
+                >
+                  <span>{seg.label}</span>
+                  <span className="opacity-75 tabular-nums">({countProjectsInFolderTree(seg.path)})</span>
+                </button>
+              </React.Fragment>
+            );
+          })}
+        </div>
+
+        {/* Sous-dossiers du niveau courant (cibles de glisser-déposer) */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {activeFolderPath !== 'all' && activeFolderPath !== 'Racine' && (
+            <button
+              type="button"
+              onClick={() => {
+                const parts = normalizeFolderPath(activeFolderPath).split('/');
+                if (parts.length <= 1) {
+                  setActiveFolderPath('all');
+                } else {
+                  setActiveFolderPath(parts.slice(0, -1).join('/'));
+                }
+              }}
+              className="px-2.5 py-1.5 rounded-xl bg-[#181825] border border-[#313244] hover:border-[#89b4fa]/50 text-xs font-semibold text-[#a6adc8] hover:text-[#cdd6f4] flex items-center gap-1 cursor-pointer"
+              title="Remonter d'un niveau"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Parent</span>
+            </button>
+          )}
+
+          {displayedChildFolders.map((folder) => {
+            const shortName = folder.split('/').pop() || folder;
+            const count = countProjectsInFolderTree(folder);
+            const subCount = allNormalizedFolders.filter(
+              (f) => f.startsWith(`${folder}/`) && !f.slice(folder.length + 1).includes('/')
+            ).length;
+            const isOver = dragOverFolder === folder;
             return (
               <div
                 key={folder}
-                onDragOver={(e) => e.preventDefault()}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOverFolder(folder);
+                }}
+                onDragLeave={() => setDragOverFolder(null)}
                 onDrop={(e) => {
                   e.preventDefault();
+                  setDragOverFolder(null);
                   const proj = e.dataTransfer.getData('text/plain');
                   if (proj && onMoveProjectToFolder) {
                     onMoveProjectToFolder(proj, folder);
                   }
                 }}
-                className={`shrink-0 flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all cursor-pointer ${
-                  isSelected
-                    ? 'bg-[#f59e0b] text-[#11111b] border-[#f59e0b]'
-                    : 'bg-[#181825] text-[#a6adc8] border-[#313244] hover:border-[#89b4fa]/50 hover:text-[#cdd6f4]'
-                }`}
                 onClick={() => setActiveFolderPath(folder)}
-                title="Glissez-déposez un projet ici pour le ranger"
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all cursor-pointer ${
+                  isOver
+                    ? 'ring-2 ring-[#89b4fa] bg-[#89b4fa]/20 text-[#cdd6f4] border-[#89b4fa]'
+                    : 'bg-[#181825] text-[#cdd6f4] border-[#313244] hover:border-[#89b4fa]/60'
+                }`}
+                title={`Ouvrir ${formatFolderDisplay(folder)} ou y glisser un projet`}
               >
-                <Folder className="w-3.5 h-3.5" />
-                <span>{folder}</span>
-                <span className="opacity-80 tabular-nums">({count})</span>
-                {folder !== 'Racine' && onDeleteFolder && (
+                <Folder className="w-3.5 h-3.5 text-[#fbbf24]" />
+                <span>{shortName}</span>
+                <span className="text-[#a6adc8] tabular-nums">({count})</span>
+                {subCount > 0 && (
+                  <span className="text-[10px] text-[#89b4fa] tabular-nums">
+                    · {subCount} sous-dossier{subCount > 1 ? 's' : ''}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setFolderModalMode('subfolder');
+                    setFolderModalParent(folder);
+                    setNewFolderName('');
+                    setShowCreateFolderModal(true);
+                  }}
+                  className="ml-0.5 p-0.5 rounded hover:bg-[#313244] text-[#89b4fa]"
+                  title={`Créer un sous-dossier dans ${formatFolderDisplay(folder)}`}
+                >
+                  <Plus className="w-3 h-3" />
+                </button>
+                {onDeleteFolder && (
                   <button
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (activeFolderPath === folder || activeFolderPath.startsWith(`${folder}/`)) {
+                        const parts = folder.split('/');
+                        setActiveFolderPath(parts.length > 1 ? parts.slice(0, -1).join('/') : 'all');
+                      }
                       onDeleteFolder(folder);
                     }}
-                    className="ml-1 p-0.5 rounded hover:bg-black/20 text-red-400"
-                    title="Supprimer ce dossier"
+                    className="p-0.5 rounded hover:bg-black/20 text-red-400"
+                    title="Supprimer ce dossier et ses sous-dossiers"
                   >
                     <X className="w-3 h-3" />
                   </button>
@@ -1927,6 +2148,12 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
               </div>
             );
           })}
+
+          {displayedChildFolders.length === 0 && activeFolderPath !== 'all' && (
+            <span className="text-[11px] text-[#6c7086] italic px-1">
+              Aucun sous-dossier ici — utilisez « Créer sous-dossier » pour imbriquer.
+            </span>
+          )}
         </div>
       </div>
 
@@ -2071,10 +2298,10 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                     <Folder className="w-5 h-5" />
                   </div>
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
                       <div className="text-sm font-semibold text-[#cdd6f4] truncate">{proj}</div>
-                      <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-[#313244] text-[#fbbf24] font-mono">
-                        📁 {pData.folderPath || 'Racine'}
+                      <span className="shrink-0 text-[11px] text-[#fbbf24]/90 truncate max-w-[160px]">
+                        {formatFolderDisplay(pData.folderPath || 'Racine')}
                       </span>
                     </div>
                     <div className="text-xs text-[#a6adc8] tabular-nums truncate mt-0.5">
@@ -2091,15 +2318,17 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
 
                 <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
                   <select
-                    value={pData.folderPath || 'Racine'}
+                    value={normalizeFolderPath(pData.folderPath || 'Racine')}
                     onChange={(e) => {
                       onMoveProjectToFolder?.(proj, e.target.value);
                     }}
-                    className="text-[10px] bg-[#181825] text-[#a6adc8] border border-[#313244] rounded-lg px-2 py-1 focus:outline-none cursor-pointer"
+                    className="text-[10px] max-w-[115px] bg-[#181825] text-[#a6adc8] border border-[#313244] rounded-lg px-2 py-1 focus:outline-none cursor-pointer"
                     title="Déplacer vers un dossier"
                   >
-                    {(folders || ['Racine', 'Slam', 'Poésie']).map(f => (
-                      <option key={f} value={f}>{f}</option>
+                    {allNormalizedFolders.map((f) => (
+                      <option key={f} value={f}>
+                        {formatFolderDisplay(f)}
+                      </option>
                     ))}
                   </select>
                   <ChevronRight className="w-4 h-4 text-[#6c7086] group-hover:text-[#cdd6f4] transition-colors shrink-0" />
@@ -2110,19 +2339,21 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
         </div>
       )}
 
-      {/* Modal Création de Dossier */}
+      {/* Modal Création de Dossier / Sous-dossier */}
       {showCreateFolderModal && (
         <div
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-4"
           onClick={() => setShowCreateFolderModal(false)}
         >
           <div
-            className="w-full sm:max-w-sm bg-[#1e1e2e] border-t sm:border border-[#313244] rounded-t-3xl sm:rounded-2xl p-5 space-y-4 shadow-2xl"
+            className="w-full sm:max-w-md bg-[#1e1e2e] border-t sm:border border-[#313244] rounded-t-3xl sm:rounded-2xl p-5 space-y-4 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="w-10 h-1 bg-[#45475a] rounded-full mx-auto sm:hidden" />
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-[#cdd6f4]">Nouveau dossier</h3>
+              <h3 className="text-base font-bold text-[#cdd6f4]">
+                {folderModalMode === 'subfolder' ? 'Créer un sous-dossier' : 'Nouveau dossier'}
+              </h3>
               <button
                 type="button"
                 onClick={() => setShowCreateFolderModal(false)}
@@ -2133,38 +2364,77 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
               </button>
             </div>
 
-            <input
-              type="text"
-              value={newFolderName}
-              onChange={(e) => setNewFolderName(e.target.value)}
-              placeholder="Nom du dossier (ex: Poésie/Saison 2)..."
-              autoFocus
-              className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#181825] border border-[#313244] focus:border-[#89b4fa] focus:outline-none text-sm text-[#cdd6f4]"
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  const trimmed = newFolderName.trim();
-                  if (trimmed && onCreateFolder) {
-                    onCreateFolder(trimmed);
-                    setNewFolderName('');
-                    setShowCreateFolderModal(false);
-                  }
+            <div className="space-y-1.5">
+              <label className="block text-xs font-semibold text-[#a6adc8]">
+                Dossier parent
+              </label>
+              <select
+                value={folderModalParent}
+                onChange={(e) => setFolderModalParent(e.target.value)}
+                className="w-full min-h-[42px] px-3 rounded-xl bg-[#181825] border border-[#313244] focus:border-[#89b4fa] focus:outline-none text-xs text-[#cdd6f4]"
+              >
+                {allNormalizedFolders.map((f) => (
+                  <option key={f} value={f}>
+                    {f === 'Racine' ? 'Racine (niveau principal)' : formatFolderDisplay(f)}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-xs font-semibold text-[#a6adc8]">
+                Nom du {folderModalMode === 'subfolder' ? 'sous-dossier' : 'dossier'}
+              </label>
+              <input
+                type="text"
+                value={newFolderName}
+                onChange={(e) => setNewFolderName(e.target.value)}
+                placeholder={
+                  folderModalMode === 'subfolder'
+                    ? 'Ex: 2026 ou 2026 > Janvier'
+                    : 'Ex: Slam ou Slam > 2026 > Janvier'
                 }
-              }}
-            />
+                autoFocus
+                className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#181825] border border-[#313244] focus:border-[#89b4fa] focus:outline-none text-sm text-[#cdd6f4]"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    const trimmed = newFolderName.trim();
+                    if (trimmed && onCreateFolder) {
+                      onCreateFolder(trimmed, folderModalParent);
+                      setNewFolderName('');
+                      setShowCreateFolderModal(false);
+                    }
+                  }
+                }}
+              />
+            </div>
+
+            {newFolderName.trim() && (
+              <div className="px-3 py-2 rounded-xl bg-[#181825] border border-[#313244] text-xs text-[#a6adc8]">
+                Chemin complet :{' '}
+                <strong className="text-[#fbbf24]">
+                  {formatFolderDisplay(
+                    folderModalParent && folderModalParent !== 'Racine'
+                      ? `${folderModalParent}/${newFolderName.trim()}`
+                      : newFolderName.trim()
+                  )}
+                </strong>
+              </div>
+            )}
 
             <button
               type="button"
               onClick={() => {
                 const trimmed = newFolderName.trim();
                 if (trimmed && onCreateFolder) {
-                  onCreateFolder(trimmed);
+                  onCreateFolder(trimmed, folderModalParent);
                   setNewFolderName('');
                   setShowCreateFolderModal(false);
                 }
               }}
               className="w-full min-h-[48px] rounded-xl bg-[#89b4fa] hover:bg-[#b4befe] text-[#11111b] font-bold text-sm cursor-pointer transition-colors"
             >
-              Créer le dossier
+              {folderModalMode === 'subfolder' ? 'Créer le sous-dossier' : 'Créer le dossier'}
             </button>
           </div>
         </div>

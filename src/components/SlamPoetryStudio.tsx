@@ -87,6 +87,11 @@ import { SlamPoetryEditor } from './SlamPoetryEditor';
 import { LiteraryExpertAssistant } from './LiteraryExpertAssistant';
 import { LibraryMediaPickerModal, PickedLibraryMediaItem } from './LibraryMediaPickerModal';
 import { useResolvedMediaUrl } from './ResolvedMedia';
+import {
+  loadSessionRecoverySnapshot,
+  saveRecoveryVoiceBlob,
+  saveSlamDraftSnapshot,
+} from '../utils/sessionRecovery';
 
 interface SlamPoetryStudioProps {
   apiKey: string;
@@ -245,8 +250,11 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   onCreateProject,
   onBackToHome,
 }) => {
+  const initialSlamDraftRef = useRef(loadSessionRecoverySnapshot()?.slamDraft);
   const projectNames = useMemo(() => Object.keys(library || {}), [library]);
-  const [selectedProject, setSelectedProject] = useState<string>(projectNames[0] || 'Projet_Slam');
+  const [selectedProject, setSelectedProject] = useState<string>(
+    () => initialSlamDraftRef.current?.selectedProject || projectNames[0] || 'Projet_Slam'
+  );
   const [newProjectInput, setNewProjectInput] = useState('');
   const [showNewProjInput, setShowNewProjInput] = useState(false);
 
@@ -271,11 +279,19 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     addToast(`Projet « ${trimmed} » créé et sélectionné !`, 'success');
   };
 
-  // Poem Text & Slam Cadence State
-  const [poemText, setPoemText] = useState<string>(DEFAULT_POEM_TEXT);
-  const [poemTitle, setPoemTitle] = useState<string>('Écho de l’Âme');
-  const [cadenceWpm, setCadenceWpm] = useState<number>(130);
-  const [targetDurationSec, setTargetDurationSec] = useState<number>(30);
+  // Poem Text & Slam Cadence State (hydrated from auto-saved draft if present)
+  const [poemText, setPoemText] = useState<string>(
+    () => initialSlamDraftRef.current?.poemText || DEFAULT_POEM_TEXT
+  );
+  const [poemTitle, setPoemTitle] = useState<string>(
+    () => initialSlamDraftRef.current?.poemTitle || 'Écho de l’Âme'
+  );
+  const [cadenceWpm, setCadenceWpm] = useState<number>(
+    () => initialSlamDraftRef.current?.cadenceWpm || 130
+  );
+  const [targetDurationSec, setTargetDurationSec] = useState<number>(
+    () => initialSlamDraftRef.current?.targetDurationSec || 30
+  );
   const [showLiteraryExpert, setShowLiteraryExpert] = useState<boolean>(false);
 
   const estimatedMetrics = useMemo(
@@ -284,7 +300,9 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   );
 
   // Voice State (TTS, Phone Import, or Library)
-  const [selectedVoice, setSelectedVoice] = useState<string>('Charon');
+  const [selectedVoice, setSelectedVoice] = useState<string>(
+    () => initialSlamDraftRef.current?.selectedVoice || 'Charon'
+  );
   const [ttsModel, setTtsModel] = useState<'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts'>('gemini-3.8-flash-lite-tts');
   const [ttsLanguage, setTtsLanguage] = useState<string>('Français');
   const [includeRichId3, setIncludeRichId3] = useState<boolean>(() => getIncludeRichProjectId3Preference());
@@ -327,7 +345,11 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   // Illustration / Photo / Background Video State
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [imageIsPhoto, setImageIsPhoto] = useState<boolean>(false);
-  const [imagePrompt, setImagePrompt] = useState<string>('Afrofuturistic poetic art, neon colors, cinematic lighting, 8k');
+  const [imagePrompt, setImagePrompt] = useState<string>(
+    () =>
+      initialSlamDraftRef.current?.imagePrompt ||
+      'Afrofuturistic poetic art, neon colors, cinematic lighting, 8k'
+  );
   const [isGeneratingImage, setIsGeneratingImage] = useState<boolean>(false);
   const [bgVideoUrl, setBgVideoUrl] = useState<string | null>(null);
   const [bgVideoBlob, setBgVideoBlob] = useState<Blob | null>(null);
@@ -424,15 +446,61 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     }
   }, [bgMusicVolume]);
 
+  const activeObjectUrlsRef = useRef<{
+    voice: string | null;
+    bg: string | null;
+    bgVideo: string | null;
+    mixed: string | null;
+    compiled: string | null;
+  }>({ voice: null, bg: null, bgVideo: null, mixed: null, compiled: null });
+
+  useEffect(() => {
+    activeObjectUrlsRef.current = {
+      voice: voiceAudioUrl,
+      bg: bgMusicUrl,
+      bgVideo: bgVideoUrl,
+      mixed: mixedAudioUrl,
+      compiled: compiledVideoUrl,
+    };
+  }, [voiceAudioUrl, bgMusicUrl, bgVideoUrl, mixedAudioUrl, compiledVideoUrl]);
+
+  // Continuous auto-save of Slam Poetry draft so work is never lost on crash or reload
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      saveSlamDraftSnapshot({
+        poemTitle,
+        poemText,
+        cadenceWpm,
+        targetDurationSec,
+        selectedVoice,
+        selectedProject,
+        imagePrompt,
+      });
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [poemTitle, poemText, cadenceWpm, targetDurationSec, selectedVoice, selectedProject, imagePrompt]);
+
+  // Back up generated Slam voice blob into IndexedDB for recovery
+  useEffect(() => {
+    if (voiceBlob && voiceBlob.size > 0) {
+      void saveRecoveryVoiceBlob(voiceBlob);
+    }
+  }, [voiceBlob]);
+
   // Clean up object URLs on unmount
   useEffect(() => {
     return () => {
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
-      if (voiceAudioUrl?.startsWith('blob:')) URL.revokeObjectURL(voiceAudioUrl);
-      if (bgMusicUrl?.startsWith('blob:')) URL.revokeObjectURL(bgMusicUrl);
-      if (bgVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(bgVideoUrl);
-      if (mixedAudioUrl?.startsWith('blob:')) URL.revokeObjectURL(mixedAudioUrl);
-      if (compiledVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(compiledVideoUrl);
+      const urls = activeObjectUrlsRef.current;
+      Object.values(urls).forEach((u) => {
+        if (u?.startsWith('blob:')) {
+          try {
+            URL.revokeObjectURL(u);
+          } catch {
+            // ignore
+          }
+        }
+      });
     };
   }, []);
 

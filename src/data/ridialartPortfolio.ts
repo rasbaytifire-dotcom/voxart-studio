@@ -28,15 +28,15 @@ export interface PortfolioWriting {
 
 export const ARTIST_PROFILE = {
   fullName: 'Mamadou Baytir Ndiaye',
-  alias: 'The RidiaLArt · Ridialness',
+  alias: 'The RidiaLArt',
   role: "Artiste Plasticien d'Expression · Spécialiste Synesthésie Plastique & Polyrythmie Plastique",
   atelier: 'Atelier RidiaLArt-Vision',
   location: 'Saly & Ngaparou · Région de Thiès / Dakar, Sénégal',
-  bio: "Artiste plasticien diplômé avec la mention Très Bien (Major de promotion) du Département des Arts Visuels (Option Expression) de l'École Nationale des Arts et Métiers de la Culture (ENAMC) de Dakar. Mon travail explore la synesthésie plastique et la transposition plastique des fréquences et polyrythmies des instruments traditionnels africains, appuyé par une maîtrise technique en sérigraphie, peinture, électrotechnique industrielle et création numérique.",
+  bio: "Artiste plasticien diplômé avec la mention Très Bien (Major de promotion 2026) du Département des Arts Visuels (Option Expression) de l'École Nationale des Arts et Métiers de la Culture (ENAMC) de Dakar. Mon travail explore la synesthésie plastique et la transposition plastique des fréquences et polyrythmies des instruments traditionnels africains, appuyé par une maîtrise technique en sérigraphie, peinture, électrotechnique industrielle et création numérique.",
   timeline: [
     {
       period: '2021 – 2026',
-      title: 'Diplôme ENAMC Dakar — Option Expression (Major de promotion)',
+      title: 'Diplôme ENAMC Dakar — Option Expression (Major de promotion 2026)',
       detail: 'Département des Arts Visuels (DAV), mention Très Bien.',
     },
     {

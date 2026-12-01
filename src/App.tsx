@@ -8,7 +8,7 @@ import {
   Mic, Play, Pause, Download, Trash2, Sparkles, Volume2, 
   BookOpen, Users, Clock, Settings2, Sliders, Check, RefreshCw, 
   Music, Radio, Headphones, FileText, Bookmark, Info, ArrowRight, ArrowLeft, Settings, Scissors, AlertTriangle, Cpu, Timer, Package, Share2, Upload, Edit3, Folder, Copy,
-  Layers, ListOrdered, PlayCircle, PauseCircle, Square, Plus, FileUp, AlertCircle, CheckCircle2, X, Disc, Save, Bot, Waves, Film, Search, Smartphone, Feather, Bell, Image as ImageIcon, Maximize2, Minimize2, Tag, Repeat, Repeat1
+  Layers, ListOrdered, PlayCircle, PauseCircle, Square, Plus, FileUp, AlertCircle, CheckCircle2, X, Disc, Save, Bot, Waves, Film, Search, Smartphone, Feather, Bell, Image as ImageIcon, Maximize2, Minimize2, Tag, Repeat, Repeat1, RotateCcw, ShieldCheck
 } from 'lucide-react';
 import JSZip from 'jszip';
 import { OfflineIndicator } from './components/OfflineIndicator';
@@ -132,6 +132,19 @@ import {
   setSoundNotificationsEnabled,
   shouldPlaySoundForSuccessToast,
 } from './utils/soundNotifications';
+import {
+  SessionRecoverySnapshot,
+  clearCrashFlagOnRecovery,
+  dismissRecoveryBanner,
+  hasRecoverableWork,
+  loadRecoveryVoiceBlob,
+  loadSessionRecoverySnapshotAsync,
+  registerGlobalCrashHandlers,
+  safeLocalStorageGet,
+  safeLocalStorageSet,
+  saveRecoveryVoiceBlob,
+  saveSessionRecoverySnapshot,
+} from './utils/sessionRecovery';
 
 interface SynthesisPresetConfig {
   domain: string;
@@ -271,7 +284,7 @@ function formatSRTTime(seconds: number): string {
 export default function App() {
   const { route: hashRoute, navigate: navigateHash } = useHashRouter('home');
   const [interfaceMode, setInterfaceModeState] = useState<InterfaceMode>(() => {
-    const saved = localStorage.getItem('voxart_interface_mode');
+    const saved = safeLocalStorageGet('voxart_interface_mode', 'hub');
     return saved === 'classic' ? 'classic' : 'hub';
   });
   const [voiceGuideEnabled, setVoiceGuideEnabledState] = useState<boolean>(() => isVoiceGuideEnabled());
@@ -338,7 +351,7 @@ export default function App() {
   
   // Studio Theme Modality: 'standard' (Universal Pro Studio) vs 'ridialart' (Afrofuturisme Endogène & Synesthésie Plastique)
   const [themeMode, setThemeMode] = useState<StudioThemeMode>(() => {
-    return (localStorage.getItem('ridialart_studio_theme') as StudioThemeMode) || 'ridialart';
+    return (safeLocalStorageGet('ridialart_studio_theme', 'ridialart') as StudioThemeMode) || 'ridialart';
   });
 
   // Visual Theme & Wallpaper state (Noir & Or RidiaLArt / Ardoise / Indigo + Fond d'écran)
@@ -433,7 +446,7 @@ export default function App() {
 
   const handleSelectThemeMode = (mode: StudioThemeMode) => {
     setThemeMode(mode);
-    localStorage.setItem('ridialart_studio_theme', mode);
+    safeLocalStorageSet('ridialart_studio_theme', mode);
     if (mode === 'ridialart') {
       if (domain !== 'ridialart' && domain !== 'art') {
         setDomain('ridialart');
@@ -465,13 +478,14 @@ export default function App() {
   const { apiKey, setApiKey, isValidKey, backendStatus } = useApiAuth();
   const [isLiveMixPlaying, setIsLiveMixPlaying] = useState<boolean>(false);
 
-  // Home State & 30s Auto-save
+  // Home State & Continuous Auto-save
   const [text, setText] = useState<string>(() => {
-    return localStorage.getItem('voxart_autosave_text') || '';
+    return safeLocalStorageGet('voxart_autosave_text', '');
   });
   const [lastAutoSaveTime, setLastAutoSaveTime] = useState<string | null>(() => {
-    return localStorage.getItem('voxart_autosave_time') || null;
+    return safeLocalStorageGet('voxart_autosave_time', '') || null;
   });
+  const [pendingRecoverySnapshot, setPendingRecoverySnapshot] = useState<SessionRecoverySnapshot | null>(null);
   const [showMixer, setShowMixer] = useState<boolean>(false);
   const [classicSlamMode, setClassicSlamMode] = useState<boolean>(false);
   const [classicSlamCadenceWpm, setClassicSlamCadenceWpm] = useState<number>(130);
@@ -484,69 +498,118 @@ export default function App() {
   const [libNewProjectName, setLibNewProjectName] = useState('');
   const [classicLibSearch, setClassicLibSearch] = useState('');
   const [classicSubCategory, setClassicSubCategory] = useState<'all' | MediaSubCategory>('all');
+  const [defaultLibraryFilter, setDefaultLibraryFilter] = useState<MediaCategoryTab>(() => {
+    const saved = safeLocalStorageGet('voxart_library_default_filter', 'all');
+    return saved === 'audios' || saved === 'texts' || saved === 'videos' || saved === 'images' ? saved : 'all';
+  });
+
+  const normalizeFolderHierarchyPath = (raw: string): string => {
+    const cleaned = (raw || '')
+      .replace(/\s*>\s*/g, '/')
+      .replace(/\\/g, '/')
+      .split('/')
+      .map((s) => s.trim())
+      .filter((s) => s && s !== 'Racine');
+    return cleaned.length === 0 ? 'Racine' : cleaned.join('/');
+  };
+
+  const expandFolderHierarchy = (list: string[]): string[] => {
+    const set = new Set<string>(['Racine']);
+    list.forEach((item) => {
+      const norm = normalizeFolderHierarchyPath(item);
+      if (norm === 'Racine') return;
+      const parts = norm.split('/');
+      for (let i = 1; i <= parts.length; i++) {
+        set.add(parts.slice(0, i).join('/'));
+      }
+    });
+    const sorted = Array.from(set).filter((f) => f !== 'Racine').sort((a, b) => a.localeCompare(b, 'fr'));
+    return ['Racine', ...sorted];
+  };
+
   const [libraryFolders, setLibraryFolders] = useState<string[]>(() => {
     try {
-      const raw = localStorage.getItem('voxart_library_folders');
-      return raw ? JSON.parse(raw) : ['Racine', 'Slam', 'Poésie', 'Saison 1'];
+      const raw = safeLocalStorageGet('voxart_library_folders', '');
+      const parsed = raw ? JSON.parse(raw) : ['Racine', 'Slam', 'Poésie', 'Saison 1'];
+      return Array.isArray(parsed)
+        ? expandFolderHierarchy(parsed)
+        : ['Racine', 'Slam', 'Poésie', 'Saison 1'];
     } catch {
       return ['Racine', 'Slam', 'Poésie'];
     }
   });
 
-  const handleCreateFolder = (folderPath: string) => {
-    const trimmed = folderPath.trim();
-    if (!trimmed) return;
-    if (libraryFolders.includes(trimmed)) {
-      showToast("Ce dossier existe déjà.", "info");
+  const handleCreateFolder = (folderPath: string, parentPath?: string) => {
+    const combinedRaw =
+      parentPath && parentPath !== 'Racine' && parentPath !== 'all'
+        ? `${parentPath}/${folderPath}`
+        : folderPath;
+    const normalized = normalizeFolderHierarchyPath(combinedRaw);
+    if (normalized === 'Racine') return;
+    if (libraryFolders.includes(normalized)) {
+      showToast('Ce dossier existe déjà.', 'info');
       return;
     }
-    const updated = [...libraryFolders, trimmed];
+    const updated = expandFolderHierarchy([...libraryFolders, normalized]);
     setLibraryFolders(updated);
-    try {
-      localStorage.setItem('voxart_library_folders', JSON.stringify(updated));
-    } catch {}
-    showToast(`Dossier "${trimmed}" créé avec succès !`, "success");
+    safeLocalStorageSet('voxart_library_folders', JSON.stringify(updated));
+    showToast(`Dossier "${normalized.split('/').join(' > ')}" créé avec succès !`, 'success');
   };
 
   const handleDeleteFolder = (folderPath: string) => {
-    if (folderPath === 'Racine') {
-      showToast("Impossible de supprimer le dossier Racine.", "error");
+    const norm = normalizeFolderHierarchyPath(folderPath);
+    if (norm === 'Racine') {
+      showToast('Impossible de supprimer le dossier Racine.', 'error');
       return;
     }
-    const updatedFolders = libraryFolders.filter(f => f !== folderPath);
+    const parentParts = norm.split('/');
+    const fallbackParent = parentParts.length > 1 ? parentParts.slice(0, -1).join('/') : 'Racine';
+
+    const updatedFolders = libraryFolders.filter(
+      (f) => f !== norm && !f.startsWith(`${norm}/`)
+    );
     setLibraryFolders(updatedFolders);
-    try {
-      localStorage.setItem('voxart_library_folders', JSON.stringify(updatedFolders));
-    } catch {}
+    safeLocalStorageSet('voxart_library_folders', JSON.stringify(updatedFolders));
+
     const updatedLib = { ...library };
-    Object.keys(updatedLib).forEach(proj => {
-      if (updatedLib[proj]?.folderPath === folderPath) {
-        updatedLib[proj] = { ...updatedLib[proj], folderPath: 'Racine' };
+    let changedLib = false;
+    Object.keys(updatedLib).forEach((proj) => {
+      const pf = normalizeFolderHierarchyPath(updatedLib[proj]?.folderPath || 'Racine');
+      if (pf === norm || pf.startsWith(`${norm}/`)) {
+        updatedLib[proj] = { ...updatedLib[proj], folderPath: fallbackParent };
+        changedLib = true;
       }
     });
-    void saveLibraryToStorage(updatedLib);
-    showToast(`Dossier "${folderPath}" supprimé.`, "info");
+    if (changedLib) {
+      void saveLibraryToStorage(updatedLib);
+    }
+    showToast(`Dossier "${norm.split('/').join(' > ')}" supprimé.`, 'info');
   };
 
   const handleMoveProjectToFolder = (projectName: string, folderPath: string) => {
     if (!library[projectName]) return;
+    const normalized = normalizeFolderHierarchyPath(folderPath);
+    if (!libraryFolders.includes(normalized)) {
+      const updatedFolders = expandFolderHierarchy([...libraryFolders, normalized]);
+      setLibraryFolders(updatedFolders);
+      safeLocalStorageSet('voxart_library_folders', JSON.stringify(updatedFolders));
+    }
     const updated = {
       ...library,
       [projectName]: {
         ...library[projectName],
-        folderPath: folderPath || 'Racine'
-      }
+        folderPath: normalized,
+      },
     };
     void saveLibraryToStorage(updated);
-    showToast(`Projet "${projectName}" déplacé vers "${folderPath || 'Racine'}".`, "success");
+    showToast(
+      `Projet "${projectName}" déplacé vers "${normalized.split('/').join(' > ')}".`,
+      'success'
+    );
   };
   const [classicLibCategory, setClassicLibCategory] = useState<MediaCategoryTab>(() => {
-    try {
-      const saved = localStorage.getItem('voxart_library_default_filter');
-      return saved === 'audios' || saved === 'texts' || saved === 'videos' || saved === 'images' ? saved : 'all';
-    } catch {
-      return 'all';
-    }
+    const saved = safeLocalStorageGet('voxart_library_default_filter', 'all');
+    return saved === 'audios' || saved === 'texts' || saved === 'videos' || saved === 'images' ? saved : 'all';
   });
   const handleChangeDefaultLibraryFilter = (next: MediaCategoryTab, notify = false) => {
     setDefaultLibraryFilter(next);
@@ -595,30 +658,6 @@ export default function App() {
     }
   }, [backendStatus.hasServerEnvKey]);
 
-  useEffect(() => {
-    const timer = setInterval(() => {
-      if (text) {
-        localStorage.setItem('voxart_autosave_text', text);
-        const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-        localStorage.setItem('voxart_autosave_time', timeStr);
-        setLastAutoSaveTime(timeStr);
-      }
-    }, 30000);
-
-    return () => clearInterval(timer);
-  }, [text]);
-
-  // Sauvegarde préventive de sécurité avant déchargement de page
-  useEffect(() => {
-    const handleBeforeUnload = () => {
-      if (text) {
-        localStorage.setItem('voxart_autosave_text', text);
-        localStorage.setItem('voxart_autosave_time', new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
-      }
-    };
-    window.addEventListener('beforeunload', handleBeforeUnload);
-    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [text]);
   
   // Audio & Trimmer State
   const [currentAudioBlob, setCurrentAudioBlob] = useState<Blob | null>(null);
@@ -1103,9 +1142,9 @@ export default function App() {
       reader.onload = (event) => {
         const content = (event.target?.result as string) || '';
         setText(content);
-        localStorage.setItem('voxart_autosave_text', content);
+        safeLocalStorageSet('voxart_autosave_text', content);
         const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-        localStorage.setItem('voxart_autosave_time', timeStr);
+        safeLocalStorageSet('voxart_autosave_time', timeStr);
         setLastAutoSaveTime(timeStr);
         showToast(`Fichier texte "${file.name}" importé avec succès !`, "success");
       };
@@ -1128,9 +1167,180 @@ export default function App() {
   // Batch & Workspace State
   const [homeMode, setHomeModeState] = useState<'single' | 'batch' | 'workspace' | 'transcription' | 'video_dubbing'>('single');
 
+  const recoveryStateRef = useRef<Partial<SessionRecoverySnapshot>>({});
+
+  // Keep latest work snapshot ready for synchronous crash/unload flush
+  useEffect(() => {
+    recoveryStateRef.current = {
+      interfaceMode,
+      hashRoute,
+      currentView,
+      homeMode,
+      text,
+      saveTitle,
+      selectedProject,
+      domain,
+      language,
+      style,
+      gender,
+      voiceName,
+      model,
+      voicePitch,
+      voiceVolume,
+      backingVolume,
+      backingTrackTitle: activeBackingTrack?.title,
+    };
+  }, [
+    interfaceMode,
+    hashRoute,
+    currentView,
+    homeMode,
+    text,
+    saveTitle,
+    selectedProject,
+    domain,
+    language,
+    style,
+    gender,
+    voiceName,
+    model,
+    voicePitch,
+    voiceVolume,
+    backingVolume,
+    activeBackingTrack?.title,
+  ]);
+
+  // Continuous debounced auto-save (~800ms) across text, settings, and active view
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const hasWork = Boolean(text.trim() || hashRoute !== 'home' || currentView !== 'home');
+      if (!hasWork) return;
+      saveSessionRecoverySnapshot(recoveryStateRef.current);
+      if (text) {
+        const timeStr = new Date().toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        });
+        setLastAutoSaveTime(timeStr);
+      }
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [
+    text,
+    saveTitle,
+    selectedProject,
+    interfaceMode,
+    hashRoute,
+    currentView,
+    homeMode,
+    domain,
+    style,
+    voiceName,
+    voicePitch,
+    voiceVolume,
+    backingVolume,
+  ]);
+
+  // Back up active generated/mixed audio Blob into IndexedDB so audio survives crashes/reloads
+  useEffect(() => {
+    if (currentAudioBlob && currentAudioBlob.size > 0) {
+      void saveRecoveryVoiceBlob(currentAudioBlob);
+    }
+  }, [currentAudioBlob]);
+
+  // Emergency flush before unload / tab hide + global runtime error listeners
+  useEffect(() => {
+    const flushNow = () => {
+      saveSessionRecoverySnapshot(recoveryStateRef.current, { syncIdb: true });
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') flushNow();
+    };
+    window.addEventListener('beforeunload', flushNow);
+    window.addEventListener('pagehide', flushNow);
+    document.addEventListener('visibilitychange', handleVisibility);
+    const unregisterCrashGuards = registerGlobalCrashHandlers(() => recoveryStateRef.current);
+
+    return () => {
+      window.removeEventListener('beforeunload', flushNow);
+      window.removeEventListener('pagehide', flushNow);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      unregisterCrashGuards();
+    };
+  }, []);
+
+  // Check on startup if an interrupted session or unsaved audio/slam draft can be resumed
+  useEffect(() => {
+    let active = true;
+    loadSessionRecoverySnapshotAsync().then((snap) => {
+      if (!active || !snap) return;
+      if (hasRecoverableWork(snap)) {
+        setPendingRecoverySnapshot(snap);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleRestoreRecoveredSession = async () => {
+    if (!pendingRecoverySnapshot) return;
+    const snap = pendingRecoverySnapshot;
+    if (snap.text) {
+      setText(snap.text);
+      safeLocalStorageSet('voxart_autosave_text', snap.text);
+    }
+    if (snap.saveTitle) setSaveTitle(snap.saveTitle);
+    if (snap.selectedProject) setSelectedProject(snap.selectedProject);
+    if (snap.domain) setDomain(snap.domain);
+    if (snap.language) setLanguage(snap.language);
+    if (snap.style) setStyle(snap.style);
+    if (snap.gender) setGender(snap.gender);
+    if (snap.voiceName) setVoiceName(snap.voiceName);
+    if (snap.model) setModel(snap.model);
+    if (typeof snap.voicePitch === 'number') setVoicePitch(snap.voicePitch);
+    if (typeof snap.voiceVolume === 'number') setVoiceVolume(snap.voiceVolume);
+    if (typeof snap.backingVolume === 'number') setBackingVolume(snap.backingVolume);
+
+    if (snap.interfaceMode === 'classic' || snap.interfaceMode === 'hub') {
+      setInterfaceModeState(snap.interfaceMode);
+      safeLocalStorageSet('voxart_interface_mode', snap.interfaceMode);
+    }
+
+    if (snap.hasAudioDraftBlob) {
+      const recoveredBlob = await loadRecoveryVoiceBlob();
+      if (recoveredBlob && recoveredBlob.size > 0) {
+        const url = URL.createObjectURL(recoveredBlob);
+        setCurrentAudioBlob(recoveredBlob);
+        setCurrentAudioUrl(url);
+      }
+    }
+
+    if (snap.interfaceMode === 'hub' && snap.hashRoute && snap.hashRoute !== 'home') {
+      navigateHash(snap.hashRoute as AppRouteId);
+    } else if (snap.interfaceMode === 'classic') {
+      if (snap.homeMode) {
+        setHomeModeState(snap.homeMode as any);
+      }
+      if (snap.currentView) {
+        setCurrentViewState(snap.currentView as any);
+      }
+    }
+
+    clearCrashFlagOnRecovery();
+    setPendingRecoverySnapshot(null);
+    showToast('Session restaurée avec succès — vous pouvez reprendre votre travail !', 'success');
+  };
+
+  const handleDismissRecoveryBanner = () => {
+    dismissRecoveryBanner();
+    setPendingRecoverySnapshot(null);
+  };
+
   const handleSetInterfaceMode = (mode: InterfaceMode) => {
     setInterfaceModeState(mode);
-    localStorage.setItem('voxart_interface_mode', mode);
+    safeLocalStorageSet('voxart_interface_mode', mode);
     showToast(
       mode === 'hub'
         ? 'Interface Nouveau Hub Épuré activée.'
@@ -1351,6 +1561,82 @@ export default function App() {
   const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
   const [isImmersiveExpanded, setIsImmersiveExpanded] = useState(false);
   const isFullscreen = isNativeFullscreen || isImmersiveExpanded;
+  const [showFullscreenHeader, setShowFullscreenHeader] = useState(false);
+  const appContainerRef = useRef<HTMLDivElement | null>(null);
+  const touchStartYRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!isFullscreen) {
+      setShowFullscreenHeader(false);
+      return;
+    }
+    setShowFullscreenHeader(false);
+    const el = appContainerRef.current;
+    if (el) {
+      el.scrollTop = 0;
+    }
+
+    const canContainerScroll = () => {
+      const container = appContainerRef.current;
+      if (container) {
+        return container.scrollHeight > container.clientHeight + 8;
+      }
+      return document.documentElement.scrollHeight > window.innerHeight + 8;
+    };
+
+    const handleScroll = () => {
+      const containerTop = appContainerRef.current?.scrollTop ?? 0;
+      const winTop = window.scrollY || document.documentElement.scrollTop || 0;
+      const top = Math.max(containerTop, winTop);
+      if (top > 20) {
+        setShowFullscreenHeader(true);
+      } else if (top <= 8) {
+        setShowFullscreenHeader(false);
+      }
+    };
+
+    const handleWheel = (e: WheelEvent) => {
+      if (!canContainerScroll()) {
+        if (e.deltaY > 12) {
+          setShowFullscreenHeader(true);
+        } else if (e.deltaY < -12) {
+          setShowFullscreenHeader(false);
+        }
+      }
+    };
+
+    const handleTouchStart = (e: TouchEvent) => {
+      touchStartYRef.current = e.touches[0]?.clientY ?? null;
+    };
+
+    const handleTouchEnd = (e: TouchEvent) => {
+      if (touchStartYRef.current === null) return;
+      const endY = e.changedTouches[0]?.clientY ?? touchStartYRef.current;
+      const deltaY = touchStartYRef.current - endY;
+      touchStartYRef.current = null;
+      if (!canContainerScroll()) {
+        if (deltaY > 24) {
+          setShowFullscreenHeader(true);
+        } else if (deltaY < -24) {
+          setShowFullscreenHeader(false);
+        }
+      }
+    };
+
+    el?.addEventListener('scroll', handleScroll, { passive: true });
+    window.addEventListener('scroll', handleScroll, { passive: true });
+    window.addEventListener('wheel', handleWheel, { passive: true });
+    window.addEventListener('touchstart', handleTouchStart, { passive: true });
+    window.addEventListener('touchend', handleTouchEnd, { passive: true });
+
+    return () => {
+      el?.removeEventListener('scroll', handleScroll);
+      window.removeEventListener('scroll', handleScroll);
+      window.removeEventListener('wheel', handleWheel);
+      window.removeEventListener('touchstart', handleTouchStart);
+      window.removeEventListener('touchend', handleTouchEnd);
+    };
+  }, [isFullscreen, hashRoute, currentView]);
 
   useEffect(() => {
     const syncNativeFs = () => {
@@ -1490,7 +1776,7 @@ export default function App() {
         content = await dest.file.text();
       }
       setText(content);
-      localStorage.setItem('voxart_autosave_text', content);
+      safeLocalStorageSet('voxart_autosave_text', content);
       if (interfaceMode === 'hub') {
         navigateHash('vocal_single');
       } else {
@@ -1800,7 +2086,7 @@ export default function App() {
   const handleToggleAutoApplySentiment = () => {
     const nextVal = !autoApplySentimentStyle;
     setAutoApplySentimentStyle(nextVal);
-    localStorage.setItem('voxart_auto_sentiment', String(nextVal));
+    safeLocalStorageSet('voxart_auto_sentiment', String(nextVal));
     if (nextVal && sentimentResult) {
       applySentimentSuggestion(sentimentResult);
     }
@@ -1824,7 +2110,7 @@ export default function App() {
 
     // Set text in state & localStorage
     setText(cleanedText);
-    localStorage.setItem('voxart_autosave_text', cleanedText);
+    safeLocalStorageSet('voxart_autosave_text', cleanedText);
 
     // Switch view directly to Studio Vocal (single mode)
     if (interfaceMode === 'hub') {
@@ -1860,15 +2146,21 @@ export default function App() {
 
   useEffect(() => {
     // 1. Load instantly from LocalStorage / IndexedDB (Offline-First Primary Data Source)
-    const loadedLib = JSON.parse(localStorage.getItem('voxart_library') || '{}');
-    if (loadedLib && Object.keys(loadedLib).length > 0) {
+    let loadedLib: Record<string, ProjectData> | null = null;
+    try {
+      const raw = localStorage.getItem('voxart_library');
+      loadedLib = raw ? JSON.parse(raw) : null;
+    } catch {
+      loadedLib = null;
+    }
+    if (loadedLib && typeof loadedLib === 'object' && Object.keys(loadedLib).length > 0) {
       setLibrary(loadedLib);
     } else {
       getAllProjectsOffline().then(offlineProjects => {
         const main = offlineProjects.find(p => p.id === 'main_library');
         if (main && main.library && Object.keys(main.library).length > 0) {
           setLibrary(main.library);
-          localStorage.setItem('voxart_library', JSON.stringify(main.library));
+          safeLocalStorageSet('voxart_library', JSON.stringify(main.library));
         }
       }).catch(() => {});
     }
@@ -3897,8 +4189,11 @@ ${item.text}`;
   const panelBlurPx = Math.max(0, Math.min(20, appearanceConfig.panelBlur ?? 0));
   const blurCss = panelBlurPx > 0 ? `blur(${panelBlurPx}px) saturate(1.22)` : 'none';
 
+  const hideHeaderInFullscreen = isFullscreen && !showFullscreenHeader;
+
   return (
     <div
+      ref={appContainerRef}
       data-visual-theme={appearanceConfig.visualTheme}
       data-has-wallpaper={activeWallpaperUrl ? 'true' : 'false'}
       style={{
@@ -3931,9 +4226,16 @@ ${item.text}`;
       )}
       <OfflineIndicator />
 
-      {/* Top Bar */}
+      {/* Top Bar (masquée en plein écran tant qu'on ne scrolle pas vers le bas) */}
       {interfaceMode === 'hub' ? (
-        <header className="h-14 flex items-center justify-between gap-4 px-3 sm:px-4 bg-[#181825]/95 border-b border-[#313244]/60 sticky top-0 z-40">
+        <header
+          aria-hidden={hideHeaderInFullscreen}
+          className={`flex items-center justify-between gap-4 px-3 sm:px-4 bg-[#181825]/95 sticky top-0 z-40 transition-all duration-300 ease-out overflow-hidden ${
+            hideHeaderInFullscreen
+              ? 'h-0 opacity-0 -translate-y-full border-b-0 pointer-events-none'
+              : 'h-14 opacity-100 translate-y-0 border-b border-[#313244]/60'
+          }`}
+        >
           {hashRoute === 'home' ? (
             <>
               <span className="text-base font-bold text-[#cdd6f4] tracking-tight whitespace-nowrap shrink-0">
@@ -4014,7 +4316,14 @@ ${item.text}`;
           )}
         </header>
       ) : (
-        <div className="flex items-center justify-between px-3 sm:px-4 py-2 bg-[#181825]/90 border-b border-[#313244]/40 sticky top-0 z-40">
+        <div
+          aria-hidden={hideHeaderInFullscreen}
+          className={`flex items-center justify-between px-3 sm:px-4 bg-[#181825]/90 sticky top-0 z-40 transition-all duration-300 ease-out overflow-hidden ${
+            hideHeaderInFullscreen
+              ? 'h-0 py-0 opacity-0 -translate-y-full border-b-0 pointer-events-none'
+              : 'py-2 opacity-100 translate-y-0 border-b border-[#313244]/40'
+          }`}
+        >
           <div className="flex items-center gap-2">
             <select
               value={homeMode === 'video_dubbing' && currentView === 'home' ? 'video_dubbing' : currentView}
@@ -4111,6 +4420,53 @@ ${item.text}`;
           ? 'max-w-3xl'
           : 'max-w-xl'
       }`}>
+        {/* BANNIÈRE DE REPRISE DE SESSION / PROTECTION ANTI-PERTE */}
+        {pendingRecoverySnapshot && (
+          <div className="mb-4 p-3.5 sm:p-4 rounded-2xl bg-[#181825] border border-[#a6e3a1]/50 shadow-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-[#a6e3a1]/15 text-[#a6e3a1] flex items-center justify-center shrink-0">
+                <ShieldCheck className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 space-y-0.5">
+                <div className="text-xs sm:text-sm font-bold text-[#cdd6f4]">
+                  {pendingRecoverySnapshot.crashedOrInterrupted
+                    ? 'Travail protégé après interruption — reprendre la session ?'
+                    : 'Brouillon non enregistré détecté'}
+                </div>
+                <p className="text-[11px] text-[#a6adc8] leading-relaxed">
+                  {pendingRecoverySnapshot.updatedAt
+                    ? `Dernière sauvegarde automatique : ${new Date(pendingRecoverySnapshot.updatedAt).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}`
+                    : 'Sauvegarde locale disponible'}
+                  {pendingRecoverySnapshot.text?.trim()
+                    ? ` · ${pendingRecoverySnapshot.text.trim().length} car. de script`
+                    : ''}
+                  {pendingRecoverySnapshot.hasAudioDraftBlob ? ' · Brouillon audio prêt' : ''}
+                  {pendingRecoverySnapshot.slamDraft?.poemTitle
+                    ? ` · Slam « ${pendingRecoverySnapshot.slamDraft.poemTitle} »`
+                    : ''}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleRestoreRecoveredSession()}
+                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#a6e3a1] hover:bg-[#94e2d5] text-[#11111b] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Reprendre le travail</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleDismissRecoveryBanner}
+                className="min-h-[40px] px-3 py-2 rounded-xl bg-[#313244] hover:bg-[#45475a] text-[#cdd6f4] text-xs font-semibold cursor-pointer transition-colors"
+              >
+                Ignorer
+              </button>
+            </div>
+          </div>
+        )}
+
         <Suspense
           fallback={
             <div className="w-full py-16 flex flex-col items-center justify-center gap-2 text-xs text-[#a6adc8]">
@@ -4131,6 +4487,8 @@ ${item.text}`;
             canInstallPWA={pwaInstall.canInstall}
             isPWAInstalled={pwaInstall.isInstalled}
             onInstallPWA={handleInstallPWA}
+            isFullscreen={isFullscreen}
+            showFullscreenHeader={showFullscreenHeader}
           />
         )}
 
@@ -4167,7 +4525,7 @@ ${item.text}`;
 
         {/* DEDICATED MIXER PAGE IN HUB MODE */}
         {interfaceMode === 'hub' && hashRoute === 'music_mixer' && (
-          <ErrorBoundary moduleName="Fond Sonore & Mixage" onResetToHome={() => navigateHash('home')}>
+          <ErrorBoundary moduleName="Fond Sonore & Mixage" onResetToHome={() => navigateHash('home')} onEmergencyBackup={() => saveSessionRecoverySnapshot(recoveryStateRef.current, { syncIdb: true })}>
             <div className="space-y-4">
               {currentAudioUrl && (
                 <div className="bg-[#1e1e2e] border border-[#313244] rounded-2xl p-4 space-y-2">
@@ -4227,7 +4585,7 @@ ${item.text}`;
 
         {/* DEDICATED MINIMAL VOCAL SINGLE PAGE IN HUB MODE */}
         {interfaceMode === 'hub' && hashRoute === 'vocal_single' && (
-          <ErrorBoundary moduleName="Synthèse Vocale" onResetToHome={() => navigateHash('home')}>
+          <ErrorBoundary moduleName="Synthèse Vocale" onResetToHome={() => navigateHash('home')} onEmergencyBackup={() => saveSessionRecoverySnapshot(recoveryStateRef.current, { syncIdb: true })}>
             <VocalSingleMinimalView
               text={text}
               setText={setText}
@@ -4288,7 +4646,14 @@ ${item.text}`;
           <div className="space-y-4">
             {interfaceMode === 'classic' && (
               <>
-                <div className="flex flex-col items-center mb-3 text-center">
+                <div
+                  aria-hidden={hideHeaderInFullscreen}
+                  className={`flex flex-col items-center text-center transition-all duration-300 ease-out overflow-hidden ${
+                    hideHeaderInFullscreen
+                      ? 'max-h-0 opacity-0 -translate-y-4 mb-0 pointer-events-none'
+                      : 'max-h-56 opacity-100 translate-y-0 mb-3'
+                  }`}
+                >
                   <img
                     src={studioLogo}
                     alt="VoxArt - Studio RidiaLArt-Vision"
@@ -4372,7 +4737,7 @@ ${item.text}`;
             )}
 
             {homeMode === 'workspace' && (
-              <ErrorBoundary moduleName="Agent IA" onResetToHome={() => { setCurrentView('home'); setHomeModeState('single'); }}>
+              <ErrorBoundary moduleName="Agent IA" onResetToHome={() => { setCurrentView('home'); setHomeModeState('single'); }} onEmergencyBackup={() => saveSessionRecoverySnapshot(recoveryStateRef.current, { syncIdb: true })}>
                 <UnifiedStudioWorkspace
                   currentText={text}
                   setCurrentText={setText}
@@ -4393,7 +4758,7 @@ ${item.text}`;
             )}
 
             {(homeMode === 'transcription' || homeMode === 'video_dubbing') && (
-              <ErrorBoundary moduleName="Studio Vidéo & Transcription" onResetToHome={() => { setCurrentView('home'); setHomeModeState('single'); }}>
+              <ErrorBoundary moduleName="Studio Vidéo & Transcription" onResetToHome={() => { setCurrentView('home'); setHomeModeState('single'); }} onEmergencyBackup={() => saveSessionRecoverySnapshot(recoveryStateRef.current, { syncIdb: true })}>
                 <TranscriptionStudio
                   apiKey={apiKey}
                   addToast={showToast}
@@ -5392,7 +5757,7 @@ ${item.text}`;
 
                 {/* STUDIO DE FOND SONORE & MIXAGE (COMPOSITION, PRESETS, BIBLIO, PITCH, MIX) */}
                 {showMixer && (
-                  <ErrorBoundary moduleName="Studio Fond Sonore & Mixage" onResetToHome={() => setShowMixer(false)}>
+                  <ErrorBoundary moduleName="Studio Fond Sonore & Mixage" onResetToHome={() => setShowMixer(false)} onEmergencyBackup={() => saveSessionRecoverySnapshot(recoveryStateRef.current, { syncIdb: true })}>
                     <BackgroundMusicStudio
                       activeBackingTrack={activeBackingTrack}
                       setActiveBackingTrack={setActiveBackingTrack}
@@ -5907,7 +6272,7 @@ ${item.text}`;
 
         {/* AFRICAN RHYTHM STUDIO VIEW (COMPOSITION, EFFETS, EXPORT WAV & BIBLIO) */}
         {currentView === 'rhythm_studio' && (
-          <ErrorBoundary moduleName="Atelier Rythmes" onResetToHome={() => setCurrentView('home')}>
+          <ErrorBoundary moduleName="Atelier Rythmes" onResetToHome={() => setCurrentView('home')} onEmergencyBackup={() => saveSessionRecoverySnapshot(recoveryStateRef.current, { syncIdb: true })}>
             <AfricanRhythmStudio
               onBackToStudio={() => setCurrentView('home')}
               onSaveToLibrary={handleSaveRhythmToLibrary}
@@ -5920,7 +6285,7 @@ ${item.text}`;
 
         {/* SLAM & POETRY STUDIO VIEW */}
         {(currentView === 'slam_poetry' || (interfaceMode === 'hub' && hashRoute === 'slam_poetry')) && (
-          <ErrorBoundary moduleName="Slam & Poésie" onResetToHome={() => navigateHash('home')}>
+          <ErrorBoundary moduleName="Slam & Poésie" onResetToHome={() => navigateHash('home')} onEmergencyBackup={() => saveSessionRecoverySnapshot(recoveryStateRef.current, { syncIdb: true })}>
             <SlamPoetryStudio
               apiKey={apiKey}
               customVoices={customVoices}
@@ -7126,7 +7491,7 @@ ${item.text}`;
 
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="text-[10px] text-[#a6adc8] space-x-2">
-                      <span>Artiste : <strong className="text-[#cdd6f4]">Arona Mbodji (RidiaLArt)</strong></span>
+                      <span>Artiste : <strong className="text-[#cdd6f4]">Mamadou Baytir Ndiaye (RidiaLArt)</strong></span>
                       <span>·</span>
                       <span>Atelier : <strong className="text-[#cdd6f4]">RidiaLArt-Vision</strong></span>
                     </div>
@@ -7571,14 +7936,14 @@ ${item.text}`;
 
         {/* KNOWLEDGE BASE VIEW */}
         {currentView === 'knowledge_base' && (
-          <ErrorBoundary moduleName="Base de Connaissance" onResetToHome={() => setCurrentView('home')}>
+          <ErrorBoundary moduleName="Base de Connaissance" onResetToHome={() => setCurrentView('home')} onEmergencyBackup={() => saveSessionRecoverySnapshot(recoveryStateRef.current, { syncIdb: true })}>
             <KnowledgeBaseManager apiKey={apiKey} addToast={showToast} />
           </ErrorBoundary>
         )}
 
         {/* CUSTOM VOICE STUDIO VIEW */}
         {currentView === 'custom_voice' && (
-          <ErrorBoundary moduleName="Ma Voix Personnalisée" onResetToHome={() => setCurrentView('home')}>
+          <ErrorBoundary moduleName="Ma Voix Personnalisée" onResetToHome={() => setCurrentView('home')} onEmergencyBackup={() => saveSessionRecoverySnapshot(recoveryStateRef.current, { syncIdb: true })}>
             <CustomVoiceStudio
               customVoices={customVoices}
               activeVoiceName={voiceName}

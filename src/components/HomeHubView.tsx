@@ -37,6 +37,8 @@ interface HomeHubViewProps {
   canInstallPWA?: boolean;
   isPWAInstalled?: boolean;
   onInstallPWA?: () => void;
+  isFullscreen?: boolean;
+  showFullscreenHeader?: boolean;
 }
 
 const CategoryIcon: React.FC<{ name: HubCategoryItem['iconName']; className?: string }> = ({
@@ -96,8 +98,11 @@ export const HomeHubView: React.FC<HomeHubViewProps> = ({
   onOpenPhoneFilePicker,
   canInstallPWA,
   onInstallPWA,
+  isFullscreen = false,
+  showFullscreenHeader = false,
 }) => {
   const [selectedCategory, setSelectedCategory] = useState<HubCategoryItem | null>(null);
+  const hideHubHeader = isFullscreen && !showFullscreenHeader;
 
   const handleCategoryClick = (cat: HubCategoryItem) => {
     if (cat.directRoute) {
@@ -111,8 +116,15 @@ export const HomeHubView: React.FC<HomeHubViewProps> = ({
 
   return (
     <div className="w-full max-w-4xl mx-auto flex flex-col justify-between gap-4 py-1">
-      {/* En-tête compact sans scroll */}
-      <div className="flex items-center justify-between gap-3 px-1">
+      {/* En-tête compact (masqué en plein écran, réapparaît au scroll vers le bas) */}
+      <div
+        aria-hidden={hideHubHeader}
+        className={`flex items-center justify-between gap-3 px-1 transition-all duration-300 ease-out overflow-hidden ${
+          hideHubHeader
+            ? 'max-h-0 opacity-0 -translate-y-3 -mb-4 pointer-events-none'
+            : 'max-h-28 opacity-100 translate-y-0'
+        }`}
+      >
         <div className="flex items-center gap-3 min-w-0">
           <img
             src={studioLogo}

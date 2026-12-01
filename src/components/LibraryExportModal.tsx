@@ -409,7 +409,7 @@ export const LibraryExportModal: React.FC<LibraryExportModalProps> = ({
                   Date : <strong className="text-[#cdd6f4] tabular-nums">{metaCreationDate}</strong>
                 </span>
                 <span>
-                  Auteur : <strong className="text-[#fbbf24]">RidiaLArt · Arona Mbodji</strong>
+                  Auteur : <strong className="text-[#fbbf24]">Mamadou Baytir Ndiaye (RidiaLArt)</strong>
                 </span>
               </div>
             )}

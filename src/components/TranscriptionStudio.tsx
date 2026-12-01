@@ -610,7 +610,15 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   }, []);
 
   useEffect(() => {
-    localStorage.setItem('transcription_history', JSON.stringify(history));
+    try {
+      localStorage.setItem('transcription_history', JSON.stringify(history));
+    } catch {
+      try {
+        localStorage.setItem('transcription_history', JSON.stringify(history.slice(0, 15)));
+      } catch {
+        // ignore storage quota errors
+      }
+    }
   }, [history]);
 
   // Sync Voiceover playback volume

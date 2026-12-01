@@ -154,7 +154,11 @@ export const LibraryManager: React.FC<LibraryManagerProps> = ({
 
   const saveCustomFolders = (folders: string[]) => {
     setCustomFolders(folders);
-    localStorage.setItem('voxart_custom_folders', JSON.stringify(folders));
+    try {
+      localStorage.setItem('voxart_custom_folders', JSON.stringify(folders));
+    } catch {
+      // ignore storage quota limits
+    }
   };
 
   // Helper: Normalize folder path (no leading/trailing slashes)

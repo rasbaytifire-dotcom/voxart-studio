@@ -1772,7 +1772,7 @@ RÈGLES SRT STRICTES :
 
     if (includeRichDetails) {
       pairs.push(['-metadata', `album_artist=${sanitizeMeta(parsed.albumArtist, 'RidiaLArt-Vision')}`]);
-      pairs.push(['-metadata', `composer=${sanitizeMeta(parsed.lyricist, 'Arona Mbodji (RidiaLArt)')}`]);
+      pairs.push(['-metadata', `composer=${sanitizeMeta(parsed.lyricist, 'Mamadou Baytir Ndiaye (RidiaLArt)')}`]);
     }
 
     return pairs;

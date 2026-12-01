@@ -47,7 +47,28 @@ export function getAuthorBioForId3(): string {
   if (typeof window === 'undefined') return getDefaultAuthorBioForId3();
   try {
     const saved = localStorage.getItem(ID3_CUSTOM_BIO_STORAGE_KEY);
-    if (saved && saved.trim().length > 0) return saved.trim();
+    if (saved && saved.trim().length > 0) {
+      let clean = saved.trim();
+      const hasLegacyContent =
+        /ridialness/i.test(clean) ||
+        /arona\s*mbodj/i.test(clean) ||
+        /\(Major de promotion\)/i.test(clean);
+      if (hasLegacyContent) {
+        clean = clean
+          .replace(/\s*·\s*Ridialness/gi, '')
+          .replace(/\bRidialness\b/gi, '')
+          .replace(/Arona\s+Mbodji?/gi, ARTIST_PROFILE.fullName)
+          .replace(/\(Major de promotion\)/gi, '(Major de promotion 2026)')
+          .replace(/\s{2,}/g, ' ')
+          .trim();
+        try {
+          localStorage.setItem(ID3_CUSTOM_BIO_STORAGE_KEY, clean);
+        } catch {
+          // ignore storage limits
+        }
+      }
+      return clean || getDefaultAuthorBioForId3();
+    }
   } catch {
     // ignore storage limits
   }
