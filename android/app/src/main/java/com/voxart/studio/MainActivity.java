@@ -169,6 +169,9 @@ public class MainActivity extends AppCompatActivity {
                 MainActivity.this.filePathCallback = filePathCallback;
 
                 Intent intent = fileChooserParams.createIntent();
+                if (fileChooserParams.getMode() == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE) {
+                    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                }
                 try {
                     startActivityForResult(intent, FILE_CHOOSER_RESULT_CODE);
                 } catch (Exception e) {
@@ -603,14 +606,18 @@ public class MainActivity extends AppCompatActivity {
             if (filePathCallback == null) return;
             Uri[] results = null;
             if (resultCode == Activity.RESULT_OK && data != null) {
-                String dataString = data.getDataString();
-                if (dataString != null) {
-                    results = new Uri[]{Uri.parse(dataString)};
-                } else if (data.getClipData() != null) {
+                if (data.getClipData() != null) {
                     final int count = data.getClipData().getItemCount();
                     results = new Uri[count];
                     for (int i = 0; i < count; i++) {
                         results[i] = data.getClipData().getItemAt(i).getUri();
+                    }
+                } else if (data.getData() != null) {
+                    results = new Uri[]{data.getData()};
+                } else {
+                    String dataString = data.getDataString();
+                    if (dataString != null) {
+                        results = new Uri[]{Uri.parse(dataString)};
                     }
                 }
             }
@@ -633,12 +640,12 @@ public class MainActivity extends AppCompatActivity {
         isImmersiveFullscreen = enabled;
         Window window = getWindow();
         if (window == null) return;
-        WindowCompat.setDecorFitsSystemWindows(window, !enabled);
+        WindowCompat.setDecorFitsSystemWindows(window, true);
         WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(window, window.getDecorView());
         if (controller != null) {
             controller.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
             if (enabled) {
-                controller.hide(WindowInsetsCompat.Type.systemBars());
+                controller.hide(WindowInsetsCompat.Type.statusBars());
             } else {
                 controller.show(WindowInsetsCompat.Type.systemBars());
             }

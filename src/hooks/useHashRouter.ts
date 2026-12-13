@@ -1,32 +1,53 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { AppRouteId, hashToRoute, routeToHash } from '../types/navigation';
 
 export function useHashRouter(defaultRoute: AppRouteId = 'home') {
   const [route, setRoute] = useState<AppRouteId>(() => {
     if (typeof window === 'undefined') return defaultRoute;
-    return window.location.hash ? hashToRoute(window.location.hash) : defaultRoute;
+    if (window.location.hash) return hashToRoute(window.location.hash);
+    try {
+      const saved = localStorage.getItem('voxart_active_route');
+      if (saved && saved !== 'home') {
+        return saved as AppRouteId;
+      }
+    } catch {
+      // ignore
+    }
+    return defaultRoute;
   });
+
+  const initialRouteRef = useRef<AppRouteId>(route);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
 
     if (!window.location.hash) {
-      window.history.replaceState(null, '', routeToHash(defaultRoute));
+      window.history.replaceState(null, '', routeToHash(initialRouteRef.current));
     }
 
     const onHashChange = () => {
       const next = hashToRoute(window.location.hash);
-      setRoute(next);
+      setRoute((prev) => (prev === next ? prev : next));
+      try {
+        localStorage.setItem('voxart_active_route', next);
+      } catch {
+        // ignore
+      }
       window.scrollTo({ top: 0, behavior: 'auto' });
     };
 
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
-  }, [defaultRoute]);
+  }, []);
 
   const navigate = useCallback((nextRoute: AppRouteId, replace = false) => {
     const targetHash = routeToHash(nextRoute);
     setRoute(nextRoute);
+    try {
+      localStorage.setItem('voxart_active_route', nextRoute);
+    } catch {
+      // ignore
+    }
 
     if (typeof window !== 'undefined') {
       if (window.location.hash !== targetHash) {

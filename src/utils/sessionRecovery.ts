@@ -9,6 +9,17 @@ export const SESSION_RECOVERY_STORAGE_KEY = 'voxart_session_recovery_v1';
 export const RECOVERY_VOICE_BLOB_KEY = 'recovery_active_voice_blob';
 const IDB_RECOVERY_PROJECT_ID = 'active_session_recovery_v1';
 
+export const SLAM_PROJECT_DRAFT_PREFIX = 'voxart_slam_project_draft_v1_';
+
+export interface VisualMediaItem {
+  id: string;
+  type: 'image' | 'video';
+  name: string;
+  url: string;
+  isPhoto?: boolean;
+  date: number;
+}
+
 export interface SlamDraftSnapshot {
   poemTitle: string;
   poemText: string;
@@ -17,6 +28,21 @@ export interface SlamDraftSnapshot {
   selectedVoice: string;
   selectedProject: string;
   imagePrompt: string;
+  bgMusicTitle?: string | null;
+  bgMusicPresetId?: string | null;
+  bgMusicVolume?: number;
+  voiceVolume?: number;
+  subtitleStyle?: 'dark_white' | 'gold_slam' | 'neon_cyan';
+  subtitlePosition?: 'bottom' | 'center' | 'top';
+  subtitleSize?: 'sm' | 'md' | 'lg';
+  syncOffsetSec?: number;
+  transitionStyle?: 'fade' | 'zoom' | 'slide' | 'none';
+  slideDurationSec?: number;
+  autoFitSlidesToAudio?: boolean;
+  voiceSourceTab?: 'tts' | 'upload' | 'library';
+  activeVisualUrl?: string | null;
+  activeVisualType?: 'image' | 'video' | null;
+  visualMediaList?: VisualMediaItem[];
   updatedAt: number;
 }
 
@@ -168,16 +194,47 @@ export function saveSessionRecoverySnapshot(
   return next;
 }
 
+export function saveSlamProjectDraft(
+  projectName: string,
+  slamDraft: Omit<SlamDraftSnapshot, 'updatedAt'>
+): void {
+  const safeName = (projectName || '').trim();
+  if (!safeName || safeName === '__NEW__') return;
+  const fullDraft: SlamDraftSnapshot = {
+    ...slamDraft,
+    selectedProject: safeName,
+    updatedAt: Date.now(),
+  };
+  safeLocalStorageSet(`${SLAM_PROJECT_DRAFT_PREFIX}${encodeURIComponent(safeName)}`, JSON.stringify(fullDraft));
+}
+
+export function loadSlamProjectDraft(projectName: string): SlamDraftSnapshot | null {
+  const safeName = (projectName || '').trim();
+  if (!safeName || safeName === '__NEW__') return null;
+  try {
+    const raw = safeLocalStorageGet(`${SLAM_PROJECT_DRAFT_PREFIX}${encodeURIComponent(safeName)}`, '');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SlamDraftSnapshot;
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 export function saveSlamDraftSnapshot(slamDraft: Omit<SlamDraftSnapshot, 'updatedAt'>): void {
+  const fullDraft: SlamDraftSnapshot = {
+    ...slamDraft,
+    updatedAt: Date.now(),
+  };
   saveSessionRecoverySnapshot(
     {
-      slamDraft: {
-        ...slamDraft,
-        updatedAt: Date.now(),
-      },
+      slamDraft: fullDraft,
     },
     { syncIdb: true }
   );
+  if (slamDraft.selectedProject && slamDraft.selectedProject !== '__NEW__') {
+    saveSlamProjectDraft(slamDraft.selectedProject, slamDraft);
+  }
 }
 
 export function markSessionCrashIncident(reason: string): SessionRecoverySnapshot {
@@ -252,16 +309,24 @@ export function hasRecoverableWork(snapshot: SessionRecoverySnapshot | null): bo
     return false;
   }
   const hasMainText = Boolean(snapshot.text && snapshot.text.trim().length > 0);
+  const slam = snapshot.slamDraft;
   const hasSlamText = Boolean(
-    snapshot.slamDraft?.poemText &&
-      snapshot.slamDraft.poemText.trim().length > 0 &&
-      !snapshot.slamDraft.poemText.includes("Dans l'écho des ruelles où le temps suspend son vol")
+    slam?.poemText &&
+      slam.poemText.trim().length > 0 &&
+      !slam.poemText.includes("Dans l'écho des ruelles où le temps suspend son vol")
+  );
+  const hasSlamProgress = Boolean(
+    slam &&
+      ((slam.selectedProject && slam.selectedProject !== 'Projet_Slam') ||
+        (slam.poemTitle && slam.poemTitle !== 'Écho de l’Âme') ||
+        (slam.visualMediaList && slam.visualMediaList.length > 0) ||
+        Boolean(slam.activeVisualUrl))
   );
   const hasAudio = Boolean(snapshot.hasAudioDraftBlob);
-  if (snapshot.crashedOrInterrupted && (hasMainText || hasSlamText || hasAudio || snapshot.hashRoute !== 'home')) {
+  if (snapshot.crashedOrInterrupted && (hasMainText || hasSlamText || hasSlamProgress || hasAudio || snapshot.hashRoute !== 'home')) {
     return true;
   }
-  return hasSlamText || hasAudio;
+  return hasSlamText || hasSlamProgress || hasAudio;
 }
 
 const IGNORED_GLOBAL_ERRORS = [

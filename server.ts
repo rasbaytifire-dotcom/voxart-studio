@@ -99,6 +99,14 @@ async function getConfiguredFfmpeg() {
   return ffmpeg;
 }
 
+function hasFfmpegBinary(): boolean {
+  return Boolean(cachedFfmpegPaths?.ffmpegPath);
+}
+
+function hasFfprobeBinary(): boolean {
+  return Boolean(cachedFfmpegPaths?.ffprobePath);
+}
+
 function isValidGeminiKey(key?: string | null): boolean {
   if (!key || typeof key !== 'string') return false;
   const trimmed = key.trim();
@@ -1165,6 +1173,13 @@ RÈGLES SRT STRICTES :
     const ffmpeg = await getConfiguredFfmpeg();
     const os = (await import('os')).default;
 
+    if (!hasFfmpegBinary()) {
+      return res.status(501).json({
+        error: "FFmpeg indisponible sur ce serveur.",
+        code: "FFMPEG_UNAVAILABLE",
+      });
+    }
+
     const files = req.files as { [fieldname: string]: Express.Multer.File[] } | undefined;
     const videoFile = files?.video?.[0];
     const voiceFile = files?.voice?.[0];
@@ -1225,12 +1240,14 @@ RÈGLES SRT STRICTES :
       }
 
       // Probe video streams to detect whether an original audio track exists and obtain duration
-      const probeData: any = await new Promise((resolve) => {
-        ffmpeg.ffprobe(tempVideoPath, (err, metadata) => {
-          if (err) resolve(null);
-          else resolve(metadata);
-        });
-      });
+      const probeData: any = hasFfprobeBinary()
+        ? await new Promise((resolve) => {
+            ffmpeg.ffprobe(tempVideoPath, (err, metadata) => {
+              if (err) resolve(null);
+              else resolve(metadata);
+            });
+          })
+        : null;
       const hasVideoAudioStream = Array.isArray(probeData?.streams)
         ? probeData.streams.some((s: any) => s.codec_type === 'audio')
         : false;
@@ -1399,6 +1416,13 @@ RÈGLES SRT STRICTES :
     const ffmpeg = await getConfiguredFfmpeg();
     const os = (await import('os')).default;
 
+    if (!hasFfmpegBinary()) {
+      return res.status(501).json({
+        error: "FFmpeg indisponible sur ce serveur.",
+        code: "FFMPEG_UNAVAILABLE",
+      });
+    }
+
     const files = req.files as { [fieldname: string]: Express.Multer.File[] } | undefined;
     const audioFile = files?.audio?.[0];
     const imageFile = files?.image?.[0];
@@ -1489,9 +1513,11 @@ RÈGLES SRT STRICTES :
         fs.writeFileSync(tempFallbackImgPath, Buffer.concat([header, pixels]));
       }
 
-      const probedAudio: any = await new Promise((resolve) => {
-        ffmpeg.ffprobe(tempAudioPath, (err, meta) => resolve(err ? null : meta));
-      });
+      const probedAudio: any = hasFfprobeBinary()
+        ? await new Promise((resolve) => {
+            ffmpeg.ffprobe(tempAudioPath, (err, meta) => resolve(err ? null : meta));
+          })
+        : null;
       const probedDur = Number(probedAudio?.format?.duration);
       const totalDur = Number.isFinite(probedDur) && probedDur > 0.5 ? probedDur : fallbackDur;
 
@@ -1551,67 +1577,98 @@ RÈGLES SRT STRICTES :
         fs.writeFileSync(tempAssPath, assLines.join('\n'), 'utf8');
       }
 
-      await new Promise<void>((resolve, reject) => {
-        let cmd = ffmpeg();
-        if (tempVideoPath) {
-          cmd = cmd.input(tempVideoPath).inputOptions(['-stream_loop -1']);
-        } else if (tempImagePath) {
-          cmd = cmd.input(tempImagePath).inputOptions(['-loop 1', '-framerate 30']);
-        } else if (tempFallbackImgPath) {
-          cmd = cmd.input(tempFallbackImgPath).inputOptions(['-loop 1', '-framerate 30']);
+      const runSlamFfmpeg = (useSubtitles: boolean) =>
+        new Promise<void>((resolve, reject) => {
+          let settled = false;
+          let cmd = ffmpeg();
+          if (tempVideoPath) {
+            cmd = cmd.input(tempVideoPath).inputOptions(['-stream_loop -1']);
+          } else if (tempImagePath) {
+            cmd = cmd.input(tempImagePath).inputOptions(['-loop 1', '-framerate 24']);
+          } else if (tempFallbackImgPath) {
+            cmd = cmd.input(tempFallbackImgPath).inputOptions(['-loop 1', '-framerate 24']);
+          }
+          cmd = cmd.input(tempAudioPath);
+
+          const escapedAss = tempAssPath.replace(/\\/g, '/').replace(/:/g, '\\:');
+          const bundledFontsDir = path.join(__dirname, 'assets', 'fonts');
+          const hasBundledFonts = fs.existsSync(bundledFontsDir);
+          const escapedFontsDir = bundledFontsDir.replace(/\\/g, '/').replace(/:/g, '\\:');
+          const assFilter = hasBundledFonts
+            ? `ass='${escapedAss}':fontsdir='${escapedFontsDir}'`
+            : `ass='${escapedAss}'`;
+          const vfChain = [
+            `scale=${width}:${height}:force_original_aspect_ratio=increase`,
+            `crop=${width}:${height}`,
+            'setsar=1',
+            ...(useSubtitles ? [assFilter] : []),
+          ].join(',');
+
+          const outOpts = [
+            '-map [vout]',
+            '-map 1:a',
+            '-c:v libx264',
+            '-profile:v baseline',
+            '-level 3.1',
+            '-pix_fmt yuv420p',
+            '-color_primaries bt709',
+            '-color_trc bt709',
+            '-colorspace bt709',
+            '-r 24',
+            '-g 48',
+            '-vsync cfr',
+            '-preset veryfast',
+            ...(tempVideoPath ? [] : ['-tune stillimage']),
+            '-crf 24',
+            '-c:a aac',
+            '-b:a 160k',
+            '-ar 44100',
+            '-ac 2',
+            `-t ${totalDur.toFixed(3)}`,
+            '-movflags +faststart',
+            '-max_muxing_queue_size 1024',
+          ];
+
+          const watchdog = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            try {
+              (cmd as any)?.kill?.('SIGKILL');
+            } catch {}
+            reject(new Error('Délai FFmpeg dépassé lors de la compilation vidéo.'));
+          }, 55_000);
+
+          cmd
+            .complexFilter([`[0:v]${vfChain}[vout]`])
+            .outputOptions(outOpts)
+            .toFormat('mp4')
+            .on('end', () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(watchdog);
+              resolve();
+            })
+            .on('error', (err) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(watchdog);
+              console.error('Slam FFmpeg compile failed:', err);
+              reject(err);
+            })
+            .save(tempOutputPath);
+        });
+
+      try {
+        await runSlamFfmpeg(hasSubtitles);
+      } catch (subErr: any) {
+        const msg = String(subErr?.message || '');
+        if (hasSubtitles && /ass|libass|font|filter/i.test(msg)) {
+          console.warn('Slam ASS subtitle filter failed, retrying video without burned ASS filter:', msg);
+          await runSlamFfmpeg(false);
+        } else {
+          throw subErr;
         }
-        cmd = cmd.input(tempAudioPath);
-
-        const escapedAss = tempAssPath.replace(/\\/g, '/').replace(/:/g, '\\:');
-        const bundledFontsDir = path.join(__dirname, 'assets', 'fonts');
-        const hasBundledFonts = fs.existsSync(bundledFontsDir);
-        const escapedFontsDir = bundledFontsDir.replace(/\\/g, '/').replace(/:/g, '\\:');
-        const assFilter = hasBundledFonts
-          ? `ass='${escapedAss}':fontsdir='${escapedFontsDir}'`
-          : `ass='${escapedAss}'`;
-        const vfChain = [
-          `scale=${width}:${height}:force_original_aspect_ratio=increase`,
-          `crop=${width}:${height}`,
-          'setsar=1',
-          ...(hasSubtitles ? [assFilter] : []),
-        ].join(',');
-
-        const outOpts = [
-          '-map [vout]',
-          '-map 1:a',
-          '-c:v libx264',
-          '-profile:v baseline',
-          '-level 3.1',
-          '-pix_fmt yuv420p',
-          '-color_primaries bt709',
-          '-color_trc bt709',
-          '-colorspace bt709',
-          '-r 24',
-          '-g 48',
-          '-vsync cfr',
-          '-preset veryfast',
-          ...(tempVideoPath ? [] : ['-tune stillimage']),
-          '-crf 24',
-          '-c:a aac',
-          '-b:a 160k',
-          '-ar 44100',
-          '-ac 2',
-          `-t ${totalDur.toFixed(3)}`,
-          '-movflags +faststart',
-          '-max_muxing_queue_size 1024',
-        ];
-
-        cmd
-          .complexFilter([`[0:v]${vfChain}[vout]`])
-          .outputOptions(outOpts)
-          .toFormat('mp4')
-          .on('end', () => resolve())
-          .on('error', (err) => {
-            console.error('Slam FFmpeg compile failed:', err);
-            reject(err);
-          })
-          .save(tempOutputPath);
-      });
+      }
 
       const mp4Buffer = fs.readFileSync(tempOutputPath);
       const safeOutName = String(req.body?.outputFilename || 'voxart-slam-video.mp4').replace(/[\\/:*?"<>|]+/g, '_');

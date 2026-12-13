@@ -26,68 +26,41 @@ export const FrequencySpectrumAnalyzer: React.FC<FrequencySpectrumAnalyzerProps>
   const [midLevel, setMidLevel] = useState(78);
   const [trebleLevel, setTrebleLevel] = useState(55);
 
+  const voiceVolumeRef = useRef(voiceVolume);
+  voiceVolumeRef.current = voiceVolume;
+  const backingVolumeRef = useRef(backingVolume);
+  backingVolumeRef.current = backingVolume;
+
   useEffect(() => {
     let animationFrameId: number;
-    let audioCtx: AudioContext | null = null;
-    let analyser: AnalyserNode | null = null;
-    let sourceNode: MediaElementAudioSourceNode | null = null;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    let isInitialized = false;
+    let audioCtx: AudioContext | null = null;
+    let analyser: AnalyserNode | null = null;
 
-    const setupAudioContext = () => {
-      if (isInitialized || !audioElement) return;
+    if (isPlaying && audioElement) {
       try {
-        const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
-        if (!AudioContextClass) return;
-        audioCtx = new AudioContextClass();
-        analyser = audioCtx.createAnalyser();
-        analyser.fftSize = 64;
-        sourceNode = audioCtx.createMediaElementSource(audioElement);
-        sourceNode.connect(analyser);
-        analyser.connect(audioCtx.destination);
-        isInitialized = true;
-      } catch (e) {
+        const AudioContextClass = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (AudioContextClass) {
+          audioCtx = new AudioContextClass();
+          analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 64;
+          const sourceNode = audioCtx.createMediaElementSource(audioElement);
+          sourceNode.connect(analyser);
+          analyser.connect(audioCtx.destination);
+        }
+      } catch {
         // Fallback or CORS restriction handled gracefully with reactive animation
       }
-    };
+    }
 
     const dataArray = new Uint8Array(32);
+    let lastMeterTime = 0;
 
-    const render = () => {
-      animationFrameId = requestAnimationFrame(render);
-
-      if (audioElement && !audioElement.paused && audioCtx && audioCtx.state === 'suspended') {
-        audioCtx.resume();
-      }
-
-      if (analyser && isPlaying) {
-        analyser.getByteFrequencyData(dataArray);
-      } else {
-        // Simulated organic frequency wave when paused or fallback
-        const time = Date.now() * 0.005;
-        for (let i = 0; i < dataArray.length; i++) {
-          const val = isPlaying ? Math.sin(time + i * 0.3) * 40 + 120 : 15;
-          dataArray[i] = Math.max(10, Math.min(255, val * (i < 8 ? voiceVolume : backingVolume)));
-        }
-      }
-
-      // Compute approximate frequency bands for balance display
-      let bassSum = 0, midSum = 0, trebleSum = 0;
-      const len = dataArray.length;
-      for (let i = 0; i < len; i++) {
-        if (i < len * 0.3) bassSum += dataArray[i];
-        else if (i < len * 0.7) midSum += dataArray[i];
-        else trebleSum += dataArray[i];
-      }
-      setBassLevel(Math.round((bassSum / (len * 0.3 * 255)) * 100));
-      setMidLevel(Math.round((midSum / (len * 0.4 * 255)) * 100));
-      setTrebleLevel(Math.round((trebleSum / (len * 0.3 * 255)) * 100));
-
-      // Draw canvas spectrum
+    const drawGridAndBars = (active: boolean) => {
       const width = canvas.width;
       const height = canvas.height;
       ctx.clearRect(0, 0, width, height);
@@ -106,9 +79,8 @@ export const FrequencySpectrumAnalyzer: React.FC<FrequencySpectrumAnalyzerProps>
       let x = 0;
 
       for (let i = 0; i < dataArray.length; i++) {
-        const barHeight = (dataArray[i] / 255) * height;
+        const barHeight = active ? (dataArray[i] / 255) * height : 4;
 
-        // Gradient color for frequency bars (Bass = Cyan/Blue, Mid = Green, Treble = Gold/Yellow)
         const gradient = ctx.createLinearGradient(0, height, 0, 0);
         if (i < dataArray.length * 0.3) {
           gradient.addColorStop(0, '#89b4fa');
@@ -132,9 +104,62 @@ export const FrequencySpectrumAnalyzer: React.FC<FrequencySpectrumAnalyzerProps>
       }
     };
 
-    if (isPlaying && audioElement) {
-      setupAudioContext();
+    // When paused, render a single resting frame and reset levels once without looping rAF
+    if (!isPlaying) {
+      drawGridAndBars(false);
+      setBassLevel((prev) => (Math.abs(prev - 25) > 3 ? 25 : prev));
+      setMidLevel((prev) => (Math.abs(prev - 30) > 3 ? 30 : prev));
+      setTrebleLevel((prev) => (Math.abs(prev - 20) > 3 ? 20 : prev));
+      return () => {
+        if (audioCtx && audioCtx.state !== 'closed') {
+          audioCtx.close().catch(() => {});
+        }
+      };
     }
+
+    const render = () => {
+      animationFrameId = requestAnimationFrame(render);
+
+      if (audioElement && !audioElement.paused && audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+
+      if (analyser) {
+        analyser.getByteFrequencyData(dataArray);
+      } else {
+        // Simulated organic frequency wave while playing without analyser
+        const time = Date.now() * 0.005;
+        const curVoiceVol = voiceVolumeRef.current;
+        const curBackingVol = backingVolumeRef.current;
+        for (let i = 0; i < dataArray.length; i++) {
+          const val = Math.sin(time + i * 0.3) * 40 + 120;
+          dataArray[i] = Math.max(10, Math.min(255, val * (i < 8 ? curVoiceVol : curBackingVol)));
+        }
+      }
+
+      // Throttle meter state updates to ~120ms to prevent exceeding React update depth
+      const now = performance.now();
+      if (now - lastMeterTime > 120) {
+        lastMeterTime = now;
+        let bassSum = 0, midSum = 0, trebleSum = 0;
+        const len = dataArray.length;
+        for (let i = 0; i < len; i++) {
+          if (i < len * 0.3) bassSum += dataArray[i];
+          else if (i < len * 0.7) midSum += dataArray[i];
+          else trebleSum += dataArray[i];
+        }
+        const nextBass = Math.round((bassSum / (len * 0.3 * 255)) * 100);
+        const nextMid = Math.round((midSum / (len * 0.4 * 255)) * 100);
+        const nextTreble = Math.round((trebleSum / (len * 0.3 * 255)) * 100);
+
+        setBassLevel((prev) => (Math.abs(prev - nextBass) >= 3 ? nextBass : prev));
+        setMidLevel((prev) => (Math.abs(prev - nextMid) >= 3 ? nextMid : prev));
+        setTrebleLevel((prev) => (Math.abs(prev - nextTreble) >= 3 ? nextTreble : prev));
+      }
+
+      drawGridAndBars(true);
+    };
+
     render();
 
     return () => {
@@ -143,7 +168,7 @@ export const FrequencySpectrumAnalyzer: React.FC<FrequencySpectrumAnalyzerProps>
         audioCtx.close().catch(() => {});
       }
     };
-  }, [isPlaying, audioElement, voiceVolume, backingVolume]);
+  }, [isPlaying, audioElement]);
 
   return (
     <div className="bg-[#181825] p-4 rounded-2xl border border-[#89b4fa]/30 space-y-3.5 shadow-xl">

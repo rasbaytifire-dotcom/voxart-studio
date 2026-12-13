@@ -452,10 +452,13 @@ export async function prepareDownloadRelayUrl(
   filename: string,
   mimeType?: string
 ): Promise<string | null> {
-  if (typeof window === 'undefined' || !blob || blob.size <= 0 || blob.size > 35 * 1024 * 1024) {
+  if (typeof window === 'undefined' || !blob || blob.size <= 0 || blob.size > 25 * 1024 * 1024) {
     return null;
   }
   const cleanMime = sanitizeNativeMimeType(filename, mimeType || blob.type);
+  const isVideo = cleanMime.startsWith('video/') || filename.toLowerCase().endsWith('.mp4') || filename.toLowerCase().endsWith('.webm');
+  // For video files, keep timeout short (6s) so mobile/slow uploads never block final download presentation
+  const relayTimeout = isVideo ? 6000 : 15000;
   try {
     const relayRes = await postFormDataForArrayBuffer('/api/prepare-download', () => {
       const formData = new FormData();
@@ -463,7 +466,7 @@ export async function prepareDownloadRelayUrl(
       formData.append('filename', filename);
       formData.append('mimeType', cleanMime);
       return formData;
-    });
+    }, relayTimeout);
 
     if (relayRes.ok && relayRes.buffer.byteLength > 0) {
       const raw = new TextDecoder().decode(relayRes.buffer);
@@ -475,7 +478,7 @@ export async function prepareDownloadRelayUrl(
       }
     }
   } catch (err) {
-    console.warn('Relay download preparation fallback:', err);
+    console.warn('Relay download preparation fallback (direct Blob will be used):', err);
   }
   return null;
 }
@@ -552,7 +555,7 @@ function float32ToInt16(float32: Float32Array): Int16Array {
  * Encodes any browser-decodable audio Blob (e.g. WAV mix) into a genuine MP3 Blob
  * purely in JavaScript, eliminating huge uploads and _aistudio-iframe fetch errors.
  */
-async function encodeAudioBlobToMp3Locally(blob: Blob, kbps = 192): Promise<Blob> {
+export async function encodeAudioBlobToMp3Locally(blob: Blob, kbps = 192): Promise<Blob> {
   const AudioCtx =
     window.AudioContext ||
     (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -617,13 +620,15 @@ async function encodeAudioBlobToMp3Locally(blob: Blob, kbps = 192): Promise<Blob
 
 async function postFormDataForArrayBuffer(
   url: string,
-  buildFormData: () => FormData
+  buildFormData: () => FormData,
+  timeoutMs = 15000
 ): Promise<{ ok: boolean; status: number; buffer: ArrayBuffer; contentType: string }> {
   const sendViaXhr = () =>
     new Promise<{ ok: boolean; status: number; buffer: ArrayBuffer; contentType: string }>(
       (resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.open('POST', url, true);
+        xhr.timeout = timeoutMs;
         xhr.responseType = 'arraybuffer';
         xhr.onload = () => {
           resolve({
@@ -634,15 +639,18 @@ async function postFormDataForArrayBuffer(
           });
         };
         xhr.onerror = () => reject(new Error('Connexion réseau interrompue pendant le transfert.'));
-        xhr.ontimeout = () => reject(new Error('Délai dépassé pendant le transfert audio.'));
+        xhr.ontimeout = () => reject(new Error('Délai dépassé pendant le transfert.'));
         xhr.send(buildFormData());
       }
     );
 
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       method: 'POST',
       body: buildFormData(),
+      signal: controller.signal,
     });
     const buffer = await res.arrayBuffer();
     return {
@@ -658,6 +666,8 @@ async function postFormDataForArrayBuffer(
     } catch {
       throw err;
     }
+  } finally {
+    window.clearTimeout(timer);
   }
 }
 
@@ -1101,6 +1111,30 @@ export async function compressWavForUpload(
     return sourceBlob;
   } finally {
     ctx.close().catch(() => {});
+  }
+}
+
+/**
+ * Encodes audio larger than ~350 KB into a compact 128 kbps MP3 before uploading
+ * to the video compiler endpoint (reduces 5-10 MB WAVs down to ~0.4 MB on mobile 4G).
+ */
+export async function compressAudioForVideoUpload(sourceBlob: Blob): Promise<Blob> {
+  const isAlreadyCompressed =
+    sourceBlob.type.includes('mp3') ||
+    sourceBlob.type.includes('mpeg') ||
+    sourceBlob.type.includes('aac') ||
+    sourceBlob.type.includes('mp4');
+  if (isAlreadyCompressed && sourceBlob.size <= 10 * 1024 * 1024) {
+    return sourceBlob;
+  }
+  if (sourceBlob.size <= 350 * 1024) {
+    return sourceBlob;
+  }
+  try {
+    const mp3 = await encodeAudioBlobToMp3Locally(sourceBlob, 128);
+    return mp3.size > 0 && mp3.size < sourceBlob.size ? mp3 : sourceBlob;
+  } catch {
+    return await compressWavForUpload(sourceBlob, 22050, 1.5 * 1024 * 1024);
   }
 }
 

@@ -32,6 +32,11 @@ import {
 } from '../utils/slamMetrics';
 import { stripProsodyMarkersForSubtitles } from '../utils/textCleaner';
 import { TextToneBadge } from './TextToneBadge';
+import {
+  loadReadingHighlightSettings,
+  saveReadingHighlightSettings,
+  ReadingHighlightSettings,
+} from '../utils/readingSettings';
 
 interface SlamPoetryEditorProps {
   value: string;
@@ -87,10 +92,48 @@ export const SlamPoetryEditor: React.FC<SlamPoetryEditorProps> = ({
 }) => {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const lineRefs = useRef<Record<number, HTMLDivElement | null>>({});
+  const isUserScrollingRef = useRef<boolean>(false);
+  const scrollCooldownTimerRef = useRef<number | null>(null);
   const [localTargetDuration, setLocalTargetDuration] = useState<number>(30);
   const [followMode, setFollowMode] = useState<boolean>(false);
   const [liveTimeSec, setLiveTimeSec] = useState<number>(0);
   const [probedAudioDur, setProbedAudioDur] = useState<number>(0);
+  const [readingSettings, setReadingSettings] = useState<ReadingHighlightSettings>(() =>
+    loadReadingHighlightSettings()
+  );
+
+  useEffect(() => {
+    const syncReadingSettings = () => {
+      setReadingSettings(loadReadingHighlightSettings());
+    };
+    window.addEventListener('voxart_reading_settings_changed', syncReadingSettings);
+    return () => {
+      window.removeEventListener('voxart_reading_settings_changed', syncReadingSettings);
+      if (scrollCooldownTimerRef.current) {
+        window.clearTimeout(scrollCooldownTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleStageScroll = () => {
+    isUserScrollingRef.current = true;
+    if (scrollCooldownTimerRef.current) {
+      window.clearTimeout(scrollCooldownTimerRef.current);
+    }
+    scrollCooldownTimerRef.current = window.setTimeout(() => {
+      isUserScrollingRef.current = false;
+    }, 7000);
+  };
+
+  const toggleAutoScrollSetting = () => {
+    const next = saveReadingHighlightSettings({
+      autoScrollEnabled: !readingSettings.autoScrollEnabled,
+    });
+    setReadingSettings(next);
+    if (!next.autoScrollEnabled) {
+      isUserScrollingRef.current = false;
+    }
+  };
 
   const effectiveTargetDuration =
     typeof targetDurationSec === 'number' && targetDurationSec > 0
@@ -103,17 +146,25 @@ export const SlamPoetryEditor: React.FC<SlamPoetryEditorProps> = ({
     setDurationDraft(String(effectiveTargetDuration));
   }, [effectiveTargetDuration]);
 
-  // Bascule automatiquement sur la lecture mot par mot fluide dès que l'audio démarre
+  // Bascule sur la lecture mot par mot uniquement si l'option "Afficher le mot lu" est activée dans Réglages
   useEffect(() => {
+    if (!readingSettings.highlightEnabled) {
+      setFollowMode(false);
+      return;
+    }
     if (isAudioPlaying) {
       setFollowMode(true);
     }
-  }, [isAudioPlaying]);
+  }, [isAudioPlaying, readingSettings.highlightEnabled]);
 
-  // Synchronisation haute fluidité (60 fps) avec <audio> ou playbackTimeSec externe
+  const hasExternalDriver = typeof playbackTimeSec === 'number' && Number.isFinite(playbackTimeSec);
+  const hasExternalDriverRef = useRef<boolean>(hasExternalDriver);
+  hasExternalDriverRef.current = hasExternalDriver;
+
+  // Synchronisation haute fluidité avec <audio> ou playbackTimeSec externe
   useEffect(() => {
     if (typeof playbackTimeSec === 'number' && Number.isFinite(playbackTimeSec)) {
-      setLiveTimeSec(playbackTimeSec);
+      setLiveTimeSec((prev) => (Math.abs(prev - playbackTimeSec) < 0.04 ? prev : playbackTimeSec));
     }
   }, [playbackTimeSec]);
 
@@ -122,11 +173,11 @@ export const SlamPoetryEditor: React.FC<SlamPoetryEditorProps> = ({
     if (!el) return;
 
     const syncFromAudio = () => {
-      if (Number.isFinite(el.currentTime)) {
-        setLiveTimeSec(el.currentTime);
+      if (!hasExternalDriverRef.current && Number.isFinite(el.currentTime)) {
+        setLiveTimeSec((prev) => (Math.abs(prev - el.currentTime) < 0.04 ? prev : el.currentTime));
       }
       if (Number.isFinite(el.duration) && el.duration > 0) {
-        setProbedAudioDur(el.duration);
+        setProbedAudioDur((prev) => (Math.abs(prev - el.duration) < 0.1 ? prev : el.duration));
       }
     };
 
@@ -138,12 +189,12 @@ export const SlamPoetryEditor: React.FC<SlamPoetryEditorProps> = ({
 
     let rafId = 0;
     const tick = () => {
-      if (el && !el.paused) {
-        setLiveTimeSec(el.currentTime || 0);
+      if (!hasExternalDriverRef.current && el && !el.paused) {
+        setLiveTimeSec((prev) => (Math.abs(prev - (el.currentTime || 0)) < 0.04 ? prev : (el.currentTime || 0)));
         rafId = requestAnimationFrame(tick);
       }
     };
-    if (isAudioPlaying) {
+    if (isAudioPlaying && !hasExternalDriverRef.current) {
       rafId = requestAnimationFrame(tick);
     }
 
@@ -212,14 +263,16 @@ export const SlamPoetryEditor: React.FC<SlamPoetryEditorProps> = ({
     return { activeTokenId: null as string | null, activeLineIdx: -1, progress: 0 };
   }, [timeline, liveTimeSec, isAudioPlaying]);
 
-  // Défilement doux de la ligne active pendant la lecture
+  // Défilement de la ligne active pendant la lecture (uniquement si activé dans les réglages et non scrollé manuellement)
   useEffect(() => {
+    if (!readingSettings.autoScrollEnabled) return;
     if (!followMode || !isAudioPlaying || activeTokenState.activeLineIdx < 0) return;
+    if (isUserScrollingRef.current) return;
     const node = lineRefs.current[activeTokenState.activeLineIdx];
     if (node) {
       node.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     }
-  }, [followMode, isAudioPlaying, activeTokenState.activeLineIdx]);
+  }, [followMode, isAudioPlaying, activeTokenState.activeLineIdx, readingSettings.autoScrollEnabled]);
 
   const breathMarkers = useMemo(
     () => SLAM_QUICK_MARKERS.filter((m) => m.category === 'breath'),
@@ -303,7 +356,7 @@ export const SlamPoetryEditor: React.FC<SlamPoetryEditorProps> = ({
     }
   };
 
-  const showKaraokeStage = followMode && metrics.wordCount > 0;
+  const showKaraokeStage = followMode && readingSettings.highlightEnabled && metrics.wordCount > 0;
 
   return (
     <div className="space-y-3">
@@ -540,23 +593,45 @@ export const SlamPoetryEditor: React.FC<SlamPoetryEditorProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#313244]/70">
             <div className="flex items-center gap-2 text-[11px] font-bold text-[#cdd6f4]">
               <Eye className={`w-3.5 h-3.5 ${accentText}`} />
-              <span>Suivi du débit mot à mot</span>
+              <span>Suivi mot à mot</span>
               <span className="font-mono text-[10px] text-[#a6adc8] tabular-nums">
                 {liveTimeSec.toFixed(1)}s / {timeline.totalDurationSec.toFixed(1)}s
               </span>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setFollowMode(false)}
-              className="px-2.5 py-1 rounded-lg bg-[#181825] hover:bg-[#313244] border border-[#313244] text-[11px] font-semibold text-[#cdd6f4] flex items-center gap-1.5 cursor-pointer"
-            >
-              <Pencil className="w-3 h-3" />
-              <span>Éditer le texte</span>
-            </button>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {/* Toggle rapide du défilement automatique */}
+              <button
+                type="button"
+                onClick={toggleAutoScrollSetting}
+                title="Active ou désactive le défilement automatique sur le mot lu (modifiable aussi dans Réglages)"
+                className={`px-2.5 py-1 rounded-lg text-[10px] font-bold flex items-center gap-1 cursor-pointer transition-colors ${
+                  readingSettings.autoScrollEnabled
+                    ? 'bg-[#89b4fa]/20 text-[#89b4fa] border border-[#89b4fa]/40'
+                    : 'bg-[#313244] text-[#a6adc8] hover:text-[#cdd6f4] border border-[#45475a]'
+                }`}
+              >
+                <span>Auto-scroll :</span>
+                <span>{readingSettings.autoScrollEnabled ? 'Actif' : 'Libre'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setFollowMode(false)}
+                className="px-2.5 py-1 rounded-lg bg-[#181825] hover:bg-[#313244] border border-[#313244] text-[11px] font-semibold text-[#cdd6f4] flex items-center gap-1.5 cursor-pointer"
+              >
+                <Pencil className="w-3 h-3" />
+                <span>Éditer le texte</span>
+              </button>
+            </div>
           </div>
 
-          <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
+          <div
+            onScroll={handleStageScroll}
+            onTouchMove={handleStageScroll}
+            onWheel={handleStageScroll}
+            className="max-h-72 overflow-y-auto space-y-2 pr-1"
+          >
             {timeline.lines.map((line) => {
               if (line.tokens.length === 0) {
                 return <div key={`gap_${line.lineIndex}`} className="h-2.5" />;
@@ -689,30 +764,32 @@ export const SlamPoetryEditor: React.FC<SlamPoetryEditorProps> = ({
             </button>
           )}
 
-          {metrics.wordCount > 0 && (hasGeneratedAudio || isAudioPlaying || followMode) && (
-            <button
-              type="button"
-              onClick={() => setFollowMode((prev) => !prev)}
-              className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors ${
-                followMode
-                  ? 'bg-[#f59e0b]/20 border-[#f59e0b]/60 text-[#fbbf24]'
-                  : 'bg-[#181825] border-[#313244] text-[#cdd6f4] hover:border-[#89b4fa]/50'
-              }`}
-              title="Basculer entre l'édition et l'animation fluide mot par mot"
-            >
-              {followMode ? (
-                <>
-                  <Pencil className="w-3.5 h-3.5 shrink-0" />
-                  <span>Éditer</span>
-                </>
-              ) : (
-                <>
-                  <Eye className="w-3.5 h-3.5 shrink-0" />
-                  <span>Suivi mot à mot</span>
-                </>
-              )}
-            </button>
-          )}
+          {readingSettings.highlightEnabled &&
+            metrics.wordCount > 0 &&
+            (hasGeneratedAudio || isAudioPlaying || followMode) && (
+              <button
+                type="button"
+                onClick={() => setFollowMode((prev) => !prev)}
+                className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors ${
+                  followMode
+                    ? 'bg-[#f59e0b]/20 border-[#f59e0b]/60 text-[#fbbf24]'
+                    : 'bg-[#181825] border-[#313244] text-[#cdd6f4] hover:border-[#89b4fa]/50'
+                }`}
+                title="Basculer entre l'édition et l'animation fluide mot par mot"
+              >
+                {followMode ? (
+                  <>
+                    <Pencil className="w-3.5 h-3.5 shrink-0" />
+                    <span>Éditer</span>
+                  </>
+                ) : (
+                  <>
+                    <Eye className="w-3.5 h-3.5 shrink-0" />
+                    <span>Suivi mot à mot</span>
+                  </>
+                )}
+              </button>
+            )}
         </div>
       )}
 

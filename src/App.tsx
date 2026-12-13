@@ -8,8 +8,21 @@ import {
   Mic, Play, Pause, Download, Trash2, Sparkles, Volume2, 
   BookOpen, Users, Clock, Settings2, Sliders, Check, RefreshCw, 
   Music, Radio, Headphones, FileText, Bookmark, Info, ArrowRight, ArrowLeft, Settings, Scissors, AlertTriangle, Cpu, Timer, Package, Share2, Upload, Edit3, Folder, Copy,
-  Layers, ListOrdered, PlayCircle, PauseCircle, Square, Plus, FileUp, AlertCircle, CheckCircle2, X, Disc, Save, Bot, Waves, Film, Search, Smartphone, Feather, Bell, Image as ImageIcon, Maximize2, Minimize2, Tag, Repeat, Repeat1, RotateCcw, ShieldCheck
+  Layers, ListOrdered, PlayCircle, PauseCircle, Square, Plus, FileUp, AlertCircle, CheckCircle2, X, Disc, Save, Bot, Waves, Film, Search, Smartphone, Feather, Bell, Image as ImageIcon, Maximize2, Minimize2, Tag, Repeat, Repeat1, RotateCcw, ShieldCheck, Eye, Subtitles
 } from 'lucide-react';
+import {
+  ReadingHighlightSettings,
+  loadReadingHighlightSettings,
+  saveReadingHighlightSettings,
+} from './utils/readingSettings';
+import {
+  SubtitleAndVisualSettings,
+  loadSubtitleAndVisualSettings,
+  saveSubtitleAndVisualSettings,
+  mapSlamStyleToTranscription,
+  SUBTITLE_VISUAL_SETTINGS_EVENT,
+  type SlideTransitionStyle,
+} from './utils/subtitleSettings';
 import JSZip from 'jszip';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -322,6 +335,53 @@ export default function App() {
     setAuthorBioDraft(def);
     setAuthorBioForId3(def);
     showToast("Biographie auteur réinitialisée par défaut.", "info");
+  };
+
+  const [readingSettings, setReadingSettings] = useState<ReadingHighlightSettings>(() =>
+    loadReadingHighlightSettings()
+  );
+
+  const [subtitleVisualSettings, setSubtitleVisualSettings] = useState<SubtitleAndVisualSettings>(() =>
+    loadSubtitleAndVisualSettings()
+  );
+
+  useEffect(() => {
+    const onSubVisChange = () => {
+      setSubtitleVisualSettings(loadSubtitleAndVisualSettings());
+    };
+    window.addEventListener(SUBTITLE_VISUAL_SETTINGS_EVENT, onSubVisChange);
+    return () => {
+      window.removeEventListener(SUBTITLE_VISUAL_SETTINGS_EVENT, onSubVisChange);
+    };
+  }, []);
+
+  const handleUpdateSubtitleVisualSettings = (
+    patch: Partial<SubtitleAndVisualSettings>,
+    toastMsg?: string
+  ) => {
+    const next = saveSubtitleAndVisualSettings(patch);
+    setSubtitleVisualSettings(next);
+    if (toastMsg) showToast(toastMsg, 'info');
+  };
+
+  const handleToggleReadingHighlight = (enabled: boolean) => {
+    const next = saveReadingHighlightSettings({ highlightEnabled: enabled });
+    setReadingSettings(next);
+    showToast(
+      enabled ? '👁 Affichage du mot lu activé' : '👁 Affichage du mot lu désactivé (mode texte libre)',
+      'info'
+    );
+  };
+
+  const handleToggleReadingAutoScroll = (enabled: boolean) => {
+    const next = saveReadingHighlightSettings({ autoScrollEnabled: enabled });
+    setReadingSettings(next);
+    showToast(
+      enabled
+        ? '📜 Défilement automatique activé'
+        : '📜 Défilement libre activé : l\'application ne recentre plus le texte au scroll',
+      'info'
+    );
   };
 
   useEffect(() => initSoundNotifications(), []);
@@ -1588,9 +1648,9 @@ export default function App() {
       const containerTop = appContainerRef.current?.scrollTop ?? 0;
       const winTop = window.scrollY || document.documentElement.scrollTop || 0;
       const top = Math.max(containerTop, winTop);
-      if (top > 20) {
+      if (top > 12) {
         setShowFullscreenHeader(true);
-      } else if (top <= 8) {
+      } else if (top <= 4) {
         setShowFullscreenHeader(false);
       }
     };
@@ -1638,6 +1698,11 @@ export default function App() {
     };
   }, [isFullscreen, hashRoute, currentView]);
 
+  const isImmersiveExpandedRef = useRef(isImmersiveExpanded);
+  isImmersiveExpandedRef.current = isImmersiveExpanded;
+  const isNativeFullscreenRef = useRef(isNativeFullscreen);
+  isNativeFullscreenRef.current = isNativeFullscreen;
+
   useEffect(() => {
     const syncNativeFs = () => {
       const doc = document as Document & {
@@ -1651,7 +1716,7 @@ export default function App() {
     };
 
     const handleEscKey = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape' && isImmersiveExpanded && !isNativeFullscreen) {
+      if (ev.key === 'Escape' && isImmersiveExpandedRef.current && !isNativeFullscreenRef.current) {
         setIsImmersiveExpanded(false);
         const androidBridge = (window as unknown as {
           AndroidBlobDownloader?: { setFullscreenMode?: (enabled: boolean) => boolean };
@@ -1668,7 +1733,7 @@ export default function App() {
       document.removeEventListener('webkitfullscreenchange', syncNativeFs);
       window.removeEventListener('keydown', handleEscKey);
     };
-  }, [isImmersiveExpanded, isNativeFullscreen]);
+  }, []);
 
   const toggleFullscreen = useCallback(async () => {
     const next = !isFullscreen;
@@ -1692,16 +1757,29 @@ export default function App() {
       webkitRequestFullscreen?: () => Promise<void> | void;
     };
 
+    const isAndroidWebView = Boolean(androidBridge?.setFullscreenMode);
+    const isStandalonePWA =
+      typeof window !== 'undefined' &&
+      (window.matchMedia?.('(display-mode: standalone)')?.matches ||
+        (window.navigator as { standalone?: boolean }).standalone === true);
+    const isTouchMobile =
+      typeof window !== 'undefined' &&
+      Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
+
     if (next) {
       setIsImmersiveExpanded(true);
-      try {
-        if (rootEl.requestFullscreen) {
-          await rootEl.requestFullscreen();
-        } else if (rootEl.webkitRequestFullscreen) {
-          await rootEl.webkitRequestFullscreen();
+      // Sur mobile, PWA standalone ou WebView Android, le plein écran immersif CSS/natif évite
+      // la notification système persistante du navigateur qui recouvre et bloque la navigation haute.
+      if (!isAndroidWebView && !isStandalonePWA && !isTouchMobile) {
+        try {
+          if (rootEl.requestFullscreen) {
+            await rootEl.requestFullscreen();
+          } else if (rootEl.webkitRequestFullscreen) {
+            await rootEl.webkitRequestFullscreen();
+          }
+        } catch {
+          // Si l'iframe ou le navigateur bloque l'API Fullscreen native, le mode immersif CSS reste actif
         }
-      } catch {
-        // Si l'iframe ou iOS Safari bloque l'API Fullscreen native, le mode immersif CSS reste actif
       }
     } else {
       setIsImmersiveExpanded(false);
@@ -2236,15 +2314,20 @@ export default function App() {
   useEffect(() => {
     if (retryCountdown > 0) {
       retryTimerRef.current = window.setTimeout(() => {
-        setRetryCountdown(retryCountdown - 1);
+        setRetryCountdown((prev) => Math.max(0, prev - 1));
       }, 1000);
-    } else if (retryCountdown === 0 && isQuotaError && text) {
-      handlePreview();
+    } else if (retryCountdown === 0 && isQuotaError) {
+      const sanitized = text ? cleanTextForSpeech(text).trim() : '';
+      setIsQuotaError(false);
+      setRetryCountdown(0);
+      if (sanitized) {
+        handlePreview();
+      }
     }
     return () => {
       if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
     };
-  }, [retryCountdown, isQuotaError]);
+  }, [retryCountdown, isQuotaError, text]);
 
   const cancelQuotaRetry = () => {
     if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
@@ -4207,7 +4290,7 @@ ${item.text}`;
       } as React.CSSProperties}
       className={
         isFullscreen
-          ? 'fixed inset-0 z-50 w-screen h-[100dvh] overflow-y-auto bg-[#181825] text-[#cdd6f4] flex flex-col font-sans'
+          ? 'fixed inset-0 z-50 w-screen h-[100dvh] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] overflow-y-auto bg-[#181825] text-[#cdd6f4] flex flex-col font-sans'
           : 'min-h-screen relative bg-[#181825] text-[#cdd6f4] flex flex-col font-sans'
       }
     >
@@ -4508,16 +4591,52 @@ ${item.text}`;
               if (interfaceMode === 'hub') navigateHash('home');
               else setCurrentView('home');
             }}
-            onListenWriting={(content, title) => {
-              setText(content);
-              setSaveTitle(title);
-              if (interfaceMode === 'hub') {
-                navigateHash('vocal_single');
-              } else {
-                setCurrentView('home');
-                setHomeMode('single');
+            onSynthesizeAudio={async (textToRead) => {
+              const sanitizedText = cleanTextForSpeech(textToRead);
+              if (!sanitizedText.trim()) return null;
+              if (typeof navigator !== 'undefined' && !navigator.onLine) return null;
+              try {
+                const effectiveKey = (apiKey && apiKey.trim()) || apiAuthStore.getKey();
+                const resolvedVoice = resolveVoicePayloadForTTS(voiceName, customVoices, model, gender, style);
+                const response = await fetchWithExponentialBackoff(
+                  '/api/tts',
+                  {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      text: sanitizedText,
+                      voiceName: resolvedVoice.voiceName,
+                      model: resolvedVoice.model,
+                      language,
+                      gender: resolvedVoice.gender,
+                      style: resolvedVoice.style,
+                      customVoiceStyle: resolvedVoice.customVoiceStyle,
+                      apiKey: effectiveKey,
+                    }),
+                  },
+                  2,
+                  effectiveKey
+                );
+                const data = await safeJsonResponse<any>(response, 'du moteur vocal');
+                if (data.fallback || data.isKeyError || !response.ok || !data.audio) {
+                  return null;
+                }
+                const binary = atob(data.audio);
+                const bytes = new Uint8Array(binary.length);
+                for (let i = 0; i < binary.length; i++) {
+                  bytes[i] = binary.charCodeAt(i);
+                }
+                const isRiffWav =
+                  bytes.length >= 4 &&
+                  bytes[0] === 0x52 &&
+                  bytes[1] === 0x49 &&
+                  bytes[2] === 0x46 &&
+                  bytes[3] === 0x46;
+                const blob = new Blob([bytes], { type: isRiffWav ? 'audio/wav' : 'audio/mp3' });
+                return URL.createObjectURL(blob);
+              } catch {
+                return null;
               }
-              showToast('Écrit chargé dans le studio vocal — appuyez sur Générer & Écouter.', 'success');
             }}
             onNotify={(msg, type) => showToast(msg, type)}
           />
@@ -4773,16 +4892,12 @@ ${item.text}`;
                   onSaveAssetToProject={handleSaveAnyToLibrary}
                   onCreateProject={(projName) => {
                     const trimmed = projName.trim();
-                    if (!trimmed) return;
-                    setLibrary((prev) => {
-                      if (prev[trimmed]) return prev;
-                      const updated = {
-                        ...prev,
-                        [trimmed]: { audios: [], texts: [], videos: [] },
-                      };
-                      saveLibraryToStorage(updated);
-                      return updated;
-                    });
+                    if (!trimmed || library[trimmed]) return;
+                    const updated: Record<string, ProjectData> = {
+                      ...library,
+                      [trimmed]: { audios: [], texts: [], videos: [] },
+                    };
+                    void saveLibraryToStorage(updated);
                   }}
                   onBackToProject={
                     projectStudioLaunchContext
@@ -7612,6 +7727,303 @@ ${item.text}`;
               </div>
             </div>
 
+            {/* Options de Lecture : Affichage du mot lu & Défilement automatique */}
+            <div className="p-4 bg-[#181825] rounded-xl border border-[#89b4fa]/35 space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 rounded-lg bg-[#89b4fa]/15 text-[#89b4fa]">
+                    <Eye className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-xs font-bold text-[#cdd6f4]">
+                      Affichage et Défilement du Mot Lu (Lecture & Slam)
+                    </h3>
+                    <p className="text-[11px] text-[#a6adc8] mt-0.5">
+                      Contrôlez l'affichage du mot en surbrillance et empêchez l'application de recentrer l'écran quand vous scrollez.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                {/* Option 1: Afficher le mot lu en surbrillance */}
+                <div className="p-3 rounded-xl bg-[#11111b] border border-[#313244] flex flex-col justify-between gap-2.5">
+                  <div>
+                    <span className="text-xs font-bold text-[#cdd6f4] flex items-center gap-1.5">
+                      <span>Affichage du mot lu</span>
+                    </span>
+                    <p className="text-[10px] text-[#a6adc8] mt-1 leading-relaxed">
+                      Met en surbrillance animée le mot prononcé lors de la lecture audio.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleReadingHighlight(!readingSettings.highlightEnabled)}
+                    className={`w-full min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                      readingSettings.highlightEnabled
+                        ? 'bg-emerald-600 text-white shadow-sm'
+                        : 'bg-[#313244] text-[#a6adc8] hover:text-[#cdd6f4]'
+                    }`}
+                  >
+                    {readingSettings.highlightEnabled ? '✓ Activé (Surbrillance active)' : '✕ Désactivé (Mode texte libre)'}
+                  </button>
+                </div>
+
+                {/* Option 2: Défilement automatique */}
+                <div className="p-3 rounded-xl bg-[#11111b] border border-[#313244] flex flex-col justify-between gap-2.5">
+                  <div>
+                    <span className="text-xs font-bold text-[#cdd6f4] flex items-center gap-1.5">
+                      <span>Défilement auto (Auto-scroll)</span>
+                    </span>
+                    <p className="text-[10px] text-[#a6adc8] mt-1 leading-relaxed">
+                      Désactivez cette option pour pouvoir scroller librement dans le texte sans que l'application ne vous ramène sur le mot en cours.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleReadingAutoScroll(!readingSettings.autoScrollEnabled)}
+                    className={`w-full min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                      readingSettings.autoScrollEnabled
+                        ? 'bg-[#89b4fa] text-[#11111b] font-extrabold shadow-sm'
+                        : 'bg-emerald-700/80 hover:bg-emerald-700 text-white shadow-sm'
+                    }`}
+                  >
+                    {readingSettings.autoScrollEnabled ? '✓ Auto-scroll actif' : '✓ Défilement libre (Recentrage désactivé)'}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Sous-titres, Synchro Légende / Voix & Transitions Diaporama (Persistant & Partagé entre Studios) */}
+            <div className="p-4 bg-[#181825] rounded-xl border border-[#f59e0b]/40 space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 rounded-lg bg-[#f59e0b]/15 text-[#f59e0b]">
+                    <Subtitles className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-xs font-bold text-[#cdd6f4]">
+                      Sous-titres, Synchro Légende & Transitions Multi-Images
+                    </h3>
+                    <p className="text-[11px] text-[#a6adc8] mt-0.5">
+                      Ces réglages sont enregistrés automatiquement et appliqués dans Slam & Poésie ainsi que dans Montage & Doublage, même après fermeture de l’application.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {/* Position, Style, Taille */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="p-3 rounded-xl bg-[#11111b] border border-[#313244] space-y-1.5">
+                  <label className="text-[11px] font-bold text-[#cdd6f4] block">Position des sous-titres</label>
+                  <select
+                    value={subtitleVisualSettings.position}
+                    onChange={(e) =>
+                      handleUpdateSubtitleVisualSettings(
+                        { position: e.target.value as 'bottom' | 'center' | 'top' },
+                        'Position des sous-titres enregistrée.'
+                      )
+                    }
+                    className="w-full min-h-[36px] px-2.5 py-1.5 rounded-lg bg-[#181825] border border-[#313244] text-xs text-[#cdd6f4] cursor-pointer"
+                  >
+                    <option value="bottom">Bas de l’écran</option>
+                    <option value="center">Centre</option>
+                    <option value="top">Haut de l’écran</option>
+                  </select>
+                </div>
+
+                <div className="p-3 rounded-xl bg-[#11111b] border border-[#313244] space-y-1.5">
+                  <label className="text-[11px] font-bold text-[#cdd6f4] block">Style visuel</label>
+                  <select
+                    value={subtitleVisualSettings.slamStyle}
+                    onChange={(e) => {
+                      const nextSlam = e.target.value as 'dark_white' | 'gold_slam' | 'neon_cyan';
+                      handleUpdateSubtitleVisualSettings(
+                        {
+                          slamStyle: nextSlam,
+                          transcriptionStyle: mapSlamStyleToTranscription(nextSlam),
+                        },
+                        'Style des sous-titres enregistré.'
+                      );
+                    }}
+                    className="w-full min-h-[36px] px-2.5 py-1.5 rounded-lg bg-[#181825] border border-[#313244] text-xs text-[#cdd6f4] cursor-pointer"
+                  >
+                    <option value="gold_slam">Or Slam / Reels Jaune</option>
+                    <option value="dark_white">Classique / Blanc Pro</option>
+                    <option value="neon_cyan">Néon Cyan / Ocre</option>
+                  </select>
+                </div>
+
+                <div className="p-3 rounded-xl bg-[#11111b] border border-[#313244] space-y-1.5">
+                  <label className="text-[11px] font-bold text-[#cdd6f4] block">Taille du texte</label>
+                  <select
+                    value={subtitleVisualSettings.size}
+                    onChange={(e) =>
+                      handleUpdateSubtitleVisualSettings(
+                        { size: e.target.value as 'sm' | 'md' | 'lg' },
+                        'Taille des sous-titres enregistrée.'
+                      )
+                    }
+                    className="w-full min-h-[36px] px-2.5 py-1.5 rounded-lg bg-[#181825] border border-[#313244] text-xs text-[#cdd6f4] cursor-pointer"
+                  >
+                    <option value="sm">Petite / Compacte</option>
+                    <option value="md">Moyenne / Standard</option>
+                    <option value="lg">Grande / Cinéma</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Transition Multi-Images & Calage Synchro */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="p-3 rounded-xl bg-[#11111b] border border-[#313244] space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold text-[#f59e0b]">Transition entre images</span>
+                    <label className="flex items-center gap-1.5 text-[10px] text-[#a6adc8] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={subtitleVisualSettings.autoFitSlidesToAudio}
+                        onChange={(e) =>
+                          handleUpdateSubtitleVisualSettings({ autoFitSlidesToAudio: e.target.checked })
+                        }
+                        className="accent-[#f59e0b]"
+                      />
+                      <span>Auto sur durée audio</span>
+                    </label>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {([
+                      { id: 'fade', label: 'Fondu doux' },
+                      { id: 'zoom', label: 'Zoom Cinéma' },
+                      { id: 'slide', label: 'Glissement' },
+                      { id: 'none', label: 'Coupe directe' },
+                    ] as const).map((tr) => (
+                      <button
+                        key={tr.id}
+                        type="button"
+                        onClick={() =>
+                          handleUpdateSubtitleVisualSettings({ transitionStyle: tr.id as SlideTransitionStyle })
+                        }
+                        className={`py-1.5 px-2 rounded-lg text-[10px] font-bold border cursor-pointer transition-colors ${
+                          subtitleVisualSettings.transitionStyle === tr.id
+                            ? 'bg-[#f59e0b] text-[#11111b] border-[#f59e0b]'
+                            : 'bg-[#181825] text-[#a6adc8] border-[#313244] hover:text-[#cdd6f4]'
+                        }`}
+                      >
+                        {tr.label}
+                      </button>
+                    ))}
+                  </div>
+                  {!subtitleVisualSettings.autoFitSlidesToAudio && (
+                    <div className="flex items-center justify-between text-[10px] text-[#a6adc8] pt-1">
+                      <span>Durée fixe par image :</span>
+                      <div className="flex items-center gap-1">
+                        {[2, 3, 4, 6, 8].map((sec) => (
+                          <button
+                            key={sec}
+                            type="button"
+                            onClick={() => handleUpdateSubtitleVisualSettings({ slideDurationSec: sec })}
+                            className={`px-2 py-0.5 rounded font-mono cursor-pointer border ${
+                              Math.abs(subtitleVisualSettings.slideDurationSec - sec) < 0.2
+                                ? 'bg-[#89b4fa] text-[#11111b] border-[#89b4fa] font-bold'
+                                : 'bg-[#181825] text-[#cdd6f4] border-[#313244]'
+                            }`}
+                          >
+                            {sec}s
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="p-3 rounded-xl bg-[#11111b] border border-[#313244] space-y-2 flex flex-col justify-between">
+                  <div>
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-bold text-[#89b4fa]">Calage Synchro Légende / Voix Off</span>
+                      <span className="font-mono font-bold text-[#f59e0b]">
+                        {subtitleVisualSettings.syncOffsetSec > 0
+                          ? `+${subtitleVisualSettings.syncOffsetSec.toFixed(2)}s`
+                          : `${subtitleVisualSettings.syncOffsetSec.toFixed(2)}s`}
+                      </span>
+                    </div>
+                    <p className="text-[10px] text-[#a6adc8] mt-1">
+                      Corrige finement une légende légèrement en avance (+) ou en retard (-) par rapport à la voix off.
+                    </p>
+                  </div>
+                  <div className="space-y-1.5">
+                    <input
+                      type="range"
+                      min={-2.5}
+                      max={2.5}
+                      step={0.05}
+                      value={subtitleVisualSettings.syncOffsetSec}
+                      onChange={(e) =>
+                        handleUpdateSubtitleVisualSettings({ syncOffsetSec: parseFloat(e.target.value) })
+                      }
+                      className="w-full accent-[#89b4fa]"
+                    />
+                    <div className="flex items-center justify-between gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleUpdateSubtitleVisualSettings({
+                            syncOffsetSec: subtitleVisualSettings.syncOffsetSec - 0.2,
+                          })
+                        }
+                        className="flex-1 py-1 rounded bg-[#181825] border border-[#313244] text-[10px] font-semibold text-[#cdd6f4] hover:border-[#89b4fa] cursor-pointer"
+                      >
+                        -0.2s
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleUpdateSubtitleVisualSettings({ syncOffsetSec: 0 }, 'Synchro remise à 0.00s.')}
+                        className="flex-1 py-1 rounded bg-[#181825] border border-[#313244] text-[10px] font-semibold text-[#a6adc8] hover:text-white cursor-pointer"
+                      >
+                        Réinitialiser (0s)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleUpdateSubtitleVisualSettings({
+                            syncOffsetSec: subtitleVisualSettings.syncOffsetSec + 0.2,
+                          })
+                        }
+                        className="flex-1 py-1 rounded bg-[#181825] border border-[#313244] text-[10px] font-semibold text-[#cdd6f4] hover:border-[#89b4fa] cursor-pointer"
+                      >
+                        +0.2s
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Sauvegarde Automatique & Continuité de Session */}
+            <div className="p-4 bg-[#181825] rounded-xl border border-[#a6e3a1]/35 space-y-3">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 rounded-lg bg-[#a6e3a1]/15 text-[#a6e3a1]">
+                    <ShieldCheck className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-xs font-bold text-[#cdd6f4]">
+                      Sauvegarde Automatique en Direct & Continuité de Travail
+                    </h3>
+                    <p className="text-[11px] text-[#a6adc8] mt-0.5">
+                      Vos projets Slam & Poésie, textes, enregistrements et visuels sont sauvegardés en temps réel en mémoire locale (IndexedDB).
+                    </p>
+                  </div>
+                </div>
+                <span className="min-h-[28px] px-2.5 py-1 rounded-lg bg-[#a6e3a1]/15 border border-[#a6e3a1]/40 text-[#a6e3a1] text-[10px] font-bold flex items-center gap-1 shrink-0">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#a6e3a1] animate-pulse" />
+                  <span>En temps réel</span>
+                </span>
+              </div>
+              <p className="text-[11px] text-[#a6adc8] leading-relaxed">
+                Si vous fermez l'application, quittez l'écran ou éteignez votre téléphone, rouvrir VoxArt vous ramène directement sur votre projet en cours avec tous vos textes, voix et visuels préservés.
+              </p>
+            </div>
+
             {/* Application Mobile PWA : Installer, Partager & Ouvrir avec (VoxArt) */}
             <div className="p-4 bg-[#181825] rounded-xl border border-[#89b4fa]/35 space-y-3">
               <div className="flex items-start justify-between gap-3">
@@ -7969,8 +8381,8 @@ ${item.text}`;
         </Suspense>
       </main>
 
-      {/* Toast Notifications */}
-      <div className="fixed top-20 right-4 z-50 flex flex-col gap-2 max-w-sm pointer-events-none">
+      {/* Toast Notifications (positionnées en bas pour ne jamais masquer la barre de navigation) */}
+      <div className="fixed bottom-4 right-4 left-4 sm:left-auto z-[90] flex flex-col gap-2 sm:max-w-sm pointer-events-none">
         {toasts.map(toast => (
           <div
             key={toast.id}

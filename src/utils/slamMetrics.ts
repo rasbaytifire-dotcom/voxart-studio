@@ -342,45 +342,84 @@ function splitLineIntoReadableChunks(line: string, maxChars: number): string[] {
   return chunks;
 }
 
+function estimateLineProsodyPauseChars(rawLine: string): number {
+  let bonus = 0;
+  const tags = rawLine.match(/\[[^\]]+\]/g) || [];
+  for (const tag of tags) {
+    const lower = tag.toLowerCase();
+    if (/^\[(?:respiration|souffle)\]$/i.test(lower)) bonus += 9;
+    else if (/^\[pause/i.test(lower)) bonus += 16;
+    else if (/^\[silence/i.test(lower)) {
+      const m = lower.match(/(\d+(?:[.,]\d+)?)/);
+      const sec = m ? parseFloat(m[1].replace(',', '.')) : 2;
+      bonus += Math.max(12, Math.round(sec * 14));
+    }
+  }
+  const emDashes = (rawLine.match(/—/g) || []).length;
+  bonus += emDashes * 5;
+  return bonus;
+}
+
 export function buildSlamSubtitles(
   rawPoemText: string,
   totalDurationSeconds: number,
-  maxCharsPerCue: number = 44
+  maxCharsPerCue: number = 44,
+  offsetSec: number = 0
 ): SlamSubtitleSegment[] {
-  const cleanText = stripProsodyMarkersForSubtitles(rawPoemText);
-  if (!cleanText) return [];
-
-  const rawLines = cleanText
+  const rawLines = (rawPoemText || '')
+    .replace(/\r\n/g, '\n')
     .split('\n')
     .map((l) => l.trim())
     .filter(Boolean);
 
   if (rawLines.length === 0) return [];
 
-  const cues: string[] = [];
-  for (const line of rawLines) {
-    const subChunks = splitLineIntoReadableChunks(line, maxCharsPerCue);
-    cues.push(...subChunks);
+  const cueEntries: Array<{ text: string; extraPauseWeight: number }> = [];
+  for (const rawLine of rawLines) {
+    const linePauseWeight = estimateLineProsodyPauseChars(rawLine);
+    const cleanedLine = stripProsodyMarkersForSubtitles(rawLine).trim();
+    if (!cleanedLine) {
+      // Ligne purement composée d'une pause/silence : ajoute le temps à la séquence précédente si elle existe
+      if (cueEntries.length > 0) {
+        cueEntries[cueEntries.length - 1].extraPauseWeight += linePauseWeight || 14;
+      }
+      continue;
+    }
+    const subChunks = splitLineIntoReadableChunks(cleanedLine, maxCharsPerCue);
+    subChunks.forEach((chunk, chunkIdx) => {
+      const isLastChunkInLine = chunkIdx === subChunks.length - 1;
+      cueEntries.push({
+        text: chunk,
+        extraPauseWeight: isLastChunkInLine ? 3 + linePauseWeight : 0,
+      });
+    });
   }
-  if (cues.length === 0) return [];
 
-  const safeTotal = Math.max(2, totalDurationSeconds || cues.length * 2.2);
-  const weights = cues.map((c) => {
-    const punctBonus = (c.match(/[,.;:!?—]/g) || []).length * 4;
-    return Math.max(8, c.length + punctBonus);
+  if (cueEntries.length === 0) return [];
+
+  const safeTotal = Math.max(2, totalDurationSeconds || cueEntries.length * 2.2);
+  const weights = cueEntries.map((entry) => {
+    const spokenChars = entry.text.replace(/\s+/g, '').length;
+    const wordCount = entry.text.split(/\s+/).filter(Boolean).length;
+    const punctBonus = (entry.text.match(/[,.;:!?—]/g) || []).length * 4;
+    return Math.max(8, spokenChars + wordCount * 1.15 + punctBonus + entry.extraPauseWeight);
   });
   const totalWeight = weights.reduce((acc, w) => acc + w, 0) || 1;
 
+  const safeOffset = Number.isFinite(offsetSec) ? offsetSec : 0;
   let cursor = 0;
-  return cues.map((cueText, idx) => {
+  return cueEntries.map((entry, idx) => {
     const slice = (weights[idx] / totalWeight) * safeTotal;
-    const start = cursor;
-    const end = idx === cues.length - 1 ? safeTotal : cursor + slice;
-    cursor = end;
+    const rawStart = cursor;
+    const rawEnd = idx === cueEntries.length - 1 ? safeTotal : cursor + slice;
+    cursor = rawEnd;
+
+    const shiftedStart = Math.max(0, Number((rawStart + safeOffset).toFixed(2)));
+    const shiftedEnd = Math.max(shiftedStart + 0.35, Number((rawEnd + safeOffset).toFixed(2)));
     return {
-      start,
-      end,
-      text: cueText,
+      start: shiftedStart,
+      end: shiftedEnd,
+      text: entry.text,
     };
   });
 }

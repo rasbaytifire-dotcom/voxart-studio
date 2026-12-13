@@ -8,9 +8,11 @@ import {
   FileText,
   Image as ImageIcon,
   Layers,
+  Loader2,
   MapPin,
   Plus,
   ShieldCheck,
+  Square,
   Trash2,
   User,
   Volume2,
@@ -19,6 +21,7 @@ import {
 import studioLogo from '../assets/images/voxart_logo_1791875178885.jpg';
 import { APP_VERSION } from './UpdateManager';
 import { AppRouteId } from '../types/navigation';
+import { cleanTextForSpeech } from '../utils/textCleaner';
 import {
   ARTIST_PROFILE,
   ARTISTIC_VISION,
@@ -45,7 +48,8 @@ interface AboutPageProps {
   activeRoute: AboutSubRouteId;
   onNavigate: (route: AppRouteId) => void;
   onBackHome: () => void;
-  onListenWriting: (content: string, title: string) => void;
+  onSynthesizeAudio?: (text: string) => Promise<string | null>;
+  onListenWriting?: (content: string, title: string) => void;
   onNotify?: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
 
@@ -85,10 +89,16 @@ export const AboutPage: React.FC<AboutPageProps> = ({
   activeRoute,
   onNavigate,
   onBackHome,
-  onListenWriting,
+  onSynthesizeAudio,
   onNotify,
 }) => {
   const [liveVersion, setLiveVersion] = useState<string>(APP_VERSION);
+  const [listeningTitle, setListeningTitle] = useState<string | null>(null);
+  const [listeningAudioUrl, setListeningAudioUrl] = useState<string | null>(null);
+  const [listeningMode, setListeningMode] = useState<'idle' | 'loading' | 'audio' | 'speech'>('idle');
+  const inlineAudioRef = useRef<HTMLAudioElement | null>(null);
+  const listeningAudioUrlRef = useRef<string | null>(null);
+  const listeningRequestIdRef = useRef(0);
   const [artworks, setArtworks] = useState<PortfolioArtwork[]>(() => loadLocalArtworks());
   const [customWritings, setCustomWritings] = useState<PortfolioWriting[]>(() =>
     loadLocalCustomWritings()
@@ -141,6 +151,164 @@ export const AboutPage: React.FC<AboutPageProps> = ({
       }
     });
   }, []);
+
+  const stopInlineListening = () => {
+    listeningRequestIdRef.current += 1;
+    if (inlineAudioRef.current) {
+      inlineAudioRef.current.pause();
+      inlineAudioRef.current.currentTime = 0;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window && window.speechSynthesis) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+    }
+    if (listeningAudioUrlRef.current && listeningAudioUrlRef.current.startsWith('blob:')) {
+      URL.revokeObjectURL(listeningAudioUrlRef.current);
+    }
+    listeningAudioUrlRef.current = null;
+    setListeningAudioUrl(null);
+    setListeningTitle(null);
+    setListeningMode('idle');
+  };
+
+  useEffect(() => {
+    return () => {
+      listeningRequestIdRef.current += 1;
+      if (inlineAudioRef.current) {
+        inlineAudioRef.current.pause();
+      }
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window && window.speechSynthesis) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // ignore
+        }
+      }
+      if (listeningAudioUrlRef.current && listeningAudioUrlRef.current.startsWith('blob:')) {
+        URL.revokeObjectURL(listeningAudioUrlRef.current);
+      }
+    };
+  }, []);
+
+  const handleToggleInlineListen = async (rawContent: string, title: string) => {
+    if (listeningMode !== 'idle' && listeningTitle === title) {
+      stopInlineListening();
+      return;
+    }
+
+    stopInlineListening();
+    const requestId = ++listeningRequestIdRef.current;
+    const textToSpeak = cleanTextForSpeech(rawContent);
+    if (!textToSpeak) {
+      onNotify?.('Aucun texte lisible à écouter.', 'info');
+      return;
+    }
+
+    setListeningTitle(title);
+    setListeningMode('loading');
+
+    try {
+      if (onSynthesizeAudio) {
+        const audioUrl = await onSynthesizeAudio(textToSpeak);
+        if (requestId !== listeningRequestIdRef.current) {
+          if (audioUrl && audioUrl.startsWith('blob:')) URL.revokeObjectURL(audioUrl);
+          return;
+        }
+        if (audioUrl) {
+          listeningAudioUrlRef.current = audioUrl;
+          setListeningAudioUrl(audioUrl);
+          setListeningMode('audio');
+          return;
+        }
+      }
+    } catch {
+      // Fallback to browser speechSynthesis below
+    }
+
+    if (requestId !== listeningRequestIdRef.current) return;
+
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window && window.speechSynthesis) {
+      try {
+        window.speechSynthesis.cancel();
+        const utterance = new SpeechSynthesisUtterance(textToSpeak);
+        utterance.lang = 'fr-FR';
+        utterance.rate = 1.0;
+        const voices = window.speechSynthesis.getVoices();
+        const frVoice = voices.find((v) => v.lang.toLowerCase().startsWith('fr'));
+        if (frVoice) utterance.voice = frVoice;
+        utterance.onend = () => {
+          if (requestId === listeningRequestIdRef.current) {
+            setListeningMode('idle');
+            setListeningTitle(null);
+          }
+        };
+        utterance.onerror = () => {
+          if (requestId === listeningRequestIdRef.current) {
+            setListeningMode('idle');
+            setListeningTitle(null);
+          }
+        };
+        setListeningMode('speech');
+        window.speechSynthesis.speak(utterance);
+        return;
+      } catch {
+        // ignore and notify below
+      }
+    }
+
+    stopInlineListening();
+    onNotify?.('Lecture vocale indisponible pour le moment (vérifiez votre connexion).', 'error');
+  };
+
+  const renderInlinePlayer = () => {
+    if (listeningMode === 'idle') return null;
+    return (
+      <div className="bg-[#181825] border border-[#89b4fa]/45 rounded-xl p-3 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            {listeningMode === 'loading' ? (
+              <Loader2 className="w-4 h-4 text-[#89b4fa] animate-spin shrink-0" />
+            ) : (
+              <Volume2 className="w-4 h-4 text-[#89b4fa] shrink-0" />
+            )}
+            <span className="text-xs font-semibold text-[#cdd6f4] truncate">
+              {listeningTitle || 'Lecture audio'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={stopInlineListening}
+            className="px-2.5 py-1 rounded-lg bg-[#313244] hover:bg-[#45475a] text-[#cdd6f4] text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer"
+          >
+            <Square className="w-3 h-3 fill-current" />
+            <span>Arrêter</span>
+          </button>
+        </div>
+
+        {listeningMode === 'loading' && (
+          <p className="text-[11px] text-[#a6adc8]">Préparation de la lecture audio...</p>
+        )}
+
+        {listeningMode === 'audio' && listeningAudioUrl && (
+          <audio
+            ref={inlineAudioRef}
+            src={listeningAudioUrl}
+            controls
+            autoPlay
+            onEnded={stopInlineListening}
+            className="w-full h-9 accent-[#89b4fa]"
+          />
+        )}
+
+        {listeningMode === 'speech' && (
+          <p className="text-[11px] text-[#a6adc8]">Lecture vocale en cours dans cette rubrique.</p>
+        )}
+      </div>
+    );
+  };
 
   const allWritings = useMemo(
     () => [...customWritings, ...DEFAULT_WRITINGS],
@@ -335,6 +503,8 @@ export const AboutPage: React.FC<AboutPageProps> = ({
           <span>À propos</span>
         </button>
 
+        {renderInlinePlayer()}
+
         <div className="bg-[#1e1e2e] border border-[#313244] rounded-2xl p-5 sm:p-6 space-y-4">
           <div>
             <div className="text-xs text-[#89b4fa] font-semibold">
@@ -384,6 +554,8 @@ export const AboutPage: React.FC<AboutPageProps> = ({
           <ArrowLeft className="w-4 h-4 text-[#89b4fa]" />
           <span>À propos</span>
         </button>
+
+        {renderInlinePlayer()}
 
         <div className="bg-[#1e1e2e] border border-[#313244] rounded-2xl p-5 sm:p-6 space-y-4">
           <div className="flex items-center gap-4">
@@ -684,19 +856,30 @@ export const AboutPage: React.FC<AboutPageProps> = ({
                     {selectedArtwork.description && (
                       <button
                         type="button"
-                        onClick={() => {
-                          const textToListen = selectedArtwork.description;
-                          const titleToListen = selectedArtwork.title;
-                          setSelectedArtwork(null);
-                          onListenWriting(textToListen, titleToListen);
-                        }}
+                        onClick={() =>
+                          void handleToggleInlineListen(
+                            selectedArtwork.description,
+                            selectedArtwork.title
+                          )
+                        }
                         className="px-2.5 py-1 rounded-lg bg-[#89b4fa]/15 hover:bg-[#89b4fa]/25 text-[#89b4fa] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                       >
-                        <Volume2 className="w-3 h-3" />
-                        <span>Écouter</span>
+                        {listeningMode !== 'idle' && listeningTitle === selectedArtwork.title ? (
+                          <>
+                            <Square className="w-3 h-3 fill-current" />
+                            <span>Arrêter</span>
+                          </>
+                        ) : (
+                          <>
+                            <Volume2 className="w-3 h-3" />
+                            <span>Écouter</span>
+                          </>
+                        )}
                       </button>
                     )}
                   </div>
+
+                  {listeningTitle === selectedArtwork.title && renderInlinePlayer()}
 
                   {selectedArtwork.description ? (
                     <p className="text-xs sm:text-sm text-[#cdd6f4]/95 leading-relaxed whitespace-pre-line">
@@ -903,13 +1086,26 @@ export const AboutPage: React.FC<AboutPageProps> = ({
 
             <button
               type="button"
-              onClick={() => onListenWriting(selectedWriting.content, selectedWriting.title)}
+              onClick={() =>
+                void handleToggleInlineListen(selectedWriting.content, selectedWriting.title)
+              }
               className="min-h-[44px] px-4 py-2 rounded-xl bg-[#89b4fa] hover:bg-[#b4befe] text-[#11111b] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
             >
-              <Volume2 className="w-4 h-4" />
-              <span>Écouter cet écrit</span>
+              {listeningMode !== 'idle' && listeningTitle === selectedWriting.title ? (
+                <>
+                  <Square className="w-4 h-4 fill-current" />
+                  <span>Arrêter</span>
+                </>
+              ) : (
+                <>
+                  <Volume2 className="w-4 h-4" />
+                  <span>Écouter cet écrit</span>
+                </>
+              )}
             </button>
           </div>
+
+          {renderInlinePlayer()}
 
           <article className="bg-[#1e1e2e] border border-[#313244] rounded-2xl p-5 sm:p-6 space-y-4">
             <div>
@@ -1100,6 +1296,87 @@ export const AboutPage: React.FC<AboutPageProps> = ({
           </p>
         </div>
       </div>
+
+      {/* Description de l'application */}
+      <section
+        aria-label="Description de l'application"
+        className="bg-[#1e1e2e] border border-[#313244] rounded-2xl p-5 space-y-4"
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h2 className="text-sm sm:text-base font-bold text-[#cdd6f4]">
+              À propos de l’application
+            </h2>
+            <p className="text-[11px] text-[#89b4fa] mt-0.5">
+              Studio de création vocale, musicale, poétique et vidéo
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              void handleToggleInlineListen(
+                "VoxArt Studio est une plateforme complète de création vocale, sonore et audiovisuelle conçue au sein de l'Atelier RidiaLArt-Vision. Elle réunit la synthèse vocale multilingue en Français, Anglais et Wolof, la création de voix personnalisées, le studio Slam et Poésie avec export vidéo vertical et sous-titres synchronisés, le doublage et la transcription vidéo, ainsi qu'un atelier de polyrythmies africaines incluant Djembé, Sabar, Kora et Balafon. Vos projets sont organisés par dossiers dans la bibliothèque avec sauvegarde automatique continue et exportation en MP3, WAV, MP4 ou archive ZIP.",
+                'Présentation de VoxArt Studio'
+              )
+            }
+            className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#181825] hover:bg-[#313244] border border-[#313244] hover:border-[#89b4fa]/60 text-[#89b4fa] text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+          >
+            {listeningMode !== 'idle' && listeningTitle === 'Présentation de VoxArt Studio' ? (
+              <>
+                <Square className="w-3.5 h-3.5 fill-current" />
+                <span>Arrêter</span>
+              </>
+            ) : (
+              <>
+                <Volume2 className="w-3.5 h-3.5" />
+                <span>Écouter</span>
+              </>
+            )}
+          </button>
+        </div>
+
+        {renderInlinePlayer()}
+
+        <p className="text-xs sm:text-sm text-[#cdd6f4]/90 leading-relaxed">
+          <strong className="text-[#cdd6f4]">VoxArt Studio</strong> est un atelier de création numérique
+          tout-en-un dédié à la voix, à la musique et au récit visuel. Conçue pour les créateurs,
+          slameurs, narrateurs et réalisateurs, l’application associe synthèse vocale par intelligence
+          artificielle, composition polyrythmique inspirée des instruments traditionnels africains et
+          montage vidéo avec sous-titrage intégré.
+        </p>
+
+        <div className="divide-y divide-[#313244] text-xs">
+          <div className="py-2.5 first:pt-0">
+            <div className="font-semibold text-[#cdd6f4]">Studio Vocal & Voix Personnalisée</div>
+            <p className="text-[#a6adc8] mt-0.5 leading-relaxed">
+              Génération de voix expressives en Français, Anglais et Wolof, création de profils
+              vocaux sur mesure et traitement par lots pour les scripts longs.
+            </p>
+          </div>
+          <div className="py-2.5">
+            <div className="font-semibold text-[#cdd6f4]">Slam, Poésie & Doublage Vidéo</div>
+            <p className="text-[#a6adc8] mt-0.5 leading-relaxed">
+              Enregistrement micro ou voix IA, transcription automatique avec sous-titres SRT
+              synchronisés et export vidéo prêt pour le partage (format 9:16 et MP4).
+            </p>
+          </div>
+          <div className="py-2.5">
+            <div className="font-semibold text-[#cdd6f4]">Atelier Rythmes & Mixage</div>
+            <p className="text-[#a6adc8] mt-0.5 leading-relaxed">
+              Création de boucles percussives (Djembé, Sabar, Kora, Balafon, Riti, Tama), réglage
+              du pitch, du fond sonore en boucle et fusion audio haute qualité.
+            </p>
+          </div>
+          <div className="py-2.5 last:pb-0">
+            <div className="font-semibold text-[#cdd6f4]">Bibliothèque Hiérarchique & Sauvegarde</div>
+            <p className="text-[#a6adc8] mt-0.5 leading-relaxed">
+              Organisation des projets en dossiers et sous-dossiers imbriqués, assistant créatif avec
+              base documentaire, export MP3/WAV/ZIP avec métadonnées ID3 et reprise automatique après
+              incident.
+            </p>
+          </div>
+        </div>
+      </section>
 
       {/* Grille des 4 sous-catégories À propos */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

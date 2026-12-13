@@ -73,6 +73,7 @@ import {
 import {
   adaptAudioDurationToTarget,
   audioBufferToWavBlob,
+  compressAudioForVideoUpload,
   compressWavForUpload,
   exportAudioBlobAsMp3,
   exportAudioBlobAsWav,
@@ -82,16 +83,36 @@ import {
   saveImageToPhoneGallery,
   triggerSafeDownload,
 } from '../utils/audioExport';
+import { compileSlamVideoInBrowser } from '../utils/clientVideoCompiler';
 import { renderStudioMixWithDucking } from '../utils/audioDuckingEngine';
 import { SlamPoetryEditor } from './SlamPoetryEditor';
 import { LiteraryExpertAssistant } from './LiteraryExpertAssistant';
 import { LibraryMediaPickerModal, PickedLibraryMediaItem } from './LibraryMediaPickerModal';
-import { useResolvedMediaUrl } from './ResolvedMedia';
+import { ResolvedImage, useResolvedMediaUrl } from './ResolvedMedia';
+import {
+  getAudioBlob,
+  getMediaBlobByUri,
+  isIdbMediaUri,
+  offloadHeavyMediaDataUrl,
+  resolveMediaSourceUrl,
+  saveAudioBlob,
+  saveMediaBlob,
+} from '../utils/indexedDBStorage';
 import {
   loadSessionRecoverySnapshot,
   saveRecoveryVoiceBlob,
   saveSlamDraftSnapshot,
+  saveSlamProjectDraft,
+  loadSlamProjectDraft,
+  VisualMediaItem,
 } from '../utils/sessionRecovery';
+import {
+  computeActiveSlideState,
+  loadSubtitleAndVisualSettings,
+  saveSubtitleAndVisualSettings,
+  SUBTITLE_VISUAL_SETTINGS_EVENT,
+  type SlideTransitionStyle,
+} from '../utils/subtitleSettings';
 
 interface SlamPoetryStudioProps {
   apiKey: string;
@@ -241,6 +262,46 @@ function wrapCanvasLines(
   return lines;
 }
 
+async function measureAudioBlobDurationSec(blob: Blob): Promise<number> {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (AudioCtx) {
+      const ctx = new AudioCtx();
+      try {
+        const ab = await blob.arrayBuffer();
+        const decoded = await ctx.decodeAudioData(ab.slice(0));
+        if (decoded?.duration && Number.isFinite(decoded.duration) && decoded.duration > 0) {
+          return decoded.duration;
+        }
+      } catch {
+        // fallback to <audio>
+      } finally {
+        ctx.close().catch(() => {});
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return await new Promise<number>((resolve) => {
+    const tempUrl = URL.createObjectURL(blob);
+    const audio = new Audio();
+    let settled = false;
+    const finish = (dur: number) => {
+      if (settled) return;
+      settled = true;
+      URL.revokeObjectURL(tempUrl);
+      resolve(Number.isFinite(dur) && dur > 0 ? dur : 0);
+    };
+    audio.preload = 'metadata';
+    audio.onloadedmetadata = () => finish(audio.duration);
+    audio.onerror = () => finish(0);
+    setTimeout(() => finish(0), 2500);
+    audio.src = tempUrl;
+  });
+}
+
 export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   apiKey,
   customVoices,
@@ -266,6 +327,61 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     return base;
   }, [projectNames, selectedProject]);
 
+  const handleSelectProject = (projName: string) => {
+    if (projName === '__NEW__') {
+      setShowNewProjInput(true);
+      return;
+    }
+    setSelectedProject(projName);
+
+    const projDraft = loadSlamProjectDraft(projName);
+    if (projDraft) {
+      if (projDraft.poemTitle) setPoemTitle(projDraft.poemTitle);
+      if (projDraft.poemText) setPoemText(projDraft.poemText);
+      if (typeof projDraft.cadenceWpm === 'number') setCadenceWpm(projDraft.cadenceWpm);
+      if (typeof projDraft.targetDurationSec === 'number') setTargetDurationSec(projDraft.targetDurationSec);
+      if (projDraft.selectedVoice) setSelectedVoice(projDraft.selectedVoice);
+      if (projDraft.visualMediaList) setVisualMediaList(projDraft.visualMediaList);
+      if (projDraft.bgMusicTitle) setBgMusicTitle(projDraft.bgMusicTitle);
+      if (typeof projDraft.bgMusicVolume === 'number') setBgMusicVolume(projDraft.bgMusicVolume);
+      if (typeof projDraft.voiceVolume === 'number') setVoiceVolume(projDraft.voiceVolume);
+      if (projDraft.subtitleStyle) setSubtitleStyle(projDraft.subtitleStyle);
+      if (projDraft.subtitlePosition) setSubtitlePosition(projDraft.subtitlePosition);
+      if (projDraft.subtitleSize) setSubtitleSize(projDraft.subtitleSize);
+      if (typeof projDraft.syncOffsetSec === 'number') setSyncOffsetSec(projDraft.syncOffsetSec);
+      if (projDraft.transitionStyle) setTransitionStyle(projDraft.transitionStyle);
+      if (typeof projDraft.slideDurationSec === 'number') setSlideDurationSec(projDraft.slideDurationSec);
+      if (typeof projDraft.autoFitSlidesToAudio === 'boolean') setAutoFitSlidesToAudio(projDraft.autoFitSlidesToAudio);
+      if (projDraft.activeVisualType === 'video' && projDraft.activeVisualUrl) {
+        setBgVideoUrl(projDraft.activeVisualUrl);
+        setImageUrl(null);
+      } else if (projDraft.activeVisualType === 'image' && projDraft.activeVisualUrl) {
+        setImageUrl(projDraft.activeVisualUrl);
+        setBgVideoUrl(null);
+      }
+      addToast(`Projet « ${projName} » restauré depuis la sauvegarde automatique !`, 'info');
+    } else {
+      const libData = library?.[projName];
+      if (libData?.texts?.[0]?.content) {
+        setPoemText(libData.texts[0].content);
+        setPoemTitle(libData.texts[0].name.replace(/\s*\(Poème\)|\s*\(Script\)/gi, ''));
+        addToast(`Texte chargé depuis la bibliothèque de « ${projName} ».`, 'info');
+      }
+    }
+
+    // Restaure également la voix off générée pour ce projet depuis IndexedDB si présente
+    const projKey = `slam_voice_blob_${encodeURIComponent(projName.trim())}`;
+    void getAudioBlob(projKey).then(async (blob) => {
+      if (blob && blob.size > 0) {
+        const nextUrl = URL.createObjectURL(blob);
+        setVoiceBlob(blob);
+        setVoiceAudioUrl(nextUrl);
+        const dur = await measureAudioBlobDurationSec(blob);
+        if (dur > 0) setMeasuredVoiceDuration(dur);
+      }
+    });
+  };
+
   const handleConfirmNewProject = () => {
     const trimmed = newProjectInput.trim();
     if (!trimmed) {
@@ -276,7 +392,16 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     setSelectedProject(trimmed);
     setShowNewProjInput(false);
     setNewProjectInput('');
-    addToast(`Projet « ${trimmed} » créé et sélectionné !`, 'success');
+    setPoemTitle(`Slam_${trimmed}`);
+    setPoemText(DEFAULT_POEM_TEXT);
+    setVisualMediaList([]);
+    setImageUrl(null);
+    setBgVideoUrl(null);
+    setBgVideoBlob(null);
+    setBgVideoTitle(null);
+    setVoiceAudioUrl(null);
+    setVoiceBlob(null);
+    addToast(`Nouveau projet « ${trimmed} » créé et prêt !`, 'success');
   };
 
   // Poem Text & Slam Cadence State (hydrated from auto-saved draft if present)
@@ -312,7 +437,9 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   const [voiceAudioUrl, setVoiceAudioUrl] = useState<string | null>(null);
   const [voiceBlob, setVoiceBlob] = useState<Blob | null>(null);
   const [measuredVoiceDuration, setMeasuredVoiceDuration] = useState<number | null>(null);
-  const [voiceVolume, setVoiceVolume] = useState<number>(1.0);
+  const [voiceVolume, setVoiceVolume] = useState<number>(
+    () => initialSlamDraftRef.current?.voiceVolume ?? 1.0
+  );
   const [isAdaptingVoiceDuration, setIsAdaptingVoiceDuration] = useState<boolean>(false);
 
   const selectedVoiceDisplayLabel = useMemo(() => {
@@ -328,9 +455,13 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
 
   // Background Music State
   const [bgMusicUrl, setBgMusicUrl] = useState<string | null>(null);
-  const [bgMusicTitle, setBgMusicTitle] = useState<string | null>(null);
+  const [bgMusicTitle, setBgMusicTitle] = useState<string | null>(
+    () => initialSlamDraftRef.current?.bgMusicTitle || null
+  );
   const [bgMusicDurationSec, setBgMusicDurationSec] = useState<number | null>(null);
-  const [bgMusicVolume, setBgMusicVolume] = useState<number>(0.28);
+  const [bgMusicVolume, setBgMusicVolume] = useState<number>(
+    () => initialSlamDraftRef.current?.bgMusicVolume ?? 0.28
+  );
   const [bgMusicSourceTab, setBgMusicSourceTab] = useState<'studio' | 'upload' | 'library'>('studio');
   const [bgLibScope, setBgLibScope] = useState<'current' | 'all'>('all');
   const [bgLibSubFilter, setBgLibSubFilter] = useState<MediaSubCategory | 'all'>('all');
@@ -342,18 +473,43 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   const [mixedBlob, setMixedBlob] = useState<Blob | null>(null);
   const [isMixingAudio, setIsMixingAudio] = useState<boolean>(false);
 
-  // Illustration / Photo / Background Video State
-  const [imageUrl, setImageUrl] = useState<string | null>(null);
-  const [imageIsPhoto, setImageIsPhoto] = useState<boolean>(false);
+  // Illustration / Photo / Background Video State & Multi-Media Selection
+  const [visualMediaList, setVisualMediaList] = useState<VisualMediaItem[]>(
+    () => initialSlamDraftRef.current?.visualMediaList || []
+  );
+  const [imageUrl, setImageUrl] = useState<string | null>(() => {
+    if (initialSlamDraftRef.current?.activeVisualType === 'image') {
+      return initialSlamDraftRef.current.activeVisualUrl || null;
+    }
+    return null;
+  });
+  const [imageIsPhoto, setImageIsPhoto] = useState<boolean>(true);
   const [imagePrompt, setImagePrompt] = useState<string>(
     () =>
       initialSlamDraftRef.current?.imagePrompt ||
       'Afrofuturistic poetic art, neon colors, cinematic lighting, 8k'
   );
   const [isGeneratingImage, setIsGeneratingImage] = useState<boolean>(false);
-  const [bgVideoUrl, setBgVideoUrl] = useState<string | null>(null);
+  const [bgVideoUrl, setBgVideoUrl] = useState<string | null>(() => {
+    if (initialSlamDraftRef.current?.activeVisualType === 'video') {
+      return initialSlamDraftRef.current.activeVisualUrl || null;
+    }
+    return null;
+  });
   const [bgVideoBlob, setBgVideoBlob] = useState<Blob | null>(null);
-  const [bgVideoTitle, setBgVideoTitle] = useState<string | null>(null);
+  const [bgVideoTitle, setBgVideoTitle] = useState<string | null>(
+    () => (initialSlamDraftRef.current?.activeVisualType === 'video' ? 'Vidéo sauvegardée' : null)
+  );
+  const [lastAutoSaveTime, setLastAutoSaveTime] = useState<string | null>(() => {
+    if (initialSlamDraftRef.current?.updatedAt) {
+      return new Date(initialSlamDraftRef.current.updatedAt).toLocaleTimeString('fr-FR', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      });
+    }
+    return null;
+  });
 
   // Reusable Cross-Project Picker Modal State
   const [pickerConfig, setPickerConfig] = useState<{
@@ -370,11 +526,39 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     initialSubCategory: 'all',
   });
 
-  // Video Format (9:16 Vertical Smartphone by default) & Subtitle Display Settings
+  // Video Format (9:16 Vertical Smartphone by default) & Persisted Subtitle/Visual Display Settings
+  const initialSubSettingsRef = useRef(loadSubtitleAndVisualSettings());
   const [videoFormat, setVideoFormat] = useState<'9:16' | '16:9' | '1:1'>('9:16');
-  const [subtitlePosition, setSubtitlePosition] = useState<'bottom' | 'center' | 'top'>('bottom');
-  const [subtitleStyle, setSubtitleStyle] = useState<'dark_white' | 'gold_slam' | 'neon_cyan'>('dark_white');
-  const [subtitleSize, setSubtitleSize] = useState<'sm' | 'md' | 'lg'>('md');
+  const [subtitlePosition, setSubtitlePosition] = useState<'bottom' | 'center' | 'top'>(
+    () => initialSlamDraftRef.current?.subtitlePosition || initialSubSettingsRef.current.position
+  );
+  const [subtitleStyle, setSubtitleStyle] = useState<'dark_white' | 'gold_slam' | 'neon_cyan'>(
+    () => initialSlamDraftRef.current?.subtitleStyle || initialSubSettingsRef.current.slamStyle
+  );
+  const [subtitleSize, setSubtitleSize] = useState<'sm' | 'md' | 'lg'>(
+    () => initialSlamDraftRef.current?.subtitleSize || initialSubSettingsRef.current.size
+  );
+  const [syncOffsetSec, setSyncOffsetSec] = useState<number>(
+    () =>
+      typeof initialSlamDraftRef.current?.syncOffsetSec === 'number'
+        ? initialSlamDraftRef.current.syncOffsetSec
+        : initialSubSettingsRef.current.syncOffsetSec
+  );
+  const [transitionStyle, setTransitionStyle] = useState<SlideTransitionStyle>(
+    () => initialSlamDraftRef.current?.transitionStyle || initialSubSettingsRef.current.transitionStyle
+  );
+  const [slideDurationSec, setSlideDurationSec] = useState<number>(
+    () =>
+      typeof initialSlamDraftRef.current?.slideDurationSec === 'number'
+        ? initialSlamDraftRef.current.slideDurationSec
+        : initialSubSettingsRef.current.slideDurationSec
+  );
+  const [autoFitSlidesToAudio, setAutoFitSlidesToAudio] = useState<boolean>(
+    () =>
+      typeof initialSlamDraftRef.current?.autoFitSlidesToAudio === 'boolean'
+        ? initialSlamDraftRef.current.autoFitSlidesToAudio
+        : initialSubSettingsRef.current.autoFitSlidesToAudio
+  );
   const [isExportingVideo, setIsExportingVideo] = useState<boolean>(false);
   const [videoExportProgress, setVideoExportProgress] = useState<number>(0);
   const [compiledVideoBlob, setCompiledVideoBlob] = useState<Blob | null>(null);
@@ -394,12 +578,86 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   const textFileInputRef = useRef<HTMLInputElement | null>(null);
   const voiceFileInputRef = useRef<HTMLInputElement | null>(null);
   const bgVideoFileInputRef = useRef<HTMLInputElement | null>(null);
+  const multiMediaFileInputRef = useRef<HTMLInputElement | null>(null);
   const animFrameRef = useRef<number | null>(null);
 
   const resolvedImageUrl = useResolvedMediaUrl(imageUrl);
   const resolvedBgVideoUrl = useResolvedMediaUrl(bgVideoUrl);
   const resolvedVoiceUrl = useResolvedMediaUrl(voiceAudioUrl);
   const resolvedBgMusicUrl = useResolvedMediaUrl(bgMusicUrl);
+
+  // Synchronisation en direct avec les réglages globaux (Réglages & autre studio)
+  useEffect(() => {
+    const handleSettingsChanged = () => {
+      const latest = loadSubtitleAndVisualSettings();
+      setSubtitlePosition(latest.position);
+      setSubtitleStyle(latest.slamStyle);
+      setSubtitleSize(latest.size);
+      setSyncOffsetSec(latest.syncOffsetSec);
+      setTransitionStyle(latest.transitionStyle);
+      setSlideDurationSec(latest.slideDurationSec);
+      setAutoFitSlidesToAudio(latest.autoFitSlidesToAudio);
+    };
+    window.addEventListener(SUBTITLE_VISUAL_SETTINGS_EVENT, handleSettingsChanged);
+    return () => {
+      window.removeEventListener(SUBTITLE_VISUAL_SETTINGS_EVENT, handleSettingsChanged);
+    };
+  }, []);
+
+  const updateSubtitlePosition = (pos: 'bottom' | 'center' | 'top') => {
+    setSubtitlePosition(pos);
+    saveSubtitleAndVisualSettings({ position: pos });
+  };
+  const updateSubtitleStyle = (style: 'dark_white' | 'gold_slam' | 'neon_cyan') => {
+    setSubtitleStyle(style);
+    saveSubtitleAndVisualSettings({ slamStyle: style });
+  };
+  const updateSubtitleSize = (sz: 'sm' | 'md' | 'lg') => {
+    setSubtitleSize(sz);
+    saveSubtitleAndVisualSettings({ size: sz });
+  };
+  const updateSyncOffsetSec = (nextOffset: number) => {
+    const clamped = Math.round(Math.max(-3.0, Math.min(3.0, nextOffset)) * 20) / 20;
+    setSyncOffsetSec(clamped);
+    saveSubtitleAndVisualSettings({ syncOffsetSec: clamped });
+  };
+  const updateTransitionStyle = (nextTrans: SlideTransitionStyle) => {
+    setTransitionStyle(nextTrans);
+    saveSubtitleAndVisualSettings({ transitionStyle: nextTrans });
+  };
+  const updateSlideDurationSec = (nextDur: number) => {
+    setSlideDurationSec(nextDur);
+    saveSubtitleAndVisualSettings({ slideDurationSec: nextDur });
+  };
+  const updateAutoFitSlidesToAudio = (nextAuto: boolean) => {
+    setAutoFitSlidesToAudio(nextAuto);
+    saveSubtitleAndVisualSettings({ autoFitSlidesToAudio: nextAuto });
+  };
+
+  // Liste résolue des images pour le diaporama multi-images (en commençant par l'image sélectionnée)
+  const [resolvedSlideshowUrls, setResolvedSlideshowUrls] = useState<string[]>([]);
+  const rawImageItems = useMemo(
+    () => visualMediaList.filter((item) => item.type === 'image'),
+    [visualMediaList]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    const resolveAll = async () => {
+      const urls = await Promise.all(rawImageItems.map((it) => resolveMediaSourceUrl(it.url)));
+      const cleanList = urls.filter((u): u is string => Boolean(u));
+      if (resolvedImageUrl) {
+        const deduped = [resolvedImageUrl, ...cleanList.filter((u) => u !== resolvedImageUrl)];
+        if (!cancelled) setResolvedSlideshowUrls(deduped);
+      } else {
+        if (!cancelled) setResolvedSlideshowUrls(cleanList);
+      }
+    };
+    void resolveAll();
+    return () => {
+      cancelled = true;
+    };
+  }, [rawImageItems, resolvedImageUrl]);
 
   const effectiveDuration = measuredVoiceDuration || Math.max(4, estimatedMetrics.estimatedSeconds);
 
@@ -464,10 +722,12 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     };
   }, [voiceAudioUrl, bgMusicUrl, bgVideoUrl, mixedAudioUrl, compiledVideoUrl]);
 
-  // Continuous auto-save of Slam Poetry draft so work is never lost on crash or reload
+  // Continuous auto-save of Slam Poetry draft & project draft so work is never lost on crash or reload
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      saveSlamDraftSnapshot({
+      const activeUrl = bgVideoUrl || imageUrl;
+      const activeType = bgVideoUrl ? ('video' as const) : imageUrl ? ('image' as const) : null;
+      const draftPayload = {
         poemTitle,
         poemText,
         cadenceWpm,
@@ -475,17 +735,180 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
         selectedVoice,
         selectedProject,
         imagePrompt,
-      });
+        bgMusicTitle,
+        bgMusicVolume,
+        voiceVolume,
+        subtitleStyle,
+        subtitlePosition,
+        subtitleSize,
+        syncOffsetSec,
+        transitionStyle,
+        slideDurationSec,
+        autoFitSlidesToAudio,
+        voiceSourceTab,
+        activeVisualUrl: activeUrl,
+        activeVisualType: activeType,
+        visualMediaList,
+      };
+
+      saveSlamDraftSnapshot(draftPayload);
+      if (selectedProject && selectedProject !== '__NEW__') {
+        saveSlamProjectDraft(selectedProject, draftPayload);
+      }
+
+      setLastAutoSaveTime(
+        new Date().toLocaleTimeString('fr-FR', {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        })
+      );
     }, 500);
     return () => window.clearTimeout(timer);
-  }, [poemTitle, poemText, cadenceWpm, targetDurationSec, selectedVoice, selectedProject, imagePrompt]);
+  }, [
+    poemTitle,
+    poemText,
+    cadenceWpm,
+    targetDurationSec,
+    selectedVoice,
+    selectedProject,
+    imagePrompt,
+    bgMusicTitle,
+    bgMusicVolume,
+    voiceVolume,
+    subtitleStyle,
+    subtitlePosition,
+    subtitleSize,
+    syncOffsetSec,
+    transitionStyle,
+    slideDurationSec,
+    autoFitSlidesToAudio,
+    voiceSourceTab,
+    bgVideoUrl,
+    imageUrl,
+    visualMediaList,
+  ]);
 
-  // Back up generated Slam voice blob into IndexedDB for recovery
+  // Sauvegarde d'urgence immédiate avant fermeture / changement d'onglet ou mise en veille téléphone
+  const latestSlamPayloadRef = useRef<Parameters<typeof saveSlamDraftSnapshot>[0] | null>(null);
+  useEffect(() => {
+    const activeUrl = bgVideoUrl || imageUrl;
+    const activeType = bgVideoUrl ? ('video' as const) : imageUrl ? ('image' as const) : null;
+    latestSlamPayloadRef.current = {
+      poemTitle,
+      poemText,
+      cadenceWpm,
+      targetDurationSec,
+      selectedVoice,
+      selectedProject,
+      imagePrompt,
+      bgMusicTitle,
+      bgMusicVolume,
+      voiceVolume,
+      subtitleStyle,
+      subtitlePosition,
+      subtitleSize,
+      syncOffsetSec,
+      transitionStyle,
+      slideDurationSec,
+      autoFitSlidesToAudio,
+      voiceSourceTab,
+      activeVisualUrl: activeUrl,
+      activeVisualType: activeType,
+      visualMediaList,
+    };
+  }, [
+    poemTitle,
+    poemText,
+    cadenceWpm,
+    targetDurationSec,
+    selectedVoice,
+    selectedProject,
+    imagePrompt,
+    bgMusicTitle,
+    bgMusicVolume,
+    voiceVolume,
+    subtitleStyle,
+    subtitlePosition,
+    subtitleSize,
+    syncOffsetSec,
+    transitionStyle,
+    slideDurationSec,
+    autoFitSlidesToAudio,
+    voiceSourceTab,
+    bgVideoUrl,
+    imageUrl,
+    visualMediaList,
+  ]);
+
+  useEffect(() => {
+    const flushSlamNow = () => {
+      const payload = latestSlamPayloadRef.current;
+      if (!payload) return;
+      saveSlamDraftSnapshot(payload);
+      if (payload.selectedProject && payload.selectedProject !== '__NEW__') {
+        saveSlamProjectDraft(payload.selectedProject, payload);
+      }
+    };
+    const onVis = () => {
+      if (document.visibilityState === 'hidden') flushSlamNow();
+    };
+    window.addEventListener('beforeunload', flushSlamNow);
+    window.addEventListener('pagehide', flushSlamNow);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      flushSlamNow();
+      window.removeEventListener('beforeunload', flushSlamNow);
+      window.removeEventListener('pagehide', flushSlamNow);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, []);
+
+  // Restauration au démarrage de la voix générée et de la vidéo de fond depuis IndexedDB
+  useEffect(() => {
+    let active = true;
+    const projName = selectedProject && selectedProject !== '__NEW__' ? selectedProject.trim() : 'Projet_Slam';
+    const projVoiceKey = `slam_voice_blob_${encodeURIComponent(projName)}`;
+
+    void getAudioBlob(projVoiceKey).then(async (blob) => {
+      if (!active) return;
+      if (blob && blob.size > 0 && !voiceAudioUrl) {
+        const url = URL.createObjectURL(blob);
+        setVoiceBlob(blob);
+        setVoiceAudioUrl(url);
+        const dur = await measureAudioBlobDurationSec(blob);
+        if (active && dur > 0) {
+          setMeasuredVoiceDuration(dur);
+        }
+      }
+    });
+
+    if (bgVideoUrl && !bgVideoBlob && isIdbMediaUri(bgVideoUrl)) {
+      void getMediaBlobByUri(bgVideoUrl).then((blob) => {
+        if (active && blob && blob.size > 0) {
+          setBgVideoBlob(blob);
+        }
+      });
+    }
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Back up generated Slam voice blob into IndexedDB for recovery (global + par projet)
   useEffect(() => {
     if (voiceBlob && voiceBlob.size > 0) {
       void saveRecoveryVoiceBlob(voiceBlob);
+      const projName = selectedProject && selectedProject !== '__NEW__' ? selectedProject.trim() : 'Projet_Slam';
+      const projVoiceKey = `slam_voice_blob_${encodeURIComponent(projName)}`;
+      void saveAudioBlob(projVoiceKey, voiceBlob, {
+        mimeType: voiceBlob.type || 'audio/wav',
+        size: voiceBlob.size,
+        savedAt: Date.now(),
+      });
     }
-  }, [voiceBlob]);
+  }, [voiceBlob, selectedProject]);
 
   // Clean up object URLs on unmount
   useEffect(() => {
@@ -522,12 +945,12 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     };
   }, [resolvedBgMusicUrl]);
 
-  // Auto-generate smartphone-friendly SRT segments stripped of raw prosody tags
+  // Auto-generate smartphone-friendly SRT segments stripped of raw prosody tags, synchronized with pauses & offset
   useEffect(() => {
     const maxChars = videoFormat === '9:16' ? 38 : videoFormat === '1:1' ? 46 : 58;
-    const generated = buildSlamSubtitles(poemText, effectiveDuration, maxChars);
+    const generated = buildSlamSubtitles(poemText, effectiveDuration, maxChars, syncOffsetSec);
     setSegments(generated);
-  }, [poemText, effectiveDuration, videoFormat]);
+  }, [poemText, effectiveDuration, videoFormat, syncOffsetSec]);
 
   // Invalidate previous mix when voice or backing track changes
   const clearPreviousMix = () => {
@@ -1123,12 +1546,23 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       const w = videoFormat === '9:16' ? 720 : videoFormat === '1:1' ? 1080 : 1280;
       const h = videoFormat === '9:16' ? 1280 : videoFormat === '1:1' ? 1080 : 720;
       const dataUrl = generatePoeticArtworkDataUrl(poemTitle, imagePrompt, w, h);
+      const persistedUri = await offloadHeavyMediaDataUrl(dataUrl, `slam_gen_${Date.now()}`);
       if (bgVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(bgVideoUrl);
       setBgVideoUrl(null);
       setBgVideoBlob(null);
       setBgVideoTitle(null);
-      setImageUrl(dataUrl);
+      setImageUrl(persistedUri);
       setImageIsPhoto(false);
+
+      const newItem: VisualMediaItem = {
+        id: `gen_${Date.now()}`,
+        type: 'image',
+        name: `Illustration IA (${videoFormat})`,
+        url: persistedUri,
+        isPhoto: false,
+        date: Date.now(),
+      };
+      setVisualMediaList((prev) => [newItem, ...prev.filter((it) => it.url !== persistedUri)]);
       addToast(`Illustration artistique générée (${videoFormat}) !`, 'success');
     } catch {
       addToast('Erreur lors de la génération de l’illustration.', 'error');
@@ -1137,44 +1571,256 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     }
   };
 
-  const handleUploadIllustration = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (!file.type.startsWith('image/')) {
-      addToast('Veuillez sélectionner une image (.jpg, .png, .webp).', 'error');
-      e.target.value = '';
+  const handleUploadIllustration = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    const validImages = files.filter((f) => f.type.startsWith('image/'));
+    if (validImages.length === 0) {
+      addToast('Veuillez sélectionner au moins une image valide (.jpg, .png, .webp).', 'error');
       return;
     }
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      if (typeof ev.target?.result === 'string') {
-        if (bgVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(bgVideoUrl);
+
+    const pName = selectedProject && selectedProject !== '__NEW__' ? selectedProject.trim() : 'Projet_Slam';
+    const newItems: VisualMediaItem[] = [];
+
+    for (let i = 0; i < validImages.length; i++) {
+      const file = validImages[i];
+      try {
+        const cleanName = file.name.replace(/\.[^/.]+$/, '');
+        const idbUri = await saveMediaBlob(`slam_img_${Date.now()}_${i}`, file);
+
+        const item: VisualMediaItem = {
+          id: `img_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+          type: 'image',
+          name: cleanName,
+          url: idbUri,
+          isPhoto: true,
+          date: Date.now(),
+        };
+        newItems.push(item);
+
+        try {
+          onSaveAssetToProject(pName, 'images', cleanName, idbUri, 'illustration');
+        } catch {
+          // ignore
+        }
+      } catch (err) {
+        console.warn('Image read error:', err);
+      }
+    }
+
+    if (newItems.length > 0) {
+      setVisualMediaList((prev) => [...newItems, ...prev]);
+      if (bgVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(bgVideoUrl);
+      setBgVideoUrl(null);
+      setBgVideoBlob(null);
+      setBgVideoTitle(null);
+      setImageUrl(newItems[0].url);
+      setImageIsPhoto(true);
+
+      if (newItems.length === 1) {
+        addToast(`Photo « ${newItems[0].name} » importée et sauvegardée !`, 'success');
+      } else {
+        addToast(`${newItems.length} photos importées dans votre sélection visuelle !`, 'success');
+      }
+    }
+  };
+
+  const handleUploadBgVideo = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    const validVideos = files.filter(
+      (f) => f.type.startsWith('video/') || /\.(mp4|webm|mov|mkv)$/i.test(f.name)
+    );
+    if (validVideos.length === 0) {
+      addToast('Veuillez sélectionner au moins une vidéo valide (.mp4, .webm, .mov).', 'error');
+      return;
+    }
+
+    const pName = selectedProject && selectedProject !== '__NEW__' ? selectedProject.trim() : 'Projet_Slam';
+    const newItems: VisualMediaItem[] = [];
+
+    for (let i = 0; i < validVideos.length; i++) {
+      const file = validVideos[i];
+      const cleanName = file.name.replace(/\.[^/.]+$/, '');
+      const idbUri = await saveMediaBlob(`slam_vid_${Date.now()}_${i}`, file);
+      const item: VisualMediaItem = {
+        id: `vid_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+        type: 'video',
+        name: cleanName,
+        url: idbUri,
+        date: Date.now(),
+      };
+      newItems.push(item);
+
+      try {
+        onSaveAssetToProject(pName, 'videos', cleanName, idbUri, 'video');
+      } catch {
+        // ignore
+      }
+    }
+
+    if (newItems.length > 0) {
+      setVisualMediaList((prev) => [...newItems, ...prev]);
+      const first = newItems[0];
+      const firstFile = validVideos[0];
+      if (bgVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(bgVideoUrl);
+      setBgVideoUrl(first.url);
+      setBgVideoBlob(firstFile);
+      setBgVideoTitle(first.name);
+      setImageUrl(null);
+
+      if (newItems.length === 1) {
+        addToast(`Vidéo « ${first.name} » chargée en arrière-plan !`, 'success');
+      } else {
+        addToast(`${newItems.length} vidéos ajoutées à votre sélection !`, 'success');
+      }
+    }
+  };
+
+  const handleUploadMultipleMedia = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    const pName = selectedProject && selectedProject !== '__NEW__' ? selectedProject.trim() : 'Projet_Slam';
+    const newItems: VisualMediaItem[] = [];
+    let imageCount = 0;
+    let videoCount = 0;
+    let firstVideoFile: File | null = null;
+
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      const isImg = file.type.startsWith('image/');
+      const isVid = file.type.startsWith('video/') || /\.(mp4|webm|mov|mkv)$/i.test(file.name);
+      if (!isImg && !isVid) continue;
+
+      const cleanName = file.name.replace(/\.[^/.]+$/, '');
+      if (isImg) {
+        imageCount++;
+        try {
+          const idbUri = await saveMediaBlob(`slam_img_${Date.now()}_${i}`, file);
+          const item: VisualMediaItem = {
+            id: `img_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+            type: 'image',
+            name: cleanName,
+            url: idbUri,
+            isPhoto: true,
+            date: Date.now(),
+          };
+          newItems.push(item);
+          try {
+            onSaveAssetToProject(pName, 'images', cleanName, idbUri, 'illustration');
+          } catch {
+            // ignore
+          }
+        } catch {
+          // ignore single file error
+        }
+      } else if (isVid) {
+        videoCount++;
+        if (!firstVideoFile) firstVideoFile = file;
+        try {
+          const idbUri = await saveMediaBlob(`slam_vid_${Date.now()}_${i}`, file);
+          const item: VisualMediaItem = {
+            id: `vid_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+            type: 'video',
+            name: cleanName,
+            url: idbUri,
+            date: Date.now(),
+          };
+          newItems.push(item);
+          try {
+            onSaveAssetToProject(pName, 'videos', cleanName, idbUri, 'video');
+          } catch {
+            // ignore
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    if (newItems.length === 0) {
+      addToast('Aucune image ou vidéo valide reconnue.', 'error');
+      return;
+    }
+
+    setVisualMediaList((prev) => [...newItems, ...prev]);
+
+    // Activate the first imported item
+    const first = newItems[0];
+    if (first.type === 'image') {
+      if (bgVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(bgVideoUrl);
+      setBgVideoUrl(null);
+      setBgVideoBlob(null);
+      setBgVideoTitle(null);
+      setImageUrl(first.url);
+      setImageIsPhoto(true);
+    } else {
+      if (bgVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(bgVideoUrl);
+      setBgVideoUrl(first.url);
+      setBgVideoBlob(firstVideoFile);
+      setBgVideoTitle(first.name);
+      setImageUrl(null);
+    }
+
+    const parts: string[] = [];
+    if (imageCount > 0) parts.push(`${imageCount} photo(s)`);
+    if (videoCount > 0) parts.push(`${videoCount} vidéo(s)`);
+    addToast(`${parts.join(' et ')} importée(s) et sauvegardée(s) !`, 'success');
+  };
+
+  const handleSelectVisualMedia = (item: VisualMediaItem) => {
+    if (item.type === 'video') {
+      if (bgVideoUrl?.startsWith('blob:') && bgVideoUrl !== item.url) {
+        URL.revokeObjectURL(bgVideoUrl);
+      }
+      setBgVideoUrl(item.url);
+      setBgVideoTitle(item.name);
+      setImageUrl(null);
+      if (isIdbMediaUri(item.url)) {
+        void getMediaBlobByUri(item.url).then((blob) => {
+          if (blob) setBgVideoBlob(blob);
+        });
+      }
+      addToast(`Vidéo « ${item.name} » activée en fond de slam !`, 'info');
+    } else {
+      if (bgVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(bgVideoUrl);
+      setBgVideoUrl(null);
+      setBgVideoBlob(null);
+      setBgVideoTitle(null);
+      setImageUrl(item.url);
+      setImageIsPhoto(Boolean(item.isPhoto));
+      addToast(`Image « ${item.name} » sélectionnée pour la vidéo !`, 'info');
+    }
+  };
+
+  const handleRemoveVisualMedia = (id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const target = visualMediaList.find((it) => it.id === id);
+    const remaining = visualMediaList.filter((it) => it.id !== id);
+    setVisualMediaList(remaining);
+
+    if (target) {
+      if (target.type === 'video' && bgVideoUrl === target.url) {
         setBgVideoUrl(null);
         setBgVideoBlob(null);
         setBgVideoTitle(null);
-        setImageUrl(ev.target.result);
-        setImageIsPhoto(true);
-        addToast('Photo chargée pour la vidéo slam !', 'success');
+        if (remaining.length > 0) {
+          handleSelectVisualMedia(remaining[0]);
+        }
+      } else if (target.type === 'image' && imageUrl === target.url) {
+        setImageUrl(null);
+        if (remaining.length > 0) {
+          handleSelectVisualMedia(remaining[0]);
+        }
       }
-    };
-    reader.readAsDataURL(file);
-    e.target.value = '';
-  };
-
-  const handleUploadBgVideo = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    if (!file.type.startsWith('video/') && !/\.(mp4|webm|mov)$/i.test(file.name)) {
-      addToast('Veuillez sélectionner une vidéo (.mp4, .webm, .mov).', 'error');
-      return;
     }
-    const objUrl = URL.createObjectURL(file);
-    if (bgVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(bgVideoUrl);
-    setBgVideoUrl(objUrl);
-    setBgVideoBlob(file);
-    setBgVideoTitle(file.name.replace(/\.[^/.]+$/, ''));
-    addToast(`Vidéo « ${file.name} » chargée en arrière-plan !`, 'success');
   };
 
   const handleSaveCurrentImageToGallery = async () => {
@@ -1249,16 +1895,39 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       const ctx = canvas.getContext('2d');
       if (!ctx) throw new Error('Canvas 2D indisponible.');
 
-      let bgImg: HTMLImageElement | null = null;
-      if (resolvedImageUrl && !bgVideoBlob) {
-        bgImg = await new Promise<HTMLImageElement | null>((resolve) => {
-          const img = new Image();
-          img.crossOrigin = 'anonymous';
-          img.onload = () => resolve(img);
-          img.onerror = () => resolve(null);
-          img.src = resolvedImageUrl;
+      let activeBgVideoBlob = bgVideoBlob;
+      if (!activeBgVideoBlob && bgVideoUrl && isIdbMediaUri(bgVideoUrl)) {
+        activeBgVideoBlob = await getMediaBlobByUri(bgVideoUrl);
+      }
+
+      // Load all selected slideshow images when no background video is active
+      const slideUrlsToLoad =
+        !activeBgVideoBlob && resolvedSlideshowUrls.length > 0
+          ? resolvedSlideshowUrls
+          : !activeBgVideoBlob && resolvedImageUrl
+          ? [resolvedImageUrl]
+          : [];
+
+      const loadedSlideImages: HTMLImageElement[] = [];
+      if (slideUrlsToLoad.length > 0) {
+        const loaded = await Promise.all(
+          slideUrlsToLoad.map(
+            (src) =>
+              new Promise<HTMLImageElement | null>((resolve) => {
+                const img = new Image();
+                img.crossOrigin = 'anonymous';
+                img.onload = () => resolve(img);
+                img.onerror = () => resolve(null);
+                img.src = src;
+              })
+          )
+        );
+        loaded.forEach((img) => {
+          if (img) loadedSlideImages.push(img);
         });
       }
+
+      const bgImg: HTMLImageElement | null = loadedSlideImages[0] || null;
 
       // Draw crisp base backdrop + subtle dark overlay + title watermark
       if (bgImg) {
@@ -1299,62 +1968,129 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
         text: wrapCanvasLines(ctx, seg.text, maxTextWidth).join('\n') || seg.text,
       }));
 
-      const backdropBlob = bgVideoBlob
+      const backdropBlob = activeBgVideoBlob
         ? null
         : await new Promise<Blob | null>((resolve) =>
             canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.92)
           );
       setVideoExportProgress(38);
 
-      const uploadAudioBlob = await compressWavForUpload(audioBlobForVideo, 22050);
+      const baseSlug = `${sanitizeFileSlug(poemTitle)}_${videoFormat.replace(':', 'x')}`;
+      let finalFileName = `${baseSlug}.mp4`;
+      let videoBlob: Blob | null = null;
+      let directUrl: string | null = null;
 
-      const formData = new FormData();
-      const audioExt = uploadAudioBlob.type.includes('mp3') || uploadAudioBlob.type.includes('mpeg') ? 'mp3' : 'wav';
-      formData.append('audio', uploadAudioBlob, `slam-audio.${audioExt}`);
-      if (bgVideoBlob) {
-        const vidExt = bgVideoBlob.type.includes('webm') ? 'webm' : 'mp4';
-        formData.append('video', bgVideoBlob, `slam-bg.${vidExt}`);
-      } else if (backdropBlob) {
-        formData.append('image', backdropBlob, 'slam-backdrop.jpg');
+      // Si diaporama multi-images (>= 2 images) ou animation zoom activée sans vidéo de fond, on passe directement par le compilateur multi-frames local
+      const useClientSlideshowCompiler =
+        !activeBgVideoBlob &&
+        (loadedSlideImages.length >= 2 || (loadedSlideImages.length === 1 && transitionStyle === 'zoom'));
+
+      // Skip server upload if user attached a huge >24 MB background video or when compiling a multi-image transition slideshow
+      const skipServerUpload =
+        useClientSlideshowCompiler ||
+        Boolean(activeBgVideoBlob && activeBgVideoBlob.size > 24 * 1024 * 1024);
+
+      if (!skipServerUpload) {
+        const uploadAudioBlob = await compressAudioForVideoUpload(audioBlobForVideo);
+
+        const formData = new FormData();
+        const audioExt =
+          uploadAudioBlob.type.includes('mp3') || uploadAudioBlob.type.includes('mpeg')
+            ? 'mp3'
+            : uploadAudioBlob.type.includes('mp4') || uploadAudioBlob.type.includes('m4a')
+            ? 'm4a'
+            : 'wav';
+        formData.append('audio', uploadAudioBlob, `slam-audio.${audioExt}`);
+        if (activeBgVideoBlob) {
+          const vidExt = activeBgVideoBlob.type.includes('webm') ? 'webm' : 'mp4';
+          formData.append('video', activeBgVideoBlob, `slam-bg.${vidExt}`);
+        } else if (backdropBlob) {
+          formData.append('image', backdropBlob, 'slam-backdrop.jpg');
+        }
+        formData.append('outputFilename', finalFileName);
+        formData.append('width', String(width));
+        formData.append('height', String(height));
+        formData.append('durationSec', String(totalDur));
+        formData.append('subtitleStyle', subtitleStyle);
+        formData.append('subtitlePosition', subtitlePosition);
+        formData.append('subtitleFontPx', String(fontPx));
+        formData.append('segmentsJson', JSON.stringify(wrappedSegments));
+
+        progressTimer = window.setInterval(() => {
+          setVideoExportProgress((prev) => (prev < 88 ? prev + 3 : prev));
+        }, 350);
+
+        const abortController = new AbortController();
+        const timeoutMs = activeBgVideoBlob ? 70_000 : 45_000;
+        const timeoutId = window.setTimeout(() => abortController.abort(), timeoutMs);
+
+        try {
+          const response = await authFetch('/api/compile-slam-video', {
+            method: 'POST',
+            body: formData,
+            signal: abortController.signal,
+          });
+
+          if (response.ok) {
+            directUrl = response.headers.get('X-Download-Url');
+            const mp4Buffer = await response.arrayBuffer();
+            if (mp4Buffer.byteLength > 512) {
+              videoBlob = new Blob([mp4Buffer], { type: 'video/mp4' });
+              setVideoExportProgress(96);
+            }
+          } else {
+            const errJson = await safeJsonResponse<any>(response, 'du compilateur vidéo').catch(() => null);
+            console.warn('Server video compile fallback triggered:', response.status, errJson?.code || errJson?.error);
+          }
+        } catch (serverErr) {
+          console.warn('Server video compile failed/timed out, switching to local compiler:', serverErr);
+        } finally {
+          window.clearTimeout(timeoutId);
+          if (progressTimer !== null) {
+            clearInterval(progressTimer);
+            progressTimer = null;
+          }
+        }
       }
-      const fileName = `${sanitizeFileSlug(poemTitle)}_${videoFormat.replace(':', 'x')}.mp4`;
-      formData.append('outputFilename', fileName);
-      formData.append('width', String(width));
-      formData.append('height', String(height));
-      formData.append('durationSec', String(totalDur));
-      formData.append('subtitleStyle', subtitleStyle);
-      formData.append('subtitlePosition', subtitlePosition);
-      formData.append('subtitleFontPx', String(fontPx));
-      formData.append('segmentsJson', JSON.stringify(wrappedSegments));
 
-      progressTimer = window.setInterval(() => {
-        setVideoExportProgress((prev) => (prev < 92 ? prev + 3 : prev));
-      }, 350);
-
-      const response = await authFetch('/api/compile-slam-video', {
-        method: 'POST',
-        body: formData,
-      });
-
-      if (!response.ok) {
-        const errJson = await safeJsonResponse<any>(response, 'du compilateur vidéo').catch((e) => ({ error: e?.message }));
-        throw new Error(errJson.error || 'Échec de la compilation MP4 côté serveur.');
+      // Compilateur navigateur H.264+AAC (WebCodecs / MediaRecorder) avec transitions multi-images et sous-titres
+      if (!videoBlob) {
+        const localResult = await compileSlamVideoInBrowser({
+          audioBlob: audioBlobForVideo,
+          backdropCanvas: canvas,
+          slides: loadedSlideImages,
+          transitionStyle,
+          slideDurationSec,
+          autoFitSlidesToAudio,
+          bgVideoBlob: activeBgVideoBlob,
+          width,
+          height,
+          durationSec: totalDur,
+          subtitleStyle,
+          subtitlePosition,
+          subtitleFontPx: fontPx,
+          segments: wrappedSegments,
+          title: poemTitle,
+          onProgress: (pct) => setVideoExportProgress(pct),
+        });
+        videoBlob = localResult.blob;
+        finalFileName = `${baseSlug}.${localResult.extension}`;
+        directUrl = null;
       }
 
-      const directUrl = response.headers.get('X-Download-Url');
-      const mp4Buffer = await response.arrayBuffer();
-      const videoBlob = new Blob([mp4Buffer], { type: 'video/mp4' });
       if (compiledVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(compiledVideoUrl);
       const nextUrl = URL.createObjectURL(videoBlob);
       setCompiledVideoBlob(videoBlob);
       setCompiledVideoUrl(nextUrl);
 
-      await presentReadyDownload(videoBlob, fileName, directUrl);
+      setVideoExportProgress(98);
+      await presentReadyDownload(videoBlob, finalFileName, directUrl);
       setVideoExportProgress(100);
-      addToast(`Vidéo MP4 (${videoFormat}) prête à enregistrer sur votre appareil !`, 'success');
+      addToast(`Vidéo (${videoFormat}) prête à enregistrer sur votre appareil !`, 'success');
     } catch (err: any) {
       console.error('Video compile error:', err);
-      addToast(err?.message || 'Erreur lors de la compilation vidéo MP4.', 'error');
+      setVideoExportProgress(0);
+      addToast(err?.message || 'Erreur lors de la compilation vidéo.', 'error');
     } finally {
       if (progressTimer !== null) clearInterval(progressTimer);
       setIsExportingVideo(false);
@@ -1377,7 +2113,10 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       setIsPlaying(false);
       if (voiceAudioRef.current) voiceAudioRef.current.pause();
       if (musicAudioRef.current) musicAudioRef.current.pause();
-      if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+      if (animFrameRef.current) {
+        cancelAnimationFrame(animFrameRef.current);
+        animFrameRef.current = null;
+      }
     } else {
       setIsPlaying(true);
       if (voiceAudioRef.current) {
@@ -1391,19 +2130,32 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
         musicAudioRef.current.play().catch(() => {});
       }
 
-      const startTime = performance.now() - currentTime * 1000;
+      if (animFrameRef.current) {
+        cancelAnimationFrame(animFrameRef.current);
+      }
+      let startTime = performance.now() - currentTime * 1000;
+      let lastReportedTime = currentTime;
       const updateTime = () => {
-        const audioPos =
-          voiceAudioRef.current && !voiceAudioRef.current.paused
-            ? voiceAudioRef.current.currentTime
-            : (performance.now() - startTime) / 1000;
-        if (audioPos >= effectiveDuration) {
+        const vEl = voiceAudioRef.current;
+        let audioPos: number;
+        if (vEl && !vEl.paused && !vEl.ended && vEl.readyState >= 2) {
+          audioPos = vEl.currentTime;
+          startTime = performance.now() - audioPos * 1000;
+        } else {
+          audioPos = (performance.now() - startTime) / 1000;
+        }
+        const stopLimit = vEl && vEl.duration && Number.isFinite(vEl.duration) ? vEl.duration : effectiveDuration;
+        if (audioPos >= stopLimit) {
           setIsPlaying(false);
           setCurrentTime(0);
           if (musicAudioRef.current) musicAudioRef.current.pause();
+          animFrameRef.current = null;
           return;
         }
-        setCurrentTime(audioPos);
+        if (Math.abs(audioPos - lastReportedTime) >= 0.04) {
+          lastReportedTime = audioPos;
+          setCurrentTime(audioPos);
+        }
         animFrameRef.current = requestAnimationFrame(updateTime);
       };
       animFrameRef.current = requestAnimationFrame(updateTime);
@@ -1584,14 +2336,7 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
             ) : (
               <select
                 value={selectedProject}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  if (val === '__NEW__') {
-                    setShowNewProjInput(true);
-                  } else {
-                    setSelectedProject(val);
-                  }
-                }}
+                onChange={(e) => handleSelectProject(e.target.value)}
                 className="w-full p-2.5 rounded-xl bg-[#313244] border border-[#45475a] text-xs text-[#cdd6f4] cursor-pointer"
               >
                 {availableProjects.map((p) => (
@@ -1600,6 +2345,31 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                 <option value="__NEW__">+ Créer un nouveau projet...</option>
               </select>
             )}
+
+            <div className="flex items-center justify-between text-[11px] pt-0.5">
+              <span className="text-[#a6e3a1] font-medium flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#a6e3a1] animate-pulse shrink-0" />
+                <span>Auto-sauvegarde active {lastAutoSaveTime ? `(${lastAutoSaveTime})` : ''}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setPoemText(DEFAULT_POEM_TEXT);
+                  setPoemTitle(`Slam_${Date.now().toString().slice(-4)}`);
+                  setVisualMediaList([]);
+                  setImageUrl(null);
+                  setBgVideoUrl(null);
+                  setBgVideoBlob(null);
+                  setBgVideoTitle(null);
+                  setVoiceAudioUrl(null);
+                  setVoiceBlob(null);
+                  addToast('Nouveau brouillon vierge prêt !', 'info');
+                }}
+                className="text-[10px] text-[#a6adc8] hover:text-[#f38ba8] underline cursor-pointer"
+              >
+                Nouveau brouillon
+              </button>
+            </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
               <div className="space-y-1">
@@ -2262,17 +3032,26 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
           </div>
 
           {/* Illustration, Photo or Video Background + Gallery Save */}
-          <div className="p-4 bg-[#181825] rounded-xl border border-[#313244] space-y-2.5">
+          <div className="p-4 bg-[#181825] rounded-xl border border-[#313244] space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label className="text-xs font-semibold text-[#f59e0b] flex items-center gap-1.5">
                 <ImageIcon className="w-3.5 h-3.5" />
                 <span>Visuel Vidéo (Photo, Illustration ou Vidéo)</span>
               </label>
-              <div className="flex items-center gap-2 flex-wrap">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <input
+                  ref={multiMediaFileInputRef}
+                  type="file"
+                  accept="image/*,video/*"
+                  multiple
+                  className="hidden"
+                  onChange={handleUploadMultipleMedia}
+                />
                 <input
                   ref={imageFileInputRef}
                   type="file"
                   accept="image/*"
+                  multiple
                   className="hidden"
                   onChange={handleUploadIllustration}
                 />
@@ -2280,24 +3059,34 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                   ref={bgVideoFileInputRef}
                   type="file"
                   accept="video/mp4,video/webm,video/quicktime,video/*"
+                  multiple
                   className="hidden"
                   onChange={handleUploadBgVideo}
                 />
                 <button
                   type="button"
-                  onClick={() => imageFileInputRef.current?.click()}
-                  className="text-[11px] font-semibold text-[#89b4fa] hover:underline flex items-center gap-1 cursor-pointer"
+                  onClick={() => multiMediaFileInputRef.current?.click()}
+                  className="px-2.5 py-1 rounded-lg bg-[#f59e0b]/20 hover:bg-[#f59e0b]/30 text-[#f59e0b] border border-[#f59e0b]/40 text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                  title="Sélectionnez plusieurs photos ou vidéos à la fois depuis votre téléphone"
                 >
                   <Upload className="w-3 h-3" />
-                  <span>Photo</span>
+                  <span>Importer Médias (Sélection multiple)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => imageFileInputRef.current?.click()}
+                  className="text-[11px] font-semibold text-[#89b4fa] hover:underline flex items-center gap-1 cursor-pointer px-1"
+                >
+                  <ImageIcon className="w-3 h-3" />
+                  <span>Photos</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => bgVideoFileInputRef.current?.click()}
-                  className="text-[11px] font-semibold text-[#f38ba8] hover:underline flex items-center gap-1 cursor-pointer"
+                  className="text-[11px] font-semibold text-[#f38ba8] hover:underline flex items-center gap-1 cursor-pointer px-1"
                 >
                   <Film className="w-3 h-3" />
-                  <span>Vidéo</span>
+                  <span>Vidéos</span>
                 </button>
                 <button
                   type="button"
@@ -2310,7 +3099,7 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                       initialSubCategory: 'all',
                     })
                   }
-                  className="text-[11px] font-semibold text-[#fbbf24] hover:underline flex items-center gap-1 cursor-pointer"
+                  className="text-[11px] font-semibold text-[#fbbf24] hover:underline flex items-center gap-1 cursor-pointer px-1"
                 >
                   <FolderOpen className="w-3 h-3" />
                   <span>Bibliothèque</span>
@@ -2318,9 +3107,149 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
               </div>
             </div>
 
+            {/* Ruban horizontal des visuels importés & générés */}
+            {visualMediaList.length > 0 && (
+              <div className="space-y-1.5 pt-1">
+                <div className="flex items-center justify-between text-[11px] text-[#a6adc8]">
+                  <span className="font-semibold flex items-center gap-1">
+                    <Film className="w-3 h-3 text-[#f59e0b]" />
+                    <span>Vos Visuels ({visualMediaList.length}) · Touchez pour choisir</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => multiMediaFileInputRef.current?.click()}
+                    className="text-[10px] text-[#f59e0b] hover:underline font-bold"
+                  >
+                    + Ajouter d'autres
+                  </button>
+                </div>
+                <div className="flex items-center gap-2 overflow-x-auto pb-1.5 pt-0.5 no-scrollbar">
+                  {visualMediaList.map((item) => {
+                    const isSelected = item.type === 'video' ? bgVideoUrl === item.url : imageUrl === item.url;
+                    return (
+                      <div
+                        key={item.id}
+                        onClick={() => handleSelectVisualMedia(item)}
+                        className={`group relative shrink-0 w-20 h-20 sm:w-24 sm:h-24 rounded-xl overflow-hidden border-2 cursor-pointer transition-all duration-150 ${
+                          isSelected
+                            ? 'border-[#f59e0b] ring-2 ring-[#f59e0b]/50 shadow-lg scale-102'
+                            : 'border-[#313244] hover:border-[#89b4fa]/60 opacity-80 hover:opacity-100'
+                        }`}
+                        title={item.name}
+                      >
+                        {item.type === 'video' ? (
+                          <div className="w-full h-full bg-[#11111b] flex flex-col items-center justify-center p-1 text-center">
+                            <Film className={`w-5 h-5 mb-1 ${isSelected ? 'text-[#f59e0b]' : 'text-[#f38ba8]'}`} />
+                            <span className="text-[9px] font-bold text-[#cdd6f4] truncate w-full px-1">{item.name}</span>
+                            <span className="text-[8px] text-[#a6adc8] uppercase">Vidéo</span>
+                          </div>
+                        ) : (
+                          <ResolvedImage
+                            src={item.url}
+                            alt={item.name}
+                            className="w-full h-full object-cover"
+                            loading="lazy"
+                          />
+                        )}
+
+                        {/* Badge type */}
+                        <span className="absolute top-1 left-1 px-1 py-0.2 rounded text-[8px] font-extrabold uppercase bg-black/75 text-white backdrop-blur-xs">
+                          {item.type === 'video' ? 'Vidéo' : item.isPhoto ? 'Photo' : 'Illu'}
+                        </span>
+
+                        {/* Indicateur de sélection */}
+                        {isSelected && (
+                          <span className="absolute top-1 right-1 w-4 h-4 rounded-full bg-[#f59e0b] text-[#11111b] flex items-center justify-center text-[10px] font-black shadow">
+                            ✓
+                          </span>
+                        )}
+
+                        {/* Bouton pour retirer */}
+                        <button
+                          type="button"
+                          onClick={(e) => handleRemoveVisualMedia(item.id, e)}
+                          title="Retirer de la sélection"
+                          className="absolute bottom-1 right-1 w-5 h-5 rounded-full bg-black/85 hover:bg-red-600 text-white flex items-center justify-center text-[10px] opacity-90 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity cursor-pointer"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Options de Transition Multi-Images */}
+            {rawImageItems.length > 0 && (
+              <div className="p-2.5 rounded-xl bg-[#11111b] border border-[#313244] space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <span className="font-bold text-[#f59e0b] flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>
+                      Transition entre images ({rawImageItems.length > 1 ? `${rawImageItems.length} photos en diaporama` : '1 image'})
+                    </span>
+                  </span>
+                  <label className="flex items-center gap-1.5 text-[10px] text-[#a6adc8] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={autoFitSlidesToAudio}
+                      onChange={(e) => updateAutoFitSlidesToAudio(e.target.checked)}
+                      className="accent-[#f59e0b]"
+                    />
+                    <span>Caler sur la durée vocale</span>
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                  {([
+                    { id: 'fade', label: 'Fondu doux' },
+                    { id: 'zoom', label: 'Zoom Cinéma' },
+                    { id: 'slide', label: 'Glissement' },
+                    { id: 'none', label: 'Coupe directe' },
+                  ] as const).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => updateTransitionStyle(opt.id)}
+                      className={`py-1.5 px-2 rounded-lg text-[10px] font-bold border cursor-pointer transition-colors ${
+                        transitionStyle === opt.id
+                          ? 'bg-[#f59e0b] text-[#11111b] border-[#f59e0b]'
+                          : 'bg-[#181825] text-[#a6adc8] border-[#313244] hover:text-[#cdd6f4]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                {!autoFitSlidesToAudio && rawImageItems.length > 1 && (
+                  <div className="flex items-center justify-between gap-2 text-[10px] text-[#a6adc8] pt-0.5">
+                    <span>Durée par image :</span>
+                    <div className="flex items-center gap-1.5">
+                      {[2, 3, 4, 6, 8].map((sec) => (
+                        <button
+                          key={sec}
+                          type="button"
+                          onClick={() => updateSlideDurationSec(sec)}
+                          className={`px-2 py-0.5 rounded font-mono text-[10px] cursor-pointer border ${
+                            Math.abs(slideDurationSec - sec) < 0.2
+                              ? 'bg-[#89b4fa] text-[#11111b] border-[#89b4fa] font-bold'
+                              : 'bg-[#181825] text-[#cdd6f4] border-[#313244]'
+                          }`}
+                        >
+                          {sec}s
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             {bgVideoTitle && (
               <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#11111b] border border-[#f38ba8]/40 text-[11px] text-[#f38ba8]">
-                <span className="truncate">🎬 Vidéo de fond : {bgVideoTitle}</span>
+                <span className="truncate">🎬 Vidéo active en fond : {bgVideoTitle}</span>
                 <button
                   type="button"
                   onClick={() => {
@@ -2435,9 +3364,56 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                 playsInline
                 className="absolute inset-0 w-full h-full object-cover opacity-70"
               />
-            ) : resolvedImageUrl ? (
-              <img src={resolvedImageUrl} alt="Art Illustration" className="absolute inset-0 w-full h-full object-cover opacity-65" />
-            ) : (
+            ) : resolvedSlideshowUrls.length > 0 ? (() => {
+              const slideState = computeActiveSlideState(
+                resolvedSlideshowUrls.length,
+                currentTime,
+                effectiveDuration,
+                transitionStyle,
+                slideDurationSec,
+                autoFitSlidesToAudio
+              );
+              const currSrc = resolvedSlideshowUrls[slideState.currentIndex] || resolvedSlideshowUrls[0];
+              const nextSrc = resolvedSlideshowUrls[slideState.nextIndex] || currSrc;
+              const isMulti = resolvedSlideshowUrls.length > 1;
+              const tp = isMulti ? slideState.transitionProgress : 0;
+
+              const currStyle: React.CSSProperties =
+                transitionStyle === 'slide' && tp > 0
+                  ? { transform: `translateX(-${tp * 100}%) scale(1.03)` }
+                  : transitionStyle === 'zoom'
+                  ? { transform: `scale(${1 + slideState.slideProgress * 0.09})`, opacity: tp > 0 ? 1 : 0.72 }
+                  : { opacity: 0.72 };
+
+              const nextStyle: React.CSSProperties =
+                transitionStyle === 'slide'
+                  ? { transform: `translateX(${(1 - tp) * 100}%) scale(1.03)`, opacity: 0.72 }
+                  : transitionStyle === 'zoom'
+                  ? { transform: `scale(${1.09 - tp * 0.05})`, opacity: tp * 0.72 }
+                  : { opacity: tp * 0.72 };
+
+              return (
+                <>
+                  <img
+                    key={`curr-${currSrc}`}
+                    src={currSrc}
+                    alt="Visuel Slam"
+                    style={currStyle}
+                    className="absolute inset-0 w-full h-full object-cover opacity-70 transition-none"
+                  />
+                  {isMulti && tp > 0 && transitionStyle !== 'none' && (
+                    <img
+                      key={`next-${nextSrc}`}
+                      src={nextSrc}
+                      alt="Visuel Suivant"
+                      style={nextStyle}
+                      className="absolute inset-0 w-full h-full object-cover transition-none"
+                    />
+                  )}
+                  <div className="absolute inset-0 bg-[#0a0a12]/30 pointer-events-none" />
+                </>
+              );
+            })() : (
               <div className="absolute inset-0 bg-gradient-to-br from-[#1e1b4b] via-[#181825] to-[#09090b] opacity-95" />
             )}
 
@@ -2523,6 +3499,12 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
               <audio
                 ref={voiceAudioRef}
                 src={resolvedVoiceUrl}
+                onLoadedMetadata={(e) => {
+                  const d = e.currentTarget.duration;
+                  if (d && Number.isFinite(d) && d > 0) {
+                    setMeasuredVoiceDuration(d);
+                  }
+                }}
                 onEnded={() => {
                   setIsPlaying(false);
                   if (musicAudioRef.current) musicAudioRef.current.pause();
@@ -2661,16 +3643,17 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    const fileName = `${sanitizeFileSlug(poemTitle)}_${videoFormat.replace(':', 'x')}.mp4`;
+                    const ext = compiledVideoBlob?.type?.includes('webm') ? 'webm' : 'mp4';
+                    const fileName = `${sanitizeFileSlug(poemTitle)}_${videoFormat.replace(':', 'x')}.${ext}`;
                     if (compiledVideoBlob) {
                       void presentReadyDownload(compiledVideoBlob, fileName);
                     } else if (compiledVideoUrl) {
-                      void presentReadyDownload(new Blob([], { type: 'video/mp4' }), fileName, compiledVideoUrl);
+                      void presentReadyDownload(new Blob([], { type: `video/${ext}` }), fileName, compiledVideoUrl);
                     }
                   }}
                   className="text-[#f59e0b] font-semibold hover:underline cursor-pointer"
                 >
-                  Re-télécharger le MP4
+                  Re-télécharger la vidéo
                 </button>
               )}
             </p>
@@ -2694,11 +3677,11 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
               </button>
             </div>
 
-            {/* Subtitle Visual Customization */}
+            {/* Subtitle Visual Customization (Persisted & Synced with Réglages) */}
             <div className="flex flex-wrap gap-2">
               <select
                 value={subtitlePosition}
-                onChange={(e) => setSubtitlePosition(e.target.value as 'bottom' | 'center' | 'top')}
+                onChange={(e) => updateSubtitlePosition(e.target.value as 'bottom' | 'center' | 'top')}
                 aria-label="Position des sous-titres"
                 className="flex-1 min-w-[130px] p-1.5 rounded-lg bg-[#11111b] border border-[#313244] text-[11px] text-[#cdd6f4]"
               >
@@ -2709,7 +3692,7 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
 
               <select
                 value={subtitleStyle}
-                onChange={(e) => setSubtitleStyle(e.target.value as 'dark_white' | 'gold_slam' | 'neon_cyan')}
+                onChange={(e) => updateSubtitleStyle(e.target.value as 'dark_white' | 'gold_slam' | 'neon_cyan')}
                 aria-label="Style des sous-titres"
                 className="flex-1 min-w-[130px] p-1.5 rounded-lg bg-[#11111b] border border-[#313244] text-[11px] text-[#cdd6f4]"
               >
@@ -2720,7 +3703,7 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
 
               <select
                 value={subtitleSize}
-                onChange={(e) => setSubtitleSize(e.target.value as 'sm' | 'md' | 'lg')}
+                onChange={(e) => updateSubtitleSize(e.target.value as 'sm' | 'md' | 'lg')}
                 aria-label="Taille des sous-titres"
                 className="flex-1 min-w-[120px] p-1.5 rounded-lg bg-[#11111b] border border-[#313244] text-[11px] text-[#cdd6f4]"
               >
@@ -2728,6 +3711,39 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                 <option value="md">Taille : Moyenne</option>
                 <option value="lg">Taille : Grande</option>
               </select>
+            </div>
+
+            {/* Calibration Synchro Légende / Voix Off */}
+            <div className="p-2.5 rounded-lg bg-[#11111b] border border-[#313244] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span className="text-[#a6adc8] font-semibold">
+                Calage Synchro Voix / Légende :
+                <span className="ml-1.5 font-mono text-[#f59e0b]">
+                  {syncOffsetSec > 0 ? `+${syncOffsetSec.toFixed(2)}s` : `${syncOffsetSec.toFixed(2)}s`}
+                </span>
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => updateSyncOffsetSec(syncOffsetSec - 0.2)}
+                  className="px-2 py-0.5 rounded bg-[#181825] border border-[#313244] text-[#cdd6f4] hover:border-[#f59e0b] cursor-pointer"
+                >
+                  -0.2s
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateSyncOffsetSec(0)}
+                  className="px-2 py-0.5 rounded bg-[#181825] border border-[#313244] text-[#a6adc8] hover:text-white cursor-pointer"
+                >
+                  0s
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateSyncOffsetSec(syncOffsetSec + 0.2)}
+                  className="px-2 py-0.5 rounded bg-[#181825] border border-[#313244] text-[#cdd6f4] hover:border-[#f59e0b] cursor-pointer"
+                >
+                  +0.2s
+                </button>
+              </div>
             </div>
 
             <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
