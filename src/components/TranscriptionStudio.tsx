@@ -4,7 +4,7 @@ import {
   Play, Pause, Music, Video, FileText, Check, Copy, Edit2,
   Subtitles, Eye, ArrowRight, Sparkles, Volume2, Clock, Film,
   Sliders, CheckCircle2, Wand2, Square, ArrowLeft, Plus, Save, Folder,
-  AlertCircle, Image as ImageIcon, Smartphone, Monitor, Square as SquareIcon
+  AlertCircle, Image as ImageIcon, Smartphone, Monitor, Square as SquareIcon, Layers
 } from 'lucide-react';
 import JSZip from 'jszip';
 import { authFetch, apiAuthStore, safeJsonResponse } from '../services/apiAuth';
@@ -35,12 +35,23 @@ import {
 import {
   computeActiveSlideState,
   fontPxToSizeOption,
+  getAnimationLabel,
+  getEffectLabel,
+  getTransitionLabel,
   loadSubtitleAndVisualSettings,
   saveSubtitleAndVisualSettings,
   sizeOptionToFontPx,
   SUBTITLE_VISUAL_SETTINGS_EVENT,
+  type SlideAnimationStyle,
+  type SlideEffectStyle,
   type SlideTransitionStyle,
 } from '../utils/subtitleSettings';
+import {
+  SlideshowStageView,
+  VisualTransitionStudioModal,
+  type VisualSlidePreviewItem,
+} from './VisualTransitionStudioModal';
+import { InlineVisualStudioDrawer } from './InlineVisualStudioDrawer';
 
 export interface ProjectStudioLaunchContext {
   projectName: string;
@@ -444,6 +455,19 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   const [transitionStyle, setTransitionStyle] = useState<SlideTransitionStyle>(
     () => initialSubVisRef.current.transitionStyle
   );
+  const [animationStyle, setAnimationStyle] = useState<SlideAnimationStyle>(
+    () => initialSubVisRef.current.animationStyle
+  );
+  const [effectStyle, setEffectStyle] = useState<SlideEffectStyle>(
+    () => initialSubVisRef.current.effectStyle
+  );
+  const [perPairTransitions, setPerPairTransitions] = useState<Record<number, SlideTransitionStyle>>(
+    () => initialSubVisRef.current.perPairTransitions || {}
+  );
+  const [transitionStudioModal, setTransitionStudioModal] = useState<{
+    isOpen: boolean;
+    pairIndex: number;
+  }>({ isOpen: false, pairIndex: 0 });
   const [slideDurationSec, setSlideDurationSec] = useState<number>(
     () => initialSubVisRef.current.slideDurationSec
   );
@@ -526,6 +550,9 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       setSubtitlePosition(latest.position);
       setSubtitleFontSize(sizeOptionToFontPx(latest.size));
       setTransitionStyle(latest.transitionStyle);
+      setAnimationStyle(latest.animationStyle);
+      setEffectStyle(latest.effectStyle);
+      setPerPairTransitions(latest.perPairTransitions || {});
       setSlideDurationSec(latest.slideDurationSec);
       setAutoFitSlidesToAudio(latest.autoFitSlidesToAudio);
 
@@ -584,6 +611,26 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   const updateTransitionStyle = (nextTrans: SlideTransitionStyle) => {
     setTransitionStyle(nextTrans);
     saveSubtitleAndVisualSettings({ transitionStyle: nextTrans });
+  };
+  const updateAnimationStyle = (nextAnim: SlideAnimationStyle) => {
+    setAnimationStyle(nextAnim);
+    saveSubtitleAndVisualSettings({ animationStyle: nextAnim });
+  };
+  const updateEffectStyle = (nextEff: SlideEffectStyle) => {
+    setEffectStyle(nextEff);
+    saveSubtitleAndVisualSettings({ effectStyle: nextEff });
+  };
+  const updatePairTransition = (pairIdx: number, style: SlideTransitionStyle | null) => {
+    setPerPairTransitions((prev) => {
+      const next = { ...prev };
+      if (style === null) {
+        delete next[pairIdx];
+      } else {
+        next[pairIdx] = style;
+      }
+      saveSubtitleAndVisualSettings({ perPairTransitions: next });
+      return next;
+    });
   };
   const updateSlideDurationSec = (nextDur: number) => {
     setSlideDurationSec(nextDur);
@@ -1195,6 +1242,18 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       setExportedVideoUrl(null);
       setExportedVideoBlob(null);
     }
+  };
+
+  const handleMoveGalleryVisual = (index: number, direction: -1 | 1, ev: React.MouseEvent) => {
+    ev.stopPropagation();
+    setVisualGallery((prev) => {
+      const targetIdx = index + direction;
+      if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(index, 1);
+      next.splice(targetIdx, 0, moved);
+      return next;
+    });
   };
 
   const handleUploadCoverImage = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -2297,15 +2356,13 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       const ctx = canvas.getContext('2d');
       if (!ctx) throw new Error('Canvas 2D indisponible.');
 
-      // Charger toutes les images de la galerie pour le diaporama multi-images avec transitions
+      // Charger toutes les images de la galerie dans l'ordre exact organisé par l'utilisateur
       const galleryImageUrls = visualGallery
         .filter((item) => item.type === 'image')
         .map((item) => item.url);
       const slideUrlsToLoad =
         galleryImageUrls.length > 0
-          ? coverImageUrl
-            ? [coverImageUrl, ...galleryImageUrls.filter((u) => u !== coverImageUrl)]
-            : galleryImageUrls
+          ? galleryImageUrls
           : [activeImgSrc];
 
       const loadedSlides: HTMLImageElement[] = [];
@@ -2369,7 +2426,9 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       let downloadName = `${baseSlug}.mp4`;
 
       const useClientSlideshow =
-        loadedSlides.length >= 2 || (loadedSlides.length === 1 && transitionStyle === 'zoom');
+        loadedSlides.length >= 2 ||
+        (loadedSlides.length === 1 &&
+          (transitionStyle === 'zoom' || animationStyle !== 'none' || effectStyle !== 'none'));
 
       let blob: Blob | null = null;
       let serverDownloadUrl: string | null = null;
@@ -2419,12 +2478,15 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       }
 
       if (!blob) {
-        setExportProgressMsg('Encodage vidéo MP4 avec transitions & sous-titres...');
+        setExportProgressMsg('Encodage vidéo MP4 avec transitions, animations & effets...');
         const localRes = await compileSlamVideoInBrowser({
           audioBlob: mixedWavBlob,
           backdropCanvas: canvas,
           slides: loadedSlides,
           transitionStyle,
+          animationStyle,
+          effectStyle,
+          perPairTransitions,
           slideDurationSec,
           autoFitSlidesToAudio,
           width,
@@ -2956,73 +3018,154 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
             </button>
           </div>
 
-          {visualGallery.length > 0 && (
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-[10px] text-[#a6adc8]">
-                <span className="font-semibold">
-                  Galerie visuelle ({visualGallery.length} sélectionné{visualGallery.length > 1 ? 's' : ''})
-                </span>
-                <span>Touchez un média pour l'activer</span>
-              </div>
-              <div className="flex items-center gap-2 overflow-x-auto pb-1">
-                {visualGallery.map((item) => {
-                  const isActive =
-                    item.type === 'image' ? coverImageUrl === item.url : fileUrl === item.url;
-                  return (
-                    <div
-                      key={item.id}
-                      onClick={() => handleSelectGalleryVisual(item)}
-                      className={`relative group shrink-0 w-16 h-16 rounded-xl overflow-hidden border-2 cursor-pointer transition-all bg-[#11111b] ${
-                        isActive
-                          ? 'border-[#fbbf24] ring-2 ring-[#fbbf24]/30 scale-[1.03]'
-                          : 'border-[#313244] hover:border-[#89b4fa]/60'
-                      }`}
-                      title={item.name}
-                    >
-                      {item.type === 'image' ? (
-                        <img
-                          src={item.url}
-                          alt={item.name}
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        <div className="w-full h-full flex flex-col items-center justify-center bg-[#1e1b4b]/60 text-[#89b4fa] p-1">
-                          <Film className="w-4 h-4 mb-0.5" />
-                          <span className="text-[8px] font-bold truncate max-w-full">
-                            {item.name}
-                          </span>
+          {visualGallery.length > 0 && (() => {
+            const galleryImageItems = visualGallery.filter((g) => g.type === 'image');
+            const totalAudioForSlots = Math.max(
+              duration || 0,
+              voiceoverDuration > 0 ? voiceDelaySeconds + voiceoverDuration : 0,
+              segments[segments.length - 1]?.end || 0,
+              5
+            );
+            const perSlotSec =
+              galleryImageItems.length > 0 && autoFitSlidesToAudio && totalAudioForSlots > 0
+                ? Math.max(1.4, totalAudioForSlots / galleryImageItems.length)
+                : slideDurationSec;
+
+            return (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-[10px] text-[#a6adc8]">
+                  <span className="font-semibold">
+                    Ordre pour la voix off ({visualGallery.length} visuel{visualGallery.length > 1 ? 's' : ''}) · Déplacez ◀ / ▶
+                  </span>
+                  <span>Touchez une transition pour l&apos;éditer en direct</span>
+                </div>
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-1.5 pt-0.5">
+                  {visualGallery.map((item, idx) => {
+                    const isActive =
+                      item.type === 'image' ? coverImageUrl === item.url : fileUrl === item.url;
+                    const imgOrderIdx =
+                      item.type === 'image' ? galleryImageItems.findIndex((g) => g.id === item.id) : -1;
+                    const nextItem = visualGallery[idx + 1];
+                    const showTransitionConnector =
+                      item.type === 'image' && nextItem && nextItem.type === 'image' && imgOrderIdx >= 0;
+                    const pairStyle =
+                      imgOrderIdx >= 0 && perPairTransitions[imgOrderIdx]
+                        ? perPairTransitions[imgOrderIdx]
+                        : transitionStyle;
+                    const slotStart = imgOrderIdx >= 0 ? Math.round(imgOrderIdx * perSlotSec) : 0;
+                    const slotEnd = imgOrderIdx >= 0 ? Math.round((imgOrderIdx + 1) * perSlotSec) : 0;
+
+                    return (
+                      <React.Fragment key={item.id}>
+                        <div className="shrink-0 flex flex-col items-center gap-1">
+                          <div
+                            onClick={() => handleSelectGalleryVisual(item)}
+                            className={`relative group w-20 h-20 rounded-xl overflow-hidden border-2 cursor-pointer transition-all bg-[#11111b] ${
+                              isActive
+                                ? 'border-[#fbbf24] ring-2 ring-[#fbbf24]/30'
+                                : 'border-[#313244] hover:border-[#89b4fa]/60'
+                            }`}
+                            title={item.name}
+                          >
+                            {item.type === 'image' ? (
+                              <img
+                                src={item.url}
+                                alt={item.name}
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <div className="w-full h-full flex flex-col items-center justify-center bg-[#1e1b4b]/60 text-[#89b4fa] p-1">
+                                <Film className="w-4 h-4 mb-0.5" />
+                                <span className="text-[8px] font-bold truncate max-w-full">
+                                  {item.name}
+                                </span>
+                              </div>
+                            )}
+
+                            <span className="absolute top-1 left-1 px-1.5 py-0.5 rounded text-[9px] font-extrabold bg-black/80 text-white">
+                              {item.type === 'video' ? 'Vidéo' : `#${imgOrderIdx + 1}`}
+                            </span>
+
+                            {item.type === 'image' && galleryImageItems.length > 1 && (
+                              <span className="absolute bottom-1 left-1 px-1 py-0.5 rounded text-[8px] font-mono bg-black/75 text-[#fde68a]">
+                                {slotStart}–{slotEnd}s
+                              </span>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                setVisualGallery((prev) => prev.filter((g) => g.id !== item.id));
+                                if (coverImageUrl === item.url) {
+                                  setCoverImageUrl(null);
+                                  setCoverImageBlob(null);
+                                  setCoverImageLabel(null);
+                                }
+                              }}
+                              aria-label="Retirer ce visuel"
+                              className="absolute top-1 right-1 p-1 rounded-full bg-black/80 text-red-400 hover:bg-red-500 hover:text-white transition-colors cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+
+                          {visualGallery.length > 1 && (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={idx === 0}
+                                onClick={(ev) => handleMoveGalleryVisual(idx, -1, ev)}
+                                title="Déplacer vers la gauche"
+                                aria-label="Déplacer l'image vers la gauche"
+                                className="min-w-[28px] min-h-[26px] px-1 rounded-lg bg-[#11111b] hover:bg-[#313244] border border-[#313244] text-[#cdd6f4] disabled:opacity-30 flex items-center justify-center cursor-pointer"
+                              >
+                                <ArrowLeft className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === visualGallery.length - 1}
+                                onClick={(ev) => handleMoveGalleryVisual(idx, 1, ev)}
+                                title="Déplacer vers la droite"
+                                aria-label="Déplacer l'image vers la droite"
+                                className="min-w-[28px] min-h-[26px] px-1 rounded-lg bg-[#11111b] hover:bg-[#313244] border border-[#313244] text-[#cdd6f4] disabled:opacity-30 flex items-center justify-center cursor-pointer"
+                              >
+                                <ArrowRight className="w-3 h-3" />
+                              </button>
+                            </div>
+                          )}
                         </div>
-                      )}
-                      <button
-                        type="button"
-                        onClick={(ev) => {
-                          ev.stopPropagation();
-                          setVisualGallery((prev) => prev.filter((g) => g.id !== item.id));
-                          if (coverImageUrl === item.url) {
-                            setCoverImageUrl(null);
-                            setCoverImageBlob(null);
-                            setCoverImageLabel(null);
-                          }
-                        }}
-                        aria-label="Retirer ce visuel"
-                        className="absolute top-0.5 right-0.5 p-0.5 rounded-full bg-black/75 text-red-400 hover:bg-red-500 hover:text-white opacity-95 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity cursor-pointer"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    </div>
-                  );
-                })}
+
+                        {showTransitionConnector && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setTransitionStudioModal({ isOpen: true, pairIndex: imgOrderIdx })
+                            }
+                            title="Cliquer pour ouvrir la prévisualisation temps réel (Transitions, Animations & Effets)"
+                            className="shrink-0 self-center -mt-6 min-h-[42px] px-2 py-1 rounded-xl bg-[#11111b] hover:bg-[#fbbf24]/20 border border-[#fbbf24]/50 hover:border-[#fbbf24] text-[#fbbf24] flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-all"
+                          >
+                            <Layers className="w-3.5 h-3.5" />
+                            <span className="text-[9px] font-extrabold whitespace-nowrap">
+                              {getTransitionLabel(pairStyle, true)}
+                            </span>
+                          </button>
+                        )}
+                      </React.Fragment>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {(visualGallery.some((g) => g.type === 'image') || coverImageUrl) && (
-            <div className="p-3 bg-[#11111b] rounded-xl border border-[#313244] space-y-2">
+            <div className="p-3 bg-[#11111b] rounded-xl border border-[#313244] space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                 <span className="font-bold text-[#fbbf24] flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5" />
+                  <Wand2 className="w-3.5 h-3.5" />
                   <span>
-                    Transition entre images ({visualGallery.filter((g) => g.type === 'image').length > 1
+                    Transitions, Animations & Effets ({visualGallery.filter((g) => g.type === 'image').length > 1
                       ? `${visualGallery.filter((g) => g.type === 'image').length} images`
                       : '1 image'})
                   </span>
@@ -3037,27 +3180,26 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
                   <span>Caler sur la durée audio</span>
                 </label>
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
-                {([
-                  { id: 'fade', label: 'Fondu doux' },
-                  { id: 'zoom', label: 'Zoom Cinéma' },
-                  { id: 'slide', label: 'Glissement' },
-                  { id: 'none', label: 'Coupe directe' },
-                ] as const).map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => updateTransitionStyle(opt.id)}
-                    className={`py-1.5 px-2 rounded-lg text-[10px] font-bold border cursor-pointer transition-colors ${
-                      transitionStyle === opt.id
-                        ? 'bg-[#fbbf24] text-[#11111b] border-[#fbbf24]'
-                        : 'bg-[#181825] text-[#a6adc8] border-[#313244] hover:text-white'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#cdd6f4]">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span>Transition : <strong className="text-[#fbbf24]">{getTransitionLabel(transitionStyle)}</strong></span>
+                  <span className="text-[#45475a]">·</span>
+                  <span>Animation : <strong className="text-[#89b4fa]">{getAnimationLabel(animationStyle)}</strong></span>
+                  <span className="text-[#45475a]">·</span>
+                  <span>Effet : <strong className="text-[#cba6f7]">{getEffectLabel(effectStyle)}</strong></span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setTransitionStudioModal({ isOpen: true, pairIndex: 0 })}
+                  className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#fbbf24] hover:bg-[#f59e0b] text-[#11111b] text-xs font-extrabold flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Ouvrir Studio Temps Réel</span>
+                </button>
               </div>
+
               {!autoFitSlidesToAudio && visualGallery.filter((g) => g.type === 'image').length > 1 && (
                 <div className="flex items-center justify-between gap-2 text-[10px] text-[#a6adc8]">
                   <span>Durée par image :</span>
@@ -3223,9 +3365,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
                   const galleryImgs = visualGallery.filter((g) => g.type === 'image').map((g) => g.url);
                   const orderedImgs =
                     galleryImgs.length > 0
-                      ? coverImageUrl
-                        ? [coverImageUrl, ...galleryImgs.filter((u) => u !== coverImageUrl)]
-                        : galleryImgs
+                      ? galleryImgs
                       : coverImageUrl
                       ? [coverImageUrl]
                       : [];
@@ -3253,46 +3393,24 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
                     totalSpan,
                     transitionStyle,
                     slideDurationSec,
-                    autoFitSlidesToAudio
+                    autoFitSlidesToAudio,
+                    perPairTransitions
                   );
                   const currSrc = orderedImgs[slideState.currentIndex] || orderedImgs[0];
                   const nextSrc = orderedImgs[slideState.nextIndex] || currSrc;
                   const isMulti = orderedImgs.length > 1;
-                  const tp = isMulti ? slideState.transitionProgress : 0;
-
-                  const currStyle: React.CSSProperties =
-                    transitionStyle === 'slide' && tp > 0
-                      ? { transform: `translateX(-${tp * 100}%) scale(1.03)` }
-                      : transitionStyle === 'zoom'
-                      ? { transform: `scale(${1 + slideState.slideProgress * 0.09})` }
-                      : {};
-
-                  const nextStyle: React.CSSProperties =
-                    transitionStyle === 'slide'
-                      ? { transform: `translateX(${(1 - tp) * 100}%) scale(1.03)` }
-                      : transitionStyle === 'zoom'
-                      ? { transform: `scale(${1.09 - tp * 0.05})`, opacity: tp }
-                      : { opacity: tp };
 
                   return (
-                    <>
-                      <img
-                        key={`ts-curr-${currSrc}`}
-                        src={currSrc}
-                        alt="Visuel vidéo"
-                        style={currStyle}
-                        className="absolute inset-0 w-full h-full object-cover transition-none"
-                      />
-                      {isMulti && tp > 0 && transitionStyle !== 'none' && (
-                        <img
-                          key={`ts-next-${nextSrc}`}
-                          src={nextSrc}
-                          alt="Visuel suivant"
-                          style={nextStyle}
-                          className="absolute inset-0 w-full h-full object-cover transition-none"
-                        />
-                      )}
-                    </>
+                    <SlideshowStageView
+                      currSrc={currSrc}
+                      nextSrc={nextSrc}
+                      activeTransitionStyle={slideState.activeTransitionStyle}
+                      animationStyle={animationStyle}
+                      effectStyle={effectStyle}
+                      slideProgress={slideState.slideProgress}
+                      transitionProgress={slideState.transitionProgress}
+                      isMulti={isMulti}
+                    />
                   );
                 })()}
                 <div className="absolute inset-0 bg-black/20 pointer-events-none" />
@@ -3393,6 +3511,19 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
           </div>
         </div>
       )}
+
+      <InlineVisualStudioDrawer
+        slidesCount={Math.max(1, visualGallery.filter((g) => g.type === 'image').length)}
+        pairIndex={transitionStudioModal.pairIndex}
+        transitionStyle={transitionStyle}
+        animationStyle={animationStyle}
+        effectStyle={effectStyle}
+        perPairTransitions={perPairTransitions}
+        onChangeGlobalTransition={updateTransitionStyle}
+        onChangePairTransition={updatePairTransition}
+        onChangeAnimation={updateAnimationStyle}
+        onChangeEffect={updateEffectStyle}
+      />
 
       {/* 2. Studio Voix Off (Micro en direct · Synthèse IA · Bibliothèque) & Mixage Audio */}
       <div
@@ -4520,6 +4651,34 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
           )}
         </div>
       </div>
+
+      <VisualTransitionStudioModal
+        isOpen={transitionStudioModal.isOpen}
+        onClose={() => setTransitionStudioModal((prev) => ({ ...prev, isOpen: false }))}
+        slides={(() => {
+          const imgItems: VisualSlidePreviewItem[] = visualGallery
+            .filter((g) => g.type === 'image')
+            .map((g) => ({ id: g.id, name: g.name, src: g.url }));
+          if (imgItems.length === 0 && coverImageUrl) {
+            imgItems.push({
+              id: 'cover_active',
+              name: coverImageLabel || 'Visuel',
+              src: coverImageUrl,
+            });
+          }
+          return imgItems;
+        })()}
+        initialPairIndex={transitionStudioModal.pairIndex}
+        initialAspectFormat={videoAspectFormat}
+        transitionStyle={transitionStyle}
+        animationStyle={animationStyle}
+        effectStyle={effectStyle}
+        perPairTransitions={perPairTransitions}
+        onChangeGlobalTransition={updateTransitionStyle}
+        onChangePairTransition={updatePairTransition}
+        onChangeAnimation={updateAnimationStyle}
+        onChangeEffect={updateEffectStyle}
+      />
     </div>
   );
 };

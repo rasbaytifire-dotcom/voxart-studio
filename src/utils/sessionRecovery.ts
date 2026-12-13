@@ -4,6 +4,11 @@
  */
 
 import { getAllProjectsOffline, getAudioBlob, saveAudioBlob, saveProjectOffline } from './indexedDBStorage';
+import type {
+  SlideAnimationStyle,
+  SlideEffectStyle,
+  SlideTransitionStyle,
+} from './subtitleSettings';
 
 export const SESSION_RECOVERY_STORAGE_KEY = 'voxart_session_recovery_v1';
 export const RECOVERY_VOICE_BLOB_KEY = 'recovery_active_voice_blob';
@@ -36,7 +41,10 @@ export interface SlamDraftSnapshot {
   subtitlePosition?: 'bottom' | 'center' | 'top';
   subtitleSize?: 'sm' | 'md' | 'lg';
   syncOffsetSec?: number;
-  transitionStyle?: 'fade' | 'zoom' | 'slide' | 'none';
+  transitionStyle?: SlideTransitionStyle;
+  animationStyle?: SlideAnimationStyle;
+  effectStyle?: SlideEffectStyle;
+  perPairTransitions?: Record<number, SlideTransitionStyle>;
   slideDurationSec?: number;
   autoFitSlidesToAudio?: boolean;
   voiceSourceTab?: 'tts' | 'upload' | 'library';

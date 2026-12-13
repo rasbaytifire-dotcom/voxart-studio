@@ -4,7 +4,14 @@
  */
 
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
-import { computeActiveSlideState, type SlideTransitionStyle } from './subtitleSettings';
+import {
+  computeActiveSlideState,
+  computeAnimationMotion,
+  getCssFilterForEffect,
+  type SlideAnimationStyle,
+  type SlideEffectStyle,
+  type SlideTransitionStyle,
+} from './subtitleSettings';
 
 export interface VideoSubtitleSegment {
   start: number;
@@ -17,6 +24,9 @@ export interface ClientVideoCompileOptions {
   backdropCanvas?: HTMLCanvasElement | null;
   slides?: HTMLImageElement[];
   transitionStyle?: SlideTransitionStyle;
+  animationStyle?: SlideAnimationStyle;
+  effectStyle?: SlideEffectStyle;
+  perPairTransitions?: Record<number, SlideTransitionStyle>;
   slideDurationSec?: number;
   autoFitSlidesToAudio?: boolean;
   bgVideoBlob?: Blob | null;
@@ -93,6 +103,61 @@ function drawCoverImageWithOffset(
   ctx.drawImage(img, dx, dy, drawW, drawH);
 }
 
+function applyCanvasEffectFilter(
+  ctx: CanvasRenderingContext2D,
+  effectStyle: SlideEffectStyle
+) {
+  const filterCss = getCssFilterForEffect(effectStyle);
+  if ('filter' in ctx) {
+    ctx.filter = filterCss === 'none' ? 'none' : filterCss;
+  }
+}
+
+function drawCanvasEffectOverlay(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  effectStyle: SlideEffectStyle
+) {
+  if (effectStyle === 'vignette') {
+    const grad = ctx.createRadialGradient(
+      width / 2,
+      height / 2,
+      Math.min(width, height) * 0.28,
+      width / 2,
+      height / 2,
+      Math.max(width, height) * 0.72
+    );
+    grad.addColorStop(0, 'rgba(0, 0, 0, 0)');
+    grad.addColorStop(1, 'rgba(0, 0, 0, 0.74)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, width, height);
+  } else if (effectStyle === 'warm_cinema') {
+    const grad = ctx.createLinearGradient(0, 0, width, height);
+    grad.addColorStop(0, 'rgba(245, 158, 11, 0.16)');
+    grad.addColorStop(1, 'rgba(180, 83, 9, 0.08)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, width, height);
+  } else if (effectStyle === 'neon_night') {
+    const g1 = ctx.createRadialGradient(width * 0.2, height * 0.2, 8, width * 0.2, height * 0.2, width * 0.55);
+    g1.addColorStop(0, 'rgba(56, 189, 248, 0.16)');
+    g1.addColorStop(1, 'transparent');
+    ctx.fillStyle = g1;
+    ctx.fillRect(0, 0, width, height);
+    const g2 = ctx.createRadialGradient(width * 0.8, height * 0.8, 8, width * 0.8, height * 0.8, width * 0.55);
+    g2.addColorStop(0, 'rgba(192, 132, 252, 0.16)');
+    g2.addColorStop(1, 'transparent');
+    ctx.fillStyle = g2;
+    ctx.fillRect(0, 0, width, height);
+  } else if (effectStyle === 'soft_dream') {
+    const grad = ctx.createRadialGradient(width / 2, height / 2, 10, width / 2, height / 2, Math.max(width, height) * 0.65);
+    grad.addColorStop(0, 'rgba(255, 248, 235, 0.14)');
+    grad.addColorStop(1, 'rgba(15, 15, 26, 0.14)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, width, height);
+  }
+}
+
 function drawSlideshowBackdrop(
   ctx: CanvasRenderingContext2D,
   slides: HTMLImageElement[] | undefined,
@@ -102,6 +167,9 @@ function drawSlideshowBackdrop(
   tSec: number,
   totalDurationSec: number,
   transitionStyle: SlideTransitionStyle,
+  animationStyle: SlideAnimationStyle,
+  effectStyle: SlideEffectStyle,
+  perPairTransitions: Record<number, SlideTransitionStyle> | undefined,
   slideDurationSec: number,
   autoFitSlidesToAudio: boolean,
   title?: string
@@ -112,51 +180,87 @@ function drawSlideshowBackdrop(
     return;
   }
 
+  ctx.fillStyle = '#050509';
+  ctx.fillRect(0, 0, width, height);
+
   const state = computeActiveSlideState(
     validSlides.length,
     tSec,
     totalDurationSec,
     transitionStyle,
     slideDurationSec,
-    autoFitSlidesToAudio
+    autoFitSlidesToAudio,
+    perPairTransitions
   );
   const currImg = validSlides[state.currentIndex];
   const nextImg = validSlides[state.nextIndex];
+  const activeTrans = state.activeTransitionStyle;
+  const tpRaw = validSlides.length > 1 ? state.transitionProgress : 0;
+  const tp = tpRaw < 0.5 ? 4 * tpRaw * tpRaw * tpRaw : 1 - Math.pow(-2 * tpRaw + 2, 3) / 2;
 
-  if (validSlides.length === 1) {
-    const z = transitionStyle === 'zoom' ? 1.0 + state.slideProgress * 0.08 : 1.02;
-    drawCoverImageWithOffset(ctx, currImg, width, height, z);
-  } else if (transitionStyle === 'slide' && state.transitionProgress > 0) {
-    const ease = state.transitionProgress * state.transitionProgress * (3 - 2 * state.transitionProgress);
-    const shiftX = Math.round(ease * width);
+  const currMotion = computeAnimationMotion(animationStyle, state.slideProgress);
+  const nextMotion = computeAnimationMotion(animationStyle, Math.max(0, tp * 0.25));
+  const currOx = currMotion.panXRatio * width;
+  const currOy = currMotion.panYRatio * height;
+  const nextOx = nextMotion.panXRatio * width;
+  const nextOy = nextMotion.panYRatio * height;
+
+  ctx.save();
+  applyCanvasEffectFilter(ctx, effectStyle);
+
+  if (validSlides.length === 1 || tp <= 0 || activeTrans === 'none') {
+    drawCoverImageWithOffset(ctx, currImg, width, height, currMotion.zoom, currOx, currOy);
+  } else if (activeTrans === 'slide') {
+    const shiftX = Math.round(tp * width);
+    drawCoverImageWithOffset(ctx, currImg, width, height, currMotion.zoom, currOx - shiftX, currOy);
+    drawCoverImageWithOffset(ctx, nextImg, width, height, nextMotion.zoom, nextOx + (width - shiftX), nextOy);
+  } else if (activeTrans === 'slide_up') {
+    const shiftY = Math.round(tp * height);
+    drawCoverImageWithOffset(ctx, currImg, width, height, currMotion.zoom, currOx, currOy - shiftY);
+    drawCoverImageWithOffset(ctx, nextImg, width, height, nextMotion.zoom, nextOx, nextOy + (height - shiftY));
+  } else if (activeTrans === 'zoom') {
     ctx.save();
-    drawCoverImageWithOffset(ctx, currImg, width, height, 1.03, -shiftX, 0);
-    drawCoverImageWithOffset(ctx, nextImg, width, height, 1.03, width - shiftX, 0);
+    ctx.globalAlpha = Math.max(0.2, 1 - tp * 0.75);
+    drawCoverImageWithOffset(ctx, currImg, width, height, currMotion.zoom + tp * 0.14, currOx, currOy);
     ctx.restore();
-  } else if (transitionStyle === 'zoom') {
-    const currZoom = 1.0 + state.slideProgress * 0.09;
-    drawCoverImageWithOffset(ctx, currImg, width, height, currZoom);
-    if (state.transitionProgress > 0) {
+    ctx.save();
+    ctx.globalAlpha = tp;
+    drawCoverImageWithOffset(ctx, nextImg, width, height, nextMotion.zoom + (1 - tp) * 0.14, nextOx, nextOy);
+    ctx.restore();
+  } else if (activeTrans === 'wipe') {
+    drawCoverImageWithOffset(ctx, currImg, width, height, currMotion.zoom, currOx, currOy);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, Math.round(width * tp), height);
+    ctx.clip();
+    drawCoverImageWithOffset(ctx, nextImg, width, height, nextMotion.zoom, nextOx, nextOy);
+    ctx.restore();
+  } else if (activeTrans === 'fade_black') {
+    if (tp < 0.5) {
       ctx.save();
-      ctx.globalAlpha = state.transitionProgress;
-      const nextZoom = 1.09 - state.transitionProgress * 0.05;
-      drawCoverImageWithOffset(ctx, nextImg, width, height, nextZoom);
+      ctx.globalAlpha = Math.max(0, 1 - tp * 2);
+      drawCoverImageWithOffset(ctx, currImg, width, height, currMotion.zoom, currOx, currOy);
       ctx.restore();
-    }
-  } else if (transitionStyle === 'fade') {
-    drawCoverImageWithOffset(ctx, currImg, width, height, 1.02);
-    if (state.transitionProgress > 0) {
+    } else {
       ctx.save();
-      ctx.globalAlpha = state.transitionProgress;
-      drawCoverImageWithOffset(ctx, nextImg, width, height, 1.02);
+      ctx.globalAlpha = Math.min(1, (tp - 0.5) * 2);
+      drawCoverImageWithOffset(ctx, nextImg, width, height, nextMotion.zoom, nextOx, nextOy);
       ctx.restore();
     }
   } else {
-    drawCoverImageWithOffset(ctx, currImg, width, height, 1.02);
+    drawCoverImageWithOffset(ctx, currImg, width, height, currMotion.zoom, currOx, currOy);
+    ctx.save();
+    ctx.globalAlpha = tp;
+    drawCoverImageWithOffset(ctx, nextImg, width, height, nextMotion.zoom, nextOx, nextOy);
+    ctx.restore();
   }
 
+  ctx.restore();
+
+  drawCanvasEffectOverlay(ctx, width, height, effectStyle);
+
   // Scrim léger pour garantir la lisibilité des sous-titres sur chaque photo
-  ctx.fillStyle = 'rgba(10, 10, 18, 0.36)';
+  ctx.fillStyle = 'rgba(10, 10, 18, 0.34)';
   ctx.fillRect(0, 0, width, height);
 
   if (title && title.trim()) {
@@ -409,6 +513,9 @@ async function compileWithWebCodecsMp4(
     subtitleFontPx = 36,
     slides,
     transitionStyle = 'fade',
+    animationStyle = 'ken_burns_in',
+    effectStyle = 'none',
+    perPairTransitions,
     slideDurationSec = 4,
     autoFitSlidesToAudio = true,
     title,
@@ -541,6 +648,9 @@ async function compileWithWebCodecsMp4(
       tSec,
       actualDuration,
       transitionStyle,
+      animationStyle,
+      effectStyle,
+      perPairTransitions,
       slideDurationSec,
       autoFitSlidesToAudio,
       title
@@ -633,6 +743,9 @@ async function compileWithMediaRecorder(
     bgVideoBlob,
     slides,
     transitionStyle = 'fade',
+    animationStyle = 'ken_burns_in',
+    effectStyle = 'none',
+    perPairTransitions,
     slideDurationSec = 4,
     autoFitSlidesToAudio = true,
     title,
@@ -790,6 +903,9 @@ async function compileWithMediaRecorder(
           tSec,
           actualDuration,
           transitionStyle,
+          animationStyle,
+          effectStyle,
+          perPairTransitions,
           slideDurationSec,
           autoFitSlidesToAudio,
           title

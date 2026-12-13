@@ -16,11 +16,16 @@ import {
   saveReadingHighlightSettings,
 } from './utils/readingSettings';
 import {
+  ANIMATION_OPTIONS,
+  EFFECT_OPTIONS,
   SubtitleAndVisualSettings,
+  TRANSITION_OPTIONS,
   loadSubtitleAndVisualSettings,
   saveSubtitleAndVisualSettings,
   mapSlamStyleToTranscription,
   SUBTITLE_VISUAL_SETTINGS_EVENT,
+  type SlideAnimationStyle,
+  type SlideEffectStyle,
   type SlideTransitionStyle,
 } from './utils/subtitleSettings';
 import JSZip from 'jszip';
@@ -7875,9 +7880,9 @@ ${item.text}`;
 
               {/* Transition Multi-Images & Calage Synchro */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="p-3 rounded-xl bg-[#11111b] border border-[#313244] space-y-2">
+                <div className="p-3 rounded-xl bg-[#11111b] border border-[#313244] space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-bold text-[#f59e0b]">Transition entre images</span>
+                    <span className="text-[11px] font-bold text-[#f59e0b]">Transitions, Animations & Effets</span>
                     <label className="flex items-center gap-1.5 text-[10px] text-[#a6adc8] cursor-pointer">
                       <input
                         type="checkbox"
@@ -7890,28 +7895,60 @@ ${item.text}`;
                       <span>Auto sur durée audio</span>
                     </label>
                   </div>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    {([
-                      { id: 'fade', label: 'Fondu doux' },
-                      { id: 'zoom', label: 'Zoom Cinéma' },
-                      { id: 'slide', label: 'Glissement' },
-                      { id: 'none', label: 'Coupe directe' },
-                    ] as const).map((tr) => (
-                      <button
-                        key={tr.id}
-                        type="button"
-                        onClick={() =>
-                          handleUpdateSubtitleVisualSettings({ transitionStyle: tr.id as SlideTransitionStyle })
+                  <div className="grid grid-cols-1 gap-2">
+                    <div className="space-y-1">
+                      <label className="text-[10px] font-semibold text-[#a6adc8] block">Transition par défaut</label>
+                      <select
+                        value={subtitleVisualSettings.transitionStyle}
+                        onChange={(e) =>
+                          handleUpdateSubtitleVisualSettings(
+                            { transitionStyle: e.target.value as SlideTransitionStyle },
+                            'Transition entre images enregistrée.'
+                          )
                         }
-                        className={`py-1.5 px-2 rounded-lg text-[10px] font-bold border cursor-pointer transition-colors ${
-                          subtitleVisualSettings.transitionStyle === tr.id
-                            ? 'bg-[#f59e0b] text-[#11111b] border-[#f59e0b]'
-                            : 'bg-[#181825] text-[#a6adc8] border-[#313244] hover:text-[#cdd6f4]'
-                        }`}
+                        className="w-full min-h-[34px] px-2.5 py-1 rounded-lg bg-[#181825] border border-[#313244] text-xs text-[#cdd6f4] cursor-pointer"
                       >
-                        {tr.label}
-                      </button>
-                    ))}
+                        {TRANSITION_OPTIONS.map((tr) => (
+                          <option key={tr.id} value={tr.id}>{tr.label}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-semibold text-[#a6adc8] block">Animation caméra</label>
+                        <select
+                          value={subtitleVisualSettings.animationStyle}
+                          onChange={(e) =>
+                            handleUpdateSubtitleVisualSettings(
+                              { animationStyle: e.target.value as SlideAnimationStyle },
+                              'Animation enregistrée.'
+                            )
+                          }
+                          className="w-full min-h-[34px] px-2 py-1 rounded-lg bg-[#181825] border border-[#313244] text-xs text-[#cdd6f4] cursor-pointer"
+                        >
+                          {ANIMATION_OPTIONS.map((an) => (
+                            <option key={an.id} value={an.id}>{an.label}</option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-semibold text-[#a6adc8] block">Effet visuel</label>
+                        <select
+                          value={subtitleVisualSettings.effectStyle}
+                          onChange={(e) =>
+                            handleUpdateSubtitleVisualSettings(
+                              { effectStyle: e.target.value as SlideEffectStyle },
+                              'Effet visuel enregistré.'
+                            )
+                          }
+                          className="w-full min-h-[34px] px-2 py-1 rounded-lg bg-[#181825] border border-[#313244] text-xs text-[#cdd6f4] cursor-pointer"
+                        >
+                          {EFFECT_OPTIONS.map((ef) => (
+                            <option key={ef.id} value={ef.id}>{ef.label}</option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
                   </div>
                   {!subtitleVisualSettings.autoFitSlidesToAudio && (
                     <div className="flex items-center justify-between text-[10px] text-[#a6adc8] pt-1">

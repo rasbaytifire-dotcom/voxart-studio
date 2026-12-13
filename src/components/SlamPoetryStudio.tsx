@@ -15,6 +15,7 @@ import {
   Subtitles,
   Image as ImageIcon,
   ArrowLeft,
+  ArrowRight,
   Feather,
   Download,
   Upload,
@@ -30,6 +31,8 @@ import {
   BookOpen,
   Clock,
   Tag,
+  Layers,
+  Wand2,
 } from 'lucide-react';
 import { TextToneBadge } from './TextToneBadge';
 import { detectTextToneRealTime } from '../utils/textToneDetector';
@@ -108,11 +111,22 @@ import {
 } from '../utils/sessionRecovery';
 import {
   computeActiveSlideState,
+  getAnimationLabel,
+  getEffectLabel,
+  getTransitionLabel,
   loadSubtitleAndVisualSettings,
   saveSubtitleAndVisualSettings,
   SUBTITLE_VISUAL_SETTINGS_EVENT,
+  type SlideAnimationStyle,
+  type SlideEffectStyle,
   type SlideTransitionStyle,
 } from '../utils/subtitleSettings';
+import {
+  SlideshowStageView,
+  VisualTransitionStudioModal,
+  type VisualSlidePreviewItem,
+} from './VisualTransitionStudioModal';
+import { InlineVisualStudioDrawer } from './InlineVisualStudioDrawer';
 
 interface SlamPoetryStudioProps {
   apiKey: string;
@@ -350,6 +364,9 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       if (projDraft.subtitleSize) setSubtitleSize(projDraft.subtitleSize);
       if (typeof projDraft.syncOffsetSec === 'number') setSyncOffsetSec(projDraft.syncOffsetSec);
       if (projDraft.transitionStyle) setTransitionStyle(projDraft.transitionStyle);
+      if (projDraft.animationStyle) setAnimationStyle(projDraft.animationStyle);
+      if (projDraft.effectStyle) setEffectStyle(projDraft.effectStyle);
+      if (projDraft.perPairTransitions) setPerPairTransitions(projDraft.perPairTransitions);
       if (typeof projDraft.slideDurationSec === 'number') setSlideDurationSec(projDraft.slideDurationSec);
       if (typeof projDraft.autoFitSlidesToAudio === 'boolean') setAutoFitSlidesToAudio(projDraft.autoFitSlidesToAudio);
       if (projDraft.activeVisualType === 'video' && projDraft.activeVisualUrl) {
@@ -547,6 +564,19 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   const [transitionStyle, setTransitionStyle] = useState<SlideTransitionStyle>(
     () => initialSlamDraftRef.current?.transitionStyle || initialSubSettingsRef.current.transitionStyle
   );
+  const [animationStyle, setAnimationStyle] = useState<SlideAnimationStyle>(
+    () => initialSlamDraftRef.current?.animationStyle || initialSubSettingsRef.current.animationStyle
+  );
+  const [effectStyle, setEffectStyle] = useState<SlideEffectStyle>(
+    () => initialSlamDraftRef.current?.effectStyle || initialSubSettingsRef.current.effectStyle
+  );
+  const [perPairTransitions, setPerPairTransitions] = useState<Record<number, SlideTransitionStyle>>(
+    () => initialSlamDraftRef.current?.perPairTransitions || initialSubSettingsRef.current.perPairTransitions || {}
+  );
+  const [transitionStudioModal, setTransitionStudioModal] = useState<{
+    isOpen: boolean;
+    pairIndex: number;
+  }>({ isOpen: false, pairIndex: 0 });
   const [slideDurationSec, setSlideDurationSec] = useState<number>(
     () =>
       typeof initialSlamDraftRef.current?.slideDurationSec === 'number'
@@ -595,6 +625,9 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       setSubtitleSize(latest.size);
       setSyncOffsetSec(latest.syncOffsetSec);
       setTransitionStyle(latest.transitionStyle);
+      setAnimationStyle(latest.animationStyle);
+      setEffectStyle(latest.effectStyle);
+      setPerPairTransitions(latest.perPairTransitions || {});
       setSlideDurationSec(latest.slideDurationSec);
       setAutoFitSlidesToAudio(latest.autoFitSlidesToAudio);
     };
@@ -625,6 +658,26 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     setTransitionStyle(nextTrans);
     saveSubtitleAndVisualSettings({ transitionStyle: nextTrans });
   };
+  const updateAnimationStyle = (nextAnim: SlideAnimationStyle) => {
+    setAnimationStyle(nextAnim);
+    saveSubtitleAndVisualSettings({ animationStyle: nextAnim });
+  };
+  const updateEffectStyle = (nextEff: SlideEffectStyle) => {
+    setEffectStyle(nextEff);
+    saveSubtitleAndVisualSettings({ effectStyle: nextEff });
+  };
+  const updatePairTransition = (pairIdx: number, style: SlideTransitionStyle | null) => {
+    setPerPairTransitions((prev) => {
+      const next = { ...prev };
+      if (style === null) {
+        delete next[pairIdx];
+      } else {
+        next[pairIdx] = style;
+      }
+      saveSubtitleAndVisualSettings({ perPairTransitions: next });
+      return next;
+    });
+  };
   const updateSlideDurationSec = (nextDur: number) => {
     setSlideDurationSec(nextDur);
     saveSubtitleAndVisualSettings({ slideDurationSec: nextDur });
@@ -634,8 +687,12 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     saveSubtitleAndVisualSettings({ autoFitSlidesToAudio: nextAuto });
   };
 
-  // Liste résolue des images pour le diaporama multi-images (en commençant par l'image sélectionnée)
-  const [resolvedSlideshowUrls, setResolvedSlideshowUrls] = useState<string[]>([]);
+  // Liste résolue des images dans l'ordre exact gauche -> droite organisé par l'utilisateur
+  const [resolvedSlideItems, setResolvedSlideItems] = useState<VisualSlidePreviewItem[]>([]);
+  const resolvedSlideshowUrls = useMemo(
+    () => resolvedSlideItems.map((it) => it.src),
+    [resolvedSlideItems]
+  );
   const rawImageItems = useMemo(
     () => visualMediaList.filter((item) => item.type === 'image'),
     [visualMediaList]
@@ -644,20 +701,23 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   useEffect(() => {
     let cancelled = false;
     const resolveAll = async () => {
-      const urls = await Promise.all(rawImageItems.map((it) => resolveMediaSourceUrl(it.url)));
-      const cleanList = urls.filter((u): u is string => Boolean(u));
-      if (resolvedImageUrl) {
-        const deduped = [resolvedImageUrl, ...cleanList.filter((u) => u !== resolvedImageUrl)];
-        if (!cancelled) setResolvedSlideshowUrls(deduped);
-      } else {
-        if (!cancelled) setResolvedSlideshowUrls(cleanList);
+      const resolved = await Promise.all(
+        rawImageItems.map(async (it) => {
+          const src = await resolveMediaSourceUrl(it.url);
+          return src ? { id: it.id, name: it.name, src } : null;
+        })
+      );
+      const cleanList = resolved.filter((u): u is VisualSlidePreviewItem => Boolean(u));
+      if (cleanList.length === 0 && resolvedImageUrl) {
+        cleanList.push({ id: 'active_img', name: poemTitle || 'Visuel', src: resolvedImageUrl });
       }
+      if (!cancelled) setResolvedSlideItems(cleanList);
     };
     void resolveAll();
     return () => {
       cancelled = true;
     };
-  }, [rawImageItems, resolvedImageUrl]);
+  }, [rawImageItems, resolvedImageUrl, poemTitle]);
 
   const effectiveDuration = measuredVoiceDuration || Math.max(4, estimatedMetrics.estimatedSeconds);
 
@@ -743,6 +803,9 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
         subtitleSize,
         syncOffsetSec,
         transitionStyle,
+        animationStyle,
+        effectStyle,
+        perPairTransitions,
         slideDurationSec,
         autoFitSlidesToAudio,
         voiceSourceTab,
@@ -781,6 +844,9 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     subtitleSize,
     syncOffsetSec,
     transitionStyle,
+    animationStyle,
+    effectStyle,
+    perPairTransitions,
     slideDurationSec,
     autoFitSlidesToAudio,
     voiceSourceTab,
@@ -810,6 +876,9 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       subtitleSize,
       syncOffsetSec,
       transitionStyle,
+      animationStyle,
+      effectStyle,
+      perPairTransitions,
       slideDurationSec,
       autoFitSlidesToAudio,
       voiceSourceTab,
@@ -833,6 +902,9 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     subtitleSize,
     syncOffsetSec,
     transitionStyle,
+    animationStyle,
+    effectStyle,
+    perPairTransitions,
     slideDurationSec,
     autoFitSlidesToAudio,
     voiceSourceTab,
@@ -1800,6 +1872,18 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     }
   };
 
+  const handleMoveVisualMedia = (index: number, direction: -1 | 1, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setVisualMediaList((prev) => {
+      const targetIdx = index + direction;
+      if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(index, 1);
+      next.splice(targetIdx, 0, moved);
+      return next;
+    });
+  };
+
   const handleRemoveVisualMedia = (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
     const target = visualMediaList.find((it) => it.id === id);
@@ -1980,10 +2064,12 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       let videoBlob: Blob | null = null;
       let directUrl: string | null = null;
 
-      // Si diaporama multi-images (>= 2 images) ou animation zoom activée sans vidéo de fond, on passe directement par le compilateur multi-frames local
+      // Si diaporama multi-images (>= 2 images), transition/animation/effet actif sans vidéo de fond, on passe par le compilateur multi-frames local
       const useClientSlideshowCompiler =
         !activeBgVideoBlob &&
-        (loadedSlideImages.length >= 2 || (loadedSlideImages.length === 1 && transitionStyle === 'zoom'));
+        (loadedSlideImages.length >= 2 ||
+          (loadedSlideImages.length === 1 &&
+            (transitionStyle === 'zoom' || animationStyle !== 'none' || effectStyle !== 'none')));
 
       // Skip server upload if user attached a huge >24 MB background video or when compiling a multi-image transition slideshow
       const skipServerUpload =
@@ -2053,13 +2139,16 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
         }
       }
 
-      // Compilateur navigateur H.264+AAC (WebCodecs / MediaRecorder) avec transitions multi-images et sous-titres
+      // Compilateur navigateur H.264+AAC (WebCodecs / MediaRecorder) avec transitions, animations & effets
       if (!videoBlob) {
         const localResult = await compileSlamVideoInBrowser({
           audioBlob: audioBlobForVideo,
           backdropCanvas: canvas,
           slides: loadedSlideImages,
           transitionStyle,
+          animationStyle,
+          effectStyle,
+          perPairTransitions,
           slideDurationSec,
           autoFitSlidesToAudio,
           bgVideoBlob: activeBgVideoBlob,
@@ -3107,89 +3196,152 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
               </div>
             </div>
 
-            {/* Ruban horizontal des visuels importés & générés */}
+            {/* Ruban horizontal des visuels importés & générés (ordre gauche-droite + transitions cliquables) */}
             {visualMediaList.length > 0 && (
-              <div className="space-y-1.5 pt-1">
-                <div className="flex items-center justify-between text-[11px] text-[#a6adc8]">
-                  <span className="font-semibold flex items-center gap-1">
-                    <Film className="w-3 h-3 text-[#f59e0b]" />
-                    <span>Vos Visuels ({visualMediaList.length}) · Touchez pour choisir</span>
+              <div className="space-y-2 pt-1">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#a6adc8]">
+                  <span className="font-semibold flex items-center gap-1.5">
+                    <Film className="w-3.5 h-3.5 text-[#f59e0b]" />
+                    <span>Ordre pour la voix off ({visualMediaList.length}) · Déplacez ◀ / ▶</span>
                   </span>
                   <button
                     type="button"
                     onClick={() => multiMediaFileInputRef.current?.click()}
-                    className="text-[10px] text-[#f59e0b] hover:underline font-bold"
+                    className="text-[11px] text-[#f59e0b] hover:underline font-bold cursor-pointer"
                   >
-                    + Ajouter d'autres
+                    + Ajouter
                   </button>
                 </div>
-                <div className="flex items-center gap-2 overflow-x-auto pb-1.5 pt-0.5 no-scrollbar">
-                  {visualMediaList.map((item) => {
+
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-2 pt-0.5 no-scrollbar">
+                  {visualMediaList.map((item, idx) => {
                     const isSelected = item.type === 'video' ? bgVideoUrl === item.url : imageUrl === item.url;
+                    const imgOrderIdx = item.type === 'image' ? rawImageItems.findIndex((r) => r.id === item.id) : -1;
+                    const nextItem = visualMediaList[idx + 1];
+                    const showTransitionConnector =
+                      item.type === 'image' && nextItem && nextItem.type === 'image' && imgOrderIdx >= 0;
+                    const pairStyle =
+                      imgOrderIdx >= 0 && perPairTransitions[imgOrderIdx]
+                        ? perPairTransitions[imgOrderIdx]
+                        : transitionStyle;
+
+                    const perSlideSec =
+                      rawImageItems.length > 0 && autoFitSlidesToAudio && effectiveDuration > 0
+                        ? Math.max(1.4, effectiveDuration / rawImageItems.length)
+                        : slideDurationSec;
+                    const slotStart = imgOrderIdx >= 0 ? Math.round(imgOrderIdx * perSlideSec) : 0;
+                    const slotEnd = imgOrderIdx >= 0 ? Math.round((imgOrderIdx + 1) * perSlideSec) : 0;
+
                     return (
-                      <div
-                        key={item.id}
-                        onClick={() => handleSelectVisualMedia(item)}
-                        className={`group relative shrink-0 w-20 h-20 sm:w-24 sm:h-24 rounded-xl overflow-hidden border-2 cursor-pointer transition-all duration-150 ${
-                          isSelected
-                            ? 'border-[#f59e0b] ring-2 ring-[#f59e0b]/50 shadow-lg scale-102'
-                            : 'border-[#313244] hover:border-[#89b4fa]/60 opacity-80 hover:opacity-100'
-                        }`}
-                        title={item.name}
-                      >
-                        {item.type === 'video' ? (
-                          <div className="w-full h-full bg-[#11111b] flex flex-col items-center justify-center p-1 text-center">
-                            <Film className={`w-5 h-5 mb-1 ${isSelected ? 'text-[#f59e0b]' : 'text-[#f38ba8]'}`} />
-                            <span className="text-[9px] font-bold text-[#cdd6f4] truncate w-full px-1">{item.name}</span>
-                            <span className="text-[8px] text-[#a6adc8] uppercase">Vidéo</span>
+                      <React.Fragment key={item.id}>
+                        <div className="shrink-0 flex flex-col items-center gap-1">
+                          <div
+                            onClick={() => handleSelectVisualMedia(item)}
+                            className={`group relative w-22 h-22 sm:w-24 sm:h-24 rounded-xl overflow-hidden border-2 cursor-pointer transition-all duration-150 ${
+                              isSelected
+                                ? 'border-[#f59e0b] ring-2 ring-[#f59e0b]/45 shadow-lg'
+                                : 'border-[#313244] hover:border-[#89b4fa]/60'
+                            }`}
+                            title={item.name}
+                          >
+                            {item.type === 'video' ? (
+                              <div className="w-full h-full bg-[#11111b] flex flex-col items-center justify-center p-1 text-center">
+                                <Film className={`w-5 h-5 mb-1 ${isSelected ? 'text-[#f59e0b]' : 'text-[#f38ba8]'}`} />
+                                <span className="text-[9px] font-bold text-[#cdd6f4] truncate w-full px-1">{item.name}</span>
+                                <span className="text-[8px] text-[#a6adc8] uppercase">Vidéo</span>
+                              </div>
+                            ) : (
+                              <ResolvedImage
+                                src={item.url}
+                                alt={item.name}
+                                className="w-full h-full object-cover"
+                                loading="lazy"
+                              />
+                            )}
+
+                            {/* Badge ordre chrono ou type */}
+                            <span className="absolute top-1 left-1 px-1.5 py-0.5 rounded text-[9px] font-extrabold bg-black/80 text-white">
+                              {item.type === 'video' ? 'Vidéo' : `#${imgOrderIdx + 1}`}
+                            </span>
+
+                            {/* Créneau estimé sur la voix off */}
+                            {item.type === 'image' && rawImageItems.length > 1 && (
+                              <span className="absolute bottom-1 left-1 px-1 py-0.5 rounded text-[8px] font-mono bg-black/75 text-[#fde68a]">
+                                {slotStart}–{slotEnd}s
+                              </span>
+                            )}
+
+                            {/* Retirer */}
+                            <button
+                              type="button"
+                              onClick={(e) => handleRemoveVisualMedia(item.id, e)}
+                              title="Retirer de la sélection"
+                              className="absolute top-1 right-1 w-5 h-5 rounded-full bg-black/85 hover:bg-red-600 text-white flex items-center justify-center text-[10px] cursor-pointer"
+                            >
+                              ✕
+                            </button>
                           </div>
-                        ) : (
-                          <ResolvedImage
-                            src={item.url}
-                            alt={item.name}
-                            className="w-full h-full object-cover"
-                            loading="lazy"
-                          />
+
+                          {/* Contrôles Gauche / Droite */}
+                          {visualMediaList.length > 1 && (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={idx === 0}
+                                onClick={(e) => handleMoveVisualMedia(idx, -1, e)}
+                                title="Déplacer vers la gauche"
+                                aria-label="Déplacer l'image vers la gauche"
+                                className="min-w-[30px] min-h-[28px] px-1.5 rounded-lg bg-[#11111b] hover:bg-[#313244] border border-[#313244] text-[#cdd6f4] disabled:opacity-30 flex items-center justify-center cursor-pointer"
+                              >
+                                <ArrowLeft className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === visualMediaList.length - 1}
+                                onClick={(e) => handleMoveVisualMedia(idx, 1, e)}
+                                title="Déplacer vers la droite"
+                                aria-label="Déplacer l'image vers la droite"
+                                className="min-w-[30px] min-h-[28px] px-1.5 rounded-lg bg-[#11111b] hover:bg-[#313244] border border-[#313244] text-[#cdd6f4] disabled:opacity-30 flex items-center justify-center cursor-pointer"
+                              >
+                                <ArrowRight className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Connecteur de transition cliquable entre deux images */}
+                        {showTransitionConnector && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setTransitionStudioModal({ isOpen: true, pairIndex: imgOrderIdx })
+                            }
+                            title="Cliquer pour configurer et prévisualiser en temps réel la transition, les animations et les effets"
+                            className="shrink-0 self-center -mt-7 min-h-[44px] px-2 py-1.5 rounded-xl bg-[#11111b] hover:bg-[#f59e0b]/20 border border-[#f59e0b]/50 hover:border-[#f59e0b] text-[#fbbf24] flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-all shadow-sm"
+                          >
+                            <Layers className="w-3.5 h-3.5" />
+                            <span className="text-[9px] font-extrabold whitespace-nowrap">
+                              {getTransitionLabel(pairStyle, true)}
+                            </span>
+                          </button>
                         )}
-
-                        {/* Badge type */}
-                        <span className="absolute top-1 left-1 px-1 py-0.2 rounded text-[8px] font-extrabold uppercase bg-black/75 text-white backdrop-blur-xs">
-                          {item.type === 'video' ? 'Vidéo' : item.isPhoto ? 'Photo' : 'Illu'}
-                        </span>
-
-                        {/* Indicateur de sélection */}
-                        {isSelected && (
-                          <span className="absolute top-1 right-1 w-4 h-4 rounded-full bg-[#f59e0b] text-[#11111b] flex items-center justify-center text-[10px] font-black shadow">
-                            ✓
-                          </span>
-                        )}
-
-                        {/* Bouton pour retirer */}
-                        <button
-                          type="button"
-                          onClick={(e) => handleRemoveVisualMedia(item.id, e)}
-                          title="Retirer de la sélection"
-                          className="absolute bottom-1 right-1 w-5 h-5 rounded-full bg-black/85 hover:bg-red-600 text-white flex items-center justify-center text-[10px] opacity-90 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity cursor-pointer"
-                        >
-                          ✕
-                        </button>
-                      </div>
+                      </React.Fragment>
                     );
                   })}
                 </div>
               </div>
             )}
 
-            {/* Options de Transition Multi-Images */}
+            {/* Résumé Transitions, Animations & Effets + Accès Studio Temps Réel */}
             {rawImageItems.length > 0 && (
-              <div className="p-2.5 rounded-xl bg-[#11111b] border border-[#313244] space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                  <span className="font-bold text-[#f59e0b] flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5" />
+              <div className="p-3 rounded-xl bg-[#11111b] border border-[#313244] space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-[11px] font-bold text-[#f59e0b] flex items-center gap-1.5">
+                    <Wand2 className="w-3.5 h-3.5" />
                     <span>
-                      Transition entre images ({rawImageItems.length > 1 ? `${rawImageItems.length} photos en diaporama` : '1 image'})
+                      Transitions, Animations & Effets ({rawImageItems.length} image{rawImageItems.length > 1 ? 's' : ''})
                     </span>
-                  </span>
+                  </div>
                   <label className="flex items-center gap-1.5 text-[10px] text-[#a6adc8] cursor-pointer">
                     <input
                       type="checkbox"
@@ -3201,26 +3353,23 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                   </label>
                 </div>
 
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
-                  {([
-                    { id: 'fade', label: 'Fondu doux' },
-                    { id: 'zoom', label: 'Zoom Cinéma' },
-                    { id: 'slide', label: 'Glissement' },
-                    { id: 'none', label: 'Coupe directe' },
-                  ] as const).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => updateTransitionStyle(opt.id)}
-                      className={`py-1.5 px-2 rounded-lg text-[10px] font-bold border cursor-pointer transition-colors ${
-                        transitionStyle === opt.id
-                          ? 'bg-[#f59e0b] text-[#11111b] border-[#f59e0b]'
-                          : 'bg-[#181825] text-[#a6adc8] border-[#313244] hover:text-[#cdd6f4]'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#cdd6f4]">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span>Transition : <strong className="text-[#f59e0b]">{getTransitionLabel(transitionStyle)}</strong></span>
+                    <span className="text-[#45475a]">·</span>
+                    <span>Animation : <strong className="text-[#89b4fa]">{getAnimationLabel(animationStyle)}</strong></span>
+                    <span className="text-[#45475a]">·</span>
+                    <span>Effet : <strong className="text-[#cba6f7]">{getEffectLabel(effectStyle)}</strong></span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setTransitionStudioModal({ isOpen: true, pairIndex: 0 })}
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#f59e0b] hover:bg-[#fbbf24] text-[#11111b] text-xs font-extrabold flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Ouvrir Studio Temps Réel</span>
+                  </button>
                 </div>
 
                 {!autoFitSlidesToAudio && rawImageItems.length > 1 && (
@@ -3371,45 +3520,26 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                 effectiveDuration,
                 transitionStyle,
                 slideDurationSec,
-                autoFitSlidesToAudio
+                autoFitSlidesToAudio,
+                perPairTransitions
               );
               const currSrc = resolvedSlideshowUrls[slideState.currentIndex] || resolvedSlideshowUrls[0];
               const nextSrc = resolvedSlideshowUrls[slideState.nextIndex] || currSrc;
               const isMulti = resolvedSlideshowUrls.length > 1;
-              const tp = isMulti ? slideState.transitionProgress : 0;
-
-              const currStyle: React.CSSProperties =
-                transitionStyle === 'slide' && tp > 0
-                  ? { transform: `translateX(-${tp * 100}%) scale(1.03)` }
-                  : transitionStyle === 'zoom'
-                  ? { transform: `scale(${1 + slideState.slideProgress * 0.09})`, opacity: tp > 0 ? 1 : 0.72 }
-                  : { opacity: 0.72 };
-
-              const nextStyle: React.CSSProperties =
-                transitionStyle === 'slide'
-                  ? { transform: `translateX(${(1 - tp) * 100}%) scale(1.03)`, opacity: 0.72 }
-                  : transitionStyle === 'zoom'
-                  ? { transform: `scale(${1.09 - tp * 0.05})`, opacity: tp * 0.72 }
-                  : { opacity: tp * 0.72 };
 
               return (
                 <>
-                  <img
-                    key={`curr-${currSrc}`}
-                    src={currSrc}
-                    alt="Visuel Slam"
-                    style={currStyle}
-                    className="absolute inset-0 w-full h-full object-cover opacity-70 transition-none"
+                  <SlideshowStageView
+                    currSrc={currSrc}
+                    nextSrc={nextSrc}
+                    activeTransitionStyle={slideState.activeTransitionStyle}
+                    animationStyle={animationStyle}
+                    effectStyle={effectStyle}
+                    slideProgress={slideState.slideProgress}
+                    transitionProgress={slideState.transitionProgress}
+                    isMulti={isMulti}
+                    baseOpacity={0.78}
                   />
-                  {isMulti && tp > 0 && transitionStyle !== 'none' && (
-                    <img
-                      key={`next-${nextSrc}`}
-                      src={nextSrc}
-                      alt="Visuel Suivant"
-                      style={nextStyle}
-                      className="absolute inset-0 w-full h-full object-cover transition-none"
-                    />
-                  )}
                   <div className="absolute inset-0 bg-[#0a0a12]/30 pointer-events-none" />
                 </>
               );
@@ -3558,6 +3688,19 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
               </button>
             </div>
           </div>
+
+          <InlineVisualStudioDrawer
+            slidesCount={Math.max(1, rawImageItems.length)}
+            pairIndex={transitionStudioModal.pairIndex}
+            transitionStyle={transitionStyle}
+            animationStyle={animationStyle}
+            effectStyle={effectStyle}
+            perPairTransitions={perPairTransitions}
+            onChangeGlobalTransition={updateTransitionStyle}
+            onChangePairTransition={updatePairTransition}
+            onChangeAnimation={updateAnimationStyle}
+            onChangeEffect={updateEffectStyle}
+          />
 
           {/* Export Audio, SRT & Video Bar */}
           <div className="p-4 bg-[#181825] rounded-xl border border-[#313244] space-y-2.5">
@@ -3797,6 +3940,22 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
         initialSubCategory={pickerConfig.initialSubCategory}
         allowInsertModeForText={pickerConfig.target === 'text'}
         onSelect={(item) => void handlePickedLibraryMedia(item)}
+      />
+
+      <VisualTransitionStudioModal
+        isOpen={transitionStudioModal.isOpen}
+        onClose={() => setTransitionStudioModal((prev) => ({ ...prev, isOpen: false }))}
+        slides={resolvedSlideItems}
+        initialPairIndex={transitionStudioModal.pairIndex}
+        initialAspectFormat={videoFormat}
+        transitionStyle={transitionStyle}
+        animationStyle={animationStyle}
+        effectStyle={effectStyle}
+        perPairTransitions={perPairTransitions}
+        onChangeGlobalTransition={updateTransitionStyle}
+        onChangePairTransition={updatePairTransition}
+        onChangeAnimation={updateAnimationStyle}
+        onChangeEffect={updateEffectStyle}
       />
     </div>
   );
