@@ -236,16 +236,16 @@
   box-shadow: none;
 }
 
-/* En-tête collant en verre transparent */
+/* En-tête collant opaque/givré pour éviter toute superposition visuelle avec le contenu scrollé */
 [data-visual-theme][data-has-wallpaper="true"] > header,
 [data-visual-theme][data-has-wallpaper="true"] > .sticky,
 [data-visual-theme][data-has-wallpaper="true"] header.bg-\[\#181825\]\/95,
 [data-visual-theme][data-has-wallpaper="true"] .bg-\[\#181825\]\/90 {
-  background-color: rgba(var(--vox-canvas-rgb), var(--vox-header-alpha, 0.16)) !important;
+  background-color: rgba(var(--vox-canvas-rgb), 0.94) !important;
   background-image: none;
-  -webkit-backdrop-filter: var(--vox-blur, none);
-  backdrop-filter: var(--vox-blur, none);
-  box-shadow: none;
+  -webkit-backdrop-filter: blur(14px) saturate(1.2);
+  backdrop-filter: blur(14px) saturate(1.2);
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
 }
 
 /* Champs de saisie, listes et zones profondes */
@@ -375,3 +375,260 @@
   color: var(--vox-text, #cdd6f4);
 }
 
+/* ============================================================================
+   Icônes animées d'exemple (Tiroir Transitions, Animations & Effets)
+   ============================================================================ */
+@keyframes voxDrawerSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes voxAnimFade {
+  0%, 20% { opacity: 0; }
+  45%, 75% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+@keyframes voxAnimZoomTrans {
+  0%, 15% { opacity: 0; transform: scale(0.65); }
+  45%, 75% { opacity: 1; transform: scale(1); }
+  100% { opacity: 0; transform: scale(1.18); }
+}
+
+@keyframes voxAnimSlideLeft {
+  0%, 15% { transform: translateX(100%); }
+  45%, 75% { transform: translateX(0%); }
+  100% { transform: translateX(-100%); }
+}
+
+@keyframes voxAnimSlideUp {
+  0%, 15% { transform: translateY(100%); }
+  45%, 75% { transform: translateY(0%); }
+  100% { transform: translateY(-100%); }
+}
+
+@keyframes voxAnimWipe {
+  0%, 15% { clip-path: inset(0 100% 0 0); }
+  45%, 75% { clip-path: inset(0 0% 0 0); }
+  100% { clip-path: inset(0 0 0 100%); }
+}
+
+@keyframes voxAnimFadeBlack {
+  0%, 15% { opacity: 0; }
+  42%, 58% { opacity: 1; }
+  85%, 100% { opacity: 0; }
+}
+
+@keyframes voxAnimCut {
+  0%, 48% { opacity: 0; }
+  50%, 98% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+@keyframes voxAnimKenBurnsIn {
+  0% { transform: scale(1); }
+  50% { transform: scale(1.26); }
+  100% { transform: scale(1); }
+}
+
+@keyframes voxAnimKenBurnsOut {
+  0% { transform: scale(1.26); }
+  50% { transform: scale(1); }
+  100% { transform: scale(1.26); }
+}
+
+@keyframes voxAnimPanLeft {
+  0% { transform: scale(1.2) translateX(8%); }
+  50% { transform: scale(1.2) translateX(-8%); }
+  100% { transform: scale(1.2) translateX(8%); }
+}
+
+@keyframes voxAnimPanRight {
+  0% { transform: scale(1.2) translateX(-8%); }
+  50% { transform: scale(1.2) translateX(8%); }
+  100% { transform: scale(1.2) translateX(-8%); }
+}
+
+@keyframes voxAnimFloat {
+  0%, 100% { transform: translateY(0px) scale(1.06); }
+  50% { transform: translateY(-3px) scale(1.11); }
+}
+
+@keyframes voxAnimGleam {
+  0% { transform: translateX(-140%) skewX(-20deg); }
+  60%, 100% { transform: translateX(220%) skewX(-20deg); }
+}
+
+@keyframes voxAnimJumpZoom {
+  0%, 100% { transform: scale(1.02); }
+  12% { transform: scale(1.24); }
+  32% { transform: scale(1.03); }
+  50% { transform: scale(1.24); }
+  70% { transform: scale(1.03); }
+}
+
+@keyframes voxAnimTremble {
+  0%, 100% { transform: scale(1.08) translate(0px, 0px); }
+  20% { transform: scale(1.08) translate(-2.5px, 1.5px); }
+  40% { transform: scale(1.08) translate(2.5px, -1.5px); }
+  60% { transform: scale(1.08) translate(-2px, -2px); }
+  80% { transform: scale(1.08) translate(2px, 2px); }
+}
+
+@keyframes voxAnimPulseBeat {
+  0%, 100% { transform: scale(1.02); }
+  50% { transform: scale(1.16); }
+}
+
+@keyframes voxAnimGlitch {
+  0%, 82%, 100% { transform: translate(0, 0); filter: none; }
+  84% { transform: translate(-3px, 1px); filter: hue-rotate(45deg) saturate(1.7); }
+  88% { transform: translate(3px, -1px); filter: hue-rotate(-45deg) saturate(1.7); }
+  92% { transform: translate(-2px, 0); }
+}
+
+@keyframes voxAnimFlash {
+  0%, 70%, 100% { opacity: 0; }
+  78% { opacity: 0.65; }
+  88% { opacity: 0.1; }
+}
+
+@keyframes voxAnimFadePulse {
+  0%, 100% { opacity: 0.12; }
+  50% { opacity: 0.58; }
+}
+
+@keyframes voxAnimVhsScan {
+  0% { background-position: 0 0; }
+  100% { background-position: 0 24px; }
+}
+
+@keyframes voxAnimWhipPan {
+  0%, 15% { transform: translateX(100%) scaleX(1.12); filter: blur(3px); }
+  45%, 75% { transform: translateX(0%) scaleX(1); filter: blur(0px); }
+  100% { transform: translateX(-100%) scaleX(1.12); filter: blur(3px); }
+}
+
+@keyframes voxAnimIris {
+  0%, 15% { clip-path: circle(0% at 50% 50%); }
+  50%, 80% { clip-path: circle(85% at 50% 50%); }
+  100% { clip-path: circle(0% at 50% 50%); }
+}
+
+@keyframes voxAnimSplitCurtain {
+  0%, 15% { clip-path: inset(0 50% 0 50%); }
+  48%, 78% { clip-path: inset(0 0% 0 0%); }
+  100% { clip-path: inset(0 50% 0 50%); }
+}
+
+@keyframes voxAnimBlurDissolve {
+  0%, 15% { opacity: 0; filter: blur(4px); }
+  45%, 75% { opacity: 1; filter: blur(0px); }
+  100% { opacity: 0; filter: blur(4px); }
+}
+
+@keyframes voxAnimKaleidoFlip {
+  0%, 15% { opacity: 0; transform: perspective(120px) rotateY(70deg) scale(0.8); }
+  45%, 75% { opacity: 1; transform: perspective(120px) rotateY(0deg) scale(1); }
+  100% { opacity: 0; transform: perspective(120px) rotateY(-70deg) scale(0.8); }
+}
+
+@keyframes voxAnimDutchTilt {
+  0%, 100% { transform: scale(1.16) rotate(-4deg); }
+  50% { transform: scale(1.16) rotate(4deg); }
+}
+
+@keyframes voxAnimVertigo {
+  0%, 100% { transform: scale(1.04) translateY(3%); }
+  50% { transform: scale(1.24) translateY(-3%); }
+}
+
+@keyframes voxAnimCraneUp {
+  0% { transform: scale(1.22) translateY(8%); }
+  50% { transform: scale(1.22) translateY(-8%); }
+  100% { transform: scale(1.22) translateY(8%); }
+}
+
+@keyframes voxAnimCraneDown {
+  0% { transform: scale(1.22) translateY(-8%); }
+  50% { transform: scale(1.22) translateY(8%); }
+  100% { transform: scale(1.22) translateY(-8%); }
+}
+
+@keyframes voxAnimHandheld {
+  0%, 100% { transform: scale(1.1) translate(0px, 0px) rotate(0deg); }
+  25% { transform: scale(1.12) translate(-2px, 1.5px) rotate(-1deg); }
+  50% { transform: scale(1.11) translate(1.5px, -2px) rotate(1deg); }
+  75% { transform: scale(1.12) translate(-1px, -1px) rotate(-0.5deg); }
+}
+
+@keyframes voxAnimOrbit {
+  0% { transform: scale(1.18) translate(3px, 0px) rotate(-1.5deg); }
+  25% { transform: scale(1.2) translate(0px, 3px) rotate(0deg); }
+  50% { transform: scale(1.18) translate(-3px, 0px) rotate(1.5deg); }
+  75% { transform: scale(1.2) translate(0px, -3px) rotate(0deg); }
+  100% { transform: scale(1.18) translate(3px, 0px) rotate(-1.5deg); }
+}
+
+@keyframes voxAnimSpinSlow {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@keyframes voxAnimRainFall {
+  0% { background-position: 0 0; }
+  100% { background-position: -12px 24px; }
+}
+
+@keyframes voxAnimSpinCut {
+  0%, 15% { opacity: 0; transform: scale(0.4) rotate(-180deg); }
+  45%, 75% { opacity: 1; transform: scale(1) rotate(0deg); }
+  100% { opacity: 0; transform: scale(0.4) rotate(180deg); }
+}
+
+@keyframes voxAnimCrtOff {
+  0%, 15% { clip-path: inset(0 0 0 0); opacity: 1; }
+  45% { clip-path: inset(48% 0 48% 0); opacity: 1; }
+  55%, 85% { clip-path: inset(0 0 0 0); opacity: 0; }
+  100% { opacity: 1; }
+}
+
+@keyframes voxAnimBounceV {
+  0%, 100% { transform: scale(1.1) translateY(3px); }
+  45% { transform: scale(1.14) translateY(-4px); }
+}
+
+@keyframes voxAnimSwingLR {
+  0%, 100% { transform: scale(1.14) translateX(-3px) rotate(-2.5deg); }
+  50% { transform: scale(1.14) translateX(3px) rotate(2.5deg); }
+}
+
+@keyframes voxAnimQuakeHard {
+  0%, 100% { transform: scale(1.14) translate(0px, 0px) rotate(0deg); }
+  15% { transform: scale(1.16) translate(-4px, 3px) rotate(-2deg); }
+  30% { transform: scale(1.16) translate(4px, -3px) rotate(2deg); }
+  45% { transform: scale(1.16) translate(-3px, -3px) rotate(-1.5deg); }
+  60% { transform: scale(1.16) translate(3px, 3px) rotate(1.5deg); }
+  75% { transform: scale(1.16) translate(-2px, 2px) rotate(-1deg); }
+}
+
+@keyframes voxAnimShockwave {
+  0% { transform: scale(0.2); opacity: 0.9; }
+  100% { transform: scale(1.45); opacity: 0; }
+}
+
+.vox-drawer-reveal {
+  animation: voxDrawerSlideIn 220ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vox-drawer-reveal {
+    animation: none !important;
+  }
+}

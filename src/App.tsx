@@ -20,6 +20,8 @@ import {
   EFFECT_OPTIONS,
   SubtitleAndVisualSettings,
   TRANSITION_OPTIONS,
+  getSubtitleBgColorRgba,
+  getSubtitleBorderColorRgba,
   loadSubtitleAndVisualSettings,
   saveSubtitleAndVisualSettings,
   mapSlamStyleToTranscription,
@@ -27,6 +29,8 @@ import {
   type SlideAnimationStyle,
   type SlideEffectStyle,
   type SlideTransitionStyle,
+  type SubtitleBgTintOption,
+  type SubtitleCornerStyleOption,
 } from './utils/subtitleSettings';
 import JSZip from 'jszip';
 import { OfflineIndicator } from './components/OfflineIndicator';
@@ -113,6 +117,7 @@ import type { BackingTrackInfo } from './components/BackgroundMusicStudio';
 import { AfricanRhythmStudio } from './components/AfricanRhythmStudio';
 import { KnowledgeBaseManager } from './components/KnowledgeBaseManager';
 import { UnifiedStudioWorkspace } from './components/UnifiedStudioWorkspace';
+import { KEMAN_SEAL_IMAGE_URL, KEMAN_SEAL_ANIMATED_GIF_URL } from './utils/kemanSeal';
 import { BackgroundMusicStudio } from './components/BackgroundMusicStudio';
 import { TranscriptionStudio, ProjectStudioLaunchContext } from './components/TranscriptionStudio';
 import { SlamPoetryStudio } from './components/SlamPoetryStudio';
@@ -1626,81 +1631,14 @@ export default function App() {
   const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
   const [isImmersiveExpanded, setIsImmersiveExpanded] = useState(false);
   const isFullscreen = isNativeFullscreen || isImmersiveExpanded;
-  const [showFullscreenHeader, setShowFullscreenHeader] = useState(false);
   const appContainerRef = useRef<HTMLDivElement | null>(null);
-  const touchStartYRef = useRef<number | null>(null);
 
   useEffect(() => {
-    if (!isFullscreen) {
-      setShowFullscreenHeader(false);
-      return;
-    }
-    setShowFullscreenHeader(false);
+    if (!isFullscreen) return;
     const el = appContainerRef.current;
     if (el) {
       el.scrollTop = 0;
     }
-
-    const canContainerScroll = () => {
-      const container = appContainerRef.current;
-      if (container) {
-        return container.scrollHeight > container.clientHeight + 8;
-      }
-      return document.documentElement.scrollHeight > window.innerHeight + 8;
-    };
-
-    const handleScroll = () => {
-      const containerTop = appContainerRef.current?.scrollTop ?? 0;
-      const winTop = window.scrollY || document.documentElement.scrollTop || 0;
-      const top = Math.max(containerTop, winTop);
-      if (top > 12) {
-        setShowFullscreenHeader(true);
-      } else if (top <= 4) {
-        setShowFullscreenHeader(false);
-      }
-    };
-
-    const handleWheel = (e: WheelEvent) => {
-      if (!canContainerScroll()) {
-        if (e.deltaY > 12) {
-          setShowFullscreenHeader(true);
-        } else if (e.deltaY < -12) {
-          setShowFullscreenHeader(false);
-        }
-      }
-    };
-
-    const handleTouchStart = (e: TouchEvent) => {
-      touchStartYRef.current = e.touches[0]?.clientY ?? null;
-    };
-
-    const handleTouchEnd = (e: TouchEvent) => {
-      if (touchStartYRef.current === null) return;
-      const endY = e.changedTouches[0]?.clientY ?? touchStartYRef.current;
-      const deltaY = touchStartYRef.current - endY;
-      touchStartYRef.current = null;
-      if (!canContainerScroll()) {
-        if (deltaY > 24) {
-          setShowFullscreenHeader(true);
-        } else if (deltaY < -24) {
-          setShowFullscreenHeader(false);
-        }
-      }
-    };
-
-    el?.addEventListener('scroll', handleScroll, { passive: true });
-    window.addEventListener('scroll', handleScroll, { passive: true });
-    window.addEventListener('wheel', handleWheel, { passive: true });
-    window.addEventListener('touchstart', handleTouchStart, { passive: true });
-    window.addEventListener('touchend', handleTouchEnd, { passive: true });
-
-    return () => {
-      el?.removeEventListener('scroll', handleScroll);
-      window.removeEventListener('scroll', handleScroll);
-      window.removeEventListener('wheel', handleWheel);
-      window.removeEventListener('touchstart', handleTouchStart);
-      window.removeEventListener('touchend', handleTouchEnd);
-    };
   }, [isFullscreen, hashRoute, currentView]);
 
   const isImmersiveExpandedRef = useRef(isImmersiveExpanded);
@@ -1763,27 +1701,26 @@ export default function App() {
     };
 
     const isAndroidWebView = Boolean(androidBridge?.setFullscreenMode);
-    const isStandalonePWA =
-      typeof window !== 'undefined' &&
-      (window.matchMedia?.('(display-mode: standalone)')?.matches ||
-        (window.navigator as { standalone?: boolean }).standalone === true);
-    const isTouchMobile =
-      typeof window !== 'undefined' &&
-      Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
 
     if (next) {
       setIsImmersiveExpanded(true);
-      // Sur mobile, PWA standalone ou WebView Android, le plein écran immersif CSS/natif évite
-      // la notification système persistante du navigateur qui recouvre et bloque la navigation haute.
-      if (!isAndroidWebView && !isStandalonePWA && !isTouchMobile) {
+      // Appelle l'API Fullscreen native avec navigationUI: 'hide' sur les navigateurs web/mobile
+      // pour masquer la barre réseau/état du téléphone ; sur APK Android le pont natif s'en charge.
+      if (!isAndroidWebView) {
         try {
           if (rootEl.requestFullscreen) {
-            await rootEl.requestFullscreen();
+            await rootEl.requestFullscreen({ navigationUI: 'hide' } as FullscreenOptions);
           } else if (rootEl.webkitRequestFullscreen) {
             await rootEl.webkitRequestFullscreen();
           }
         } catch {
-          // Si l'iframe ou le navigateur bloque l'API Fullscreen native, le mode immersif CSS reste actif
+          try {
+            if (rootEl.requestFullscreen) {
+              await rootEl.requestFullscreen();
+            }
+          } catch {
+            // Repli CSS immersif actif
+          }
         }
       }
     } else {
@@ -4277,7 +4214,7 @@ ${item.text}`;
   const panelBlurPx = Math.max(0, Math.min(20, appearanceConfig.panelBlur ?? 0));
   const blurCss = panelBlurPx > 0 ? `blur(${panelBlurPx}px) saturate(1.22)` : 'none';
 
-  const hideHeaderInFullscreen = isFullscreen && !showFullscreenHeader;
+  const hideHeaderInFullscreen = isFullscreen;
 
   return (
     <div
@@ -4296,7 +4233,7 @@ ${item.text}`;
       className={
         isFullscreen
           ? 'fixed inset-0 z-50 w-screen h-[100dvh] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] overflow-y-auto bg-[#181825] text-[#cdd6f4] flex flex-col font-sans'
-          : 'min-h-screen relative bg-[#181825] text-[#cdd6f4] flex flex-col font-sans'
+          : 'min-h-screen relative pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] bg-[#181825] text-[#cdd6f4] flex flex-col font-sans'
       }
     >
       {activeWallpaperUrl && (
@@ -4314,15 +4251,29 @@ ${item.text}`;
       )}
       <OfflineIndicator />
 
-      {/* Top Bar (masquée en plein écran tant qu'on ne scrolle pas vers le bas) */}
+      {/* Bouton discret flottant pour quitter le mode plein écran sans en-tête superposé */}
+      {isFullscreen && (
+        <button
+          type="button"
+          onClick={toggleFullscreen}
+          aria-label="Quitter le plein écran"
+          title="Quitter le plein écran"
+          className="fixed top-[max(0.5rem,env(safe-area-inset-top))] right-3 z-[60] min-h-[36px] px-2.5 py-1 rounded-xl bg-[#181825]/90 hover:bg-[#313244] border border-[#89b4fa]/45 text-[#89b4fa] backdrop-blur-md shadow-lg flex items-center gap-1.5 text-[11px] font-bold cursor-pointer"
+        >
+          <Minimize2 className="w-3.5 h-3.5" />
+          <span className="hidden sm:inline">Réduire</span>
+        </button>
+      )}
+
+      {/* Top Bar (totalement masquée en plein écran pour éviter toute superposition) */}
       {interfaceMode === 'hub' ? (
         <header
           aria-hidden={hideHeaderInFullscreen}
-          className={`flex items-center justify-between gap-4 px-3 sm:px-4 bg-[#181825]/95 sticky top-0 z-40 transition-all duration-300 ease-out overflow-hidden ${
+          className={
             hideHeaderInFullscreen
-              ? 'h-0 opacity-0 -translate-y-full border-b-0 pointer-events-none'
-              : 'h-14 opacity-100 translate-y-0 border-b border-[#313244]/60'
-          }`}
+              ? 'hidden'
+              : 'h-14 shrink-0 flex items-center justify-between gap-4 px-3 sm:px-4 bg-[#181825]/95 backdrop-blur-md sticky top-0 z-40 border-b border-[#313244]/60'
+          }
         >
           {hashRoute === 'home' ? (
             <>
@@ -4406,11 +4357,11 @@ ${item.text}`;
       ) : (
         <div
           aria-hidden={hideHeaderInFullscreen}
-          className={`flex items-center justify-between px-3 sm:px-4 bg-[#181825]/90 sticky top-0 z-40 transition-all duration-300 ease-out overflow-hidden ${
+          className={
             hideHeaderInFullscreen
-              ? 'h-0 py-0 opacity-0 -translate-y-full border-b-0 pointer-events-none'
-              : 'py-2 opacity-100 translate-y-0 border-b border-[#313244]/40'
-          }`}
+              ? 'hidden'
+              : 'shrink-0 flex items-center justify-between px-3 sm:px-4 py-2 bg-[#181825]/95 backdrop-blur-md sticky top-0 z-40 border-b border-[#313244]/40'
+          }
         >
           <div className="flex items-center gap-2">
             <select
@@ -4576,7 +4527,7 @@ ${item.text}`;
             isPWAInstalled={pwaInstall.isInstalled}
             onInstallPWA={handleInstallPWA}
             isFullscreen={isFullscreen}
-            showFullscreenHeader={showFullscreenHeader}
+            showFullscreenHeader={false}
           />
         )}
 
@@ -4835,8 +4786,14 @@ ${item.text}`;
                         : 'text-[#a6adc8] hover:text-[#cdd6f4] hover:bg-[#313244]/50'
                     }`}
                   >
-                    <Bot className="w-3.5 h-3.5" />
-                    <span>💬 Agent IA</span>
+                    <span className="w-4 h-4 rounded-full overflow-hidden ring-1 ring-amber-400/50 shrink-0 bg-black">
+                      <img
+                        src={homeMode === 'workspace' ? KEMAN_SEAL_ANIMATED_GIF_URL : KEMAN_SEAL_IMAGE_URL}
+                        alt="Keman AI"
+                        className={homeMode === 'workspace' ? 'w-full h-full object-cover object-center scale-[1.09]' : 'w-full h-full object-cover scale-[1.15]'}
+                      />
+                    </span>
+                    <span>Keman AI</span>
                   </button>
 
                   <button
@@ -4861,7 +4818,7 @@ ${item.text}`;
             )}
 
             {homeMode === 'workspace' && (
-              <ErrorBoundary moduleName="Agent IA" onResetToHome={() => { setCurrentView('home'); setHomeModeState('single'); }} onEmergencyBackup={() => saveSessionRecoverySnapshot(recoveryStateRef.current, { syncIdb: true })}>
+              <ErrorBoundary moduleName="Keman AI" onResetToHome={() => { setCurrentView('home'); setHomeModeState('single'); }} onEmergencyBackup={() => saveSessionRecoverySnapshot(recoveryStateRef.current, { syncIdb: true })}>
                 <UnifiedStudioWorkspace
                   currentText={text}
                   setCurrentText={setText}
@@ -7878,6 +7835,168 @@ ${item.text}`;
                 </div>
               </div>
 
+              {/* Opacité du fond, Teinte, Forme, Contour & Aperçu en direct */}
+              <div className="p-3.5 rounded-xl bg-[#11111b] border border-[#313244] space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold text-[#f59e0b]">
+                    Fond & Lisibilité des sous-titres
+                  </span>
+                  <span className="text-[11px] font-mono font-bold text-[#67e8f9]">
+                    Opacité fond : {subtitleVisualSettings.subtitleBgOpacity ?? 80}%
+                  </span>
+                </div>
+
+                <div className="space-y-2">
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={subtitleVisualSettings.subtitleBgOpacity ?? 80}
+                    onChange={(e) =>
+                      handleUpdateSubtitleVisualSettings({ subtitleBgOpacity: Number(e.target.value) })
+                    }
+                    aria-label="Opacité du fond des sous-titres"
+                    className="w-full accent-[#f59e0b] cursor-pointer"
+                  />
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {[
+                      { val: 0, label: '0% Transparent' },
+                      { val: 40, label: '40% Léger' },
+                      { val: 80, label: '80% Standard' },
+                      { val: 100, label: '100% Opaque' },
+                    ].map((preset) => (
+                      <button
+                        key={preset.val}
+                        type="button"
+                        onClick={() =>
+                          handleUpdateSubtitleVisualSettings(
+                            { subtitleBgOpacity: preset.val },
+                            `Opacité du fond réglée à ${preset.val}%.`
+                          )
+                        }
+                        className={`px-2 py-1 rounded-lg text-[10px] font-semibold border cursor-pointer transition-colors ${
+                          (subtitleVisualSettings.subtitleBgOpacity ?? 80) === preset.val
+                            ? 'bg-[#f59e0b] text-[#11111b] border-[#f59e0b]'
+                            : 'bg-[#181825] text-[#cdd6f4] border-[#313244] hover:border-[#f59e0b]/60'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-1">
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-semibold text-[#a6adc8] block">Couleur du fond</label>
+                    <select
+                      value={subtitleVisualSettings.subtitleBgTint || 'auto'}
+                      onChange={(e) =>
+                        handleUpdateSubtitleVisualSettings(
+                          { subtitleBgTint: e.target.value as SubtitleBgTintOption },
+                          'Couleur du fond enregistrée.'
+                        )
+                      }
+                      className="w-full min-h-[34px] px-2 py-1 rounded-lg bg-[#181825] border border-[#313244] text-xs text-[#cdd6f4] cursor-pointer"
+                    >
+                      <option value="auto">Auto (selon style)</option>
+                      <option value="black">Noir pur</option>
+                      <option value="obsidian">Obsidienne</option>
+                      <option value="amber">Ambre sombre</option>
+                      <option value="navy">Bleu nuit</option>
+                    </select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-semibold text-[#a6adc8] block">Forme du cadre</label>
+                    <select
+                      value={subtitleVisualSettings.subtitleCornerStyle || 'rounded'}
+                      onChange={(e) =>
+                        handleUpdateSubtitleVisualSettings(
+                          { subtitleCornerStyle: e.target.value as SubtitleCornerStyleOption },
+                          'Forme du cadre enregistrée.'
+                        )
+                      }
+                      className="w-full min-h-[34px] px-2 py-1 rounded-lg bg-[#181825] border border-[#313244] text-xs text-[#cdd6f4] cursor-pointer"
+                    >
+                      <option value="rounded">Arrondi doux</option>
+                      <option value="sharp">Rectangulaire</option>
+                      <option value="pill">Pilule</option>
+                    </select>
+                  </div>
+
+                  <label className="flex items-center gap-2 px-2.5 py-2 rounded-lg bg-[#181825] border border-[#313244] text-[11px] font-semibold text-[#cdd6f4] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={subtitleVisualSettings.subtitleOutline !== false}
+                      onChange={(e) =>
+                        handleUpdateSubtitleVisualSettings({ subtitleOutline: e.target.checked })
+                      }
+                      className="accent-[#f59e0b]"
+                    />
+                    <span>Contour & ombre texte</span>
+                  </label>
+
+                  <label className="flex items-center gap-2 px-2.5 py-2 rounded-lg bg-[#181825] border border-[#313244] text-[11px] font-semibold text-[#cdd6f4] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(subtitleVisualSettings.subtitleUppercase)}
+                      onChange={(e) =>
+                        handleUpdateSubtitleVisualSettings({ subtitleUppercase: e.target.checked })
+                      }
+                      className="accent-[#f59e0b]"
+                    />
+                    <span>Majuscules (MAJ.)</span>
+                  </label>
+                </div>
+
+                {/* Mini Aperçu en Direct */}
+                <div className="relative h-20 rounded-xl overflow-hidden bg-gradient-to-r from-[#2e1065] via-[#92400e] to-[#0f172a] border border-[#313244] flex items-center justify-center px-3">
+                  <div
+                    className={`px-4 py-1.5 font-black text-center transition-all ${
+                      subtitleVisualSettings.subtitleCornerStyle === 'sharp'
+                        ? 'rounded-sm'
+                        : subtitleVisualSettings.subtitleCornerStyle === 'pill'
+                        ? 'rounded-full'
+                        : 'rounded-xl'
+                    } ${(subtitleVisualSettings.subtitleBgOpacity ?? 80) > 5 ? 'backdrop-blur-sm border' : ''} ${
+                      subtitleVisualSettings.subtitleUppercase ? 'uppercase' : ''
+                    } ${
+                      subtitleVisualSettings.size === 'sm'
+                        ? 'text-xs'
+                        : subtitleVisualSettings.size === 'lg'
+                        ? 'text-base'
+                        : 'text-sm'
+                    }`}
+                    style={{
+                      backgroundColor: getSubtitleBgColorRgba(
+                        subtitleVisualSettings.slamStyle,
+                        subtitleVisualSettings.subtitleBgOpacity ?? 80,
+                        subtitleVisualSettings.subtitleBgTint || 'auto'
+                      ),
+                      borderColor: getSubtitleBorderColorRgba(
+                        subtitleVisualSettings.slamStyle,
+                        subtitleVisualSettings.subtitleBgOpacity ?? 80,
+                        subtitleVisualSettings.subtitleBgTint || 'auto'
+                      ),
+                      color:
+                        subtitleVisualSettings.slamStyle === 'gold_slam'
+                          ? '#fde68a'
+                          : subtitleVisualSettings.slamStyle === 'neon_cyan'
+                          ? '#e0f2fe'
+                          : '#ffffff',
+                      textShadow:
+                        subtitleVisualSettings.subtitleOutline !== false
+                          ? '0 2px 4px rgba(0,0,0,0.95), 0 0 2px rgba(0,0,0,0.95)'
+                          : '0 1px 2px rgba(0,0,0,0.5)',
+                    }}
+                  >
+                    Aperçu des sous-titres sur votre vidéo
+                  </div>
+                </div>
+              </div>
+
               {/* Transition Multi-Images & Calage Synchro */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="p-3 rounded-xl bg-[#11111b] border border-[#313244] space-y-2.5">
@@ -7948,6 +8067,21 @@ ${item.text}`;
                           ))}
                         </select>
                       </div>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 pt-0.5 text-[10px] text-[#a6adc8]">
+                      <span className="font-semibold">Valeur / Intensité ({subtitleVisualSettings.effectIntensity ?? 70}%) :</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={subtitleVisualSettings.effectIntensity ?? 70}
+                        onChange={(e) =>
+                          handleUpdateSubtitleVisualSettings({ effectIntensity: Number(e.target.value) })
+                        }
+                        aria-label="Intensité effet et animation"
+                        className="flex-1 max-w-[160px] accent-[#67e8f9] cursor-pointer"
+                      />
                     </div>
                   </div>
                   {!subtitleVisualSettings.autoFitSlidesToAudio && (

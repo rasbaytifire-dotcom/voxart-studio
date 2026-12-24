@@ -3,7 +3,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { getAllProjectsOffline, getAudioBlob, saveAudioBlob, saveProjectOffline } from './indexedDBStorage';
+import {
+  deleteMediaBlobByUri,
+  getAllProjectsOffline,
+  getAudioBlob,
+  getMediaBlobByUri,
+  IDB_MEDIA_PREFIX,
+  saveAudioBlob,
+  saveMediaBlob,
+  saveProjectOffline,
+} from './indexedDBStorage';
 import type {
   SlideAnimationStyle,
   SlideEffectStyle,
@@ -12,6 +21,10 @@ import type {
 
 export const SESSION_RECOVERY_STORAGE_KEY = 'voxart_session_recovery_v1';
 export const RECOVERY_VOICE_BLOB_KEY = 'recovery_active_voice_blob';
+export const RECOVERY_TRANS_SOURCE_KEY = 'recovery_trans_source_blob';
+export const RECOVERY_TRANS_VOICE_KEY = 'recovery_trans_voice_blob';
+export const RECOVERY_TRANS_MUSIC_KEY = 'recovery_trans_music_blob';
+export const TRANSCRIPTION_DRAFT_STORAGE_KEY = 'voxart_transcription_draft_v1';
 const IDB_RECOVERY_PROJECT_ID = 'active_session_recovery_v1';
 
 export const SLAM_PROJECT_DRAFT_PREFIX = 'voxart_slam_project_draft_v1_';
@@ -44,13 +57,60 @@ export interface SlamDraftSnapshot {
   transitionStyle?: SlideTransitionStyle;
   animationStyle?: SlideAnimationStyle;
   effectStyle?: SlideEffectStyle;
+  effectIntensity?: number;
   perPairTransitions?: Record<number, SlideTransitionStyle>;
+  perSlideDurations?: Record<number, number>;
+  perSlideStartTimes?: Record<number, number>;
   slideDurationSec?: number;
   autoFitSlidesToAudio?: boolean;
   voiceSourceTab?: 'tts' | 'upload' | 'library';
   activeVisualUrl?: string | null;
   activeVisualType?: 'image' | 'video' | null;
   visualMediaList?: VisualMediaItem[];
+  updatedAt: number;
+}
+
+export interface TranscriptionSegmentSnapshot {
+  start: number;
+  end: number;
+  text: string;
+}
+
+export interface TranscriptionGallerySnapshot {
+  id: string;
+  type: 'image' | 'video';
+  name: string;
+  idbUri: string;
+}
+
+export interface TranscriptionDraftSnapshot {
+  activeProjectName: string;
+  rawText: string;
+  segments: TranscriptionSegmentSnapshot[];
+  isVideo: boolean;
+  sourceFileName?: string | null;
+  sourceMimeType?: string | null;
+  hasSourceMediaBlob?: boolean;
+  hasVoiceoverBlob?: boolean;
+  voiceoverLabel?: string | null;
+  voiceoverDuration?: number;
+  voiceDelaySeconds?: number;
+  hasMusicBlob?: boolean;
+  selectedMusicId?: string;
+  customMusicName?: string | null;
+  musicDuration?: number;
+  originalAudioVolume?: number;
+  voiceVolume?: number;
+  musicVolume?: number;
+  videoAspectFormat?: '9:16' | '16:9' | '1:1';
+  burnSubtitlesInExport?: boolean;
+  coverImageLabel?: string | null;
+  coverImagePrompt?: string;
+  coverImageIdbUri?: string | null;
+  selectedVisualId?: string | null;
+  minSubtitleDuration?: number;
+  maxCharsPerLine?: number;
+  visualGalleryItems?: TranscriptionGallerySnapshot[];
   updatedAt: number;
 }
 
@@ -79,6 +139,7 @@ export interface SessionRecoverySnapshot {
   backingTrackTitle?: string;
   hasAudioDraftBlob?: boolean;
   slamDraft?: SlamDraftSnapshot;
+  transcriptionDraft?: TranscriptionDraftSnapshot;
 }
 
 export function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
@@ -311,6 +372,80 @@ export async function loadRecoveryVoiceBlob(): Promise<Blob | null> {
   }
 }
 
+export function saveTranscriptionDraftSnapshot(
+  draft: Omit<TranscriptionDraftSnapshot, 'updatedAt'>
+): void {
+  const fullDraft: TranscriptionDraftSnapshot = {
+    ...draft,
+    updatedAt: Date.now(),
+  };
+  safeLocalStorageSet(TRANSCRIPTION_DRAFT_STORAGE_KEY, JSON.stringify(fullDraft));
+  saveSessionRecoverySnapshot(
+    {
+      transcriptionDraft: fullDraft,
+    },
+    { syncIdb: true }
+  );
+}
+
+export function loadTranscriptionDraftSnapshot(): TranscriptionDraftSnapshot | null {
+  try {
+    const raw = safeLocalStorageGet(TRANSCRIPTION_DRAFT_STORAGE_KEY, '');
+    if (raw) {
+      const parsed = JSON.parse(raw) as TranscriptionDraftSnapshot;
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  const snap = loadSessionRecoverySnapshot();
+  return snap?.transcriptionDraft || null;
+}
+
+export function clearTranscriptionDraftSnapshot(): void {
+  if (typeof window !== 'undefined') {
+    try {
+      localStorage.removeItem(TRANSCRIPTION_DRAFT_STORAGE_KEY);
+    } catch {}
+  }
+  const existing = loadSessionRecoverySnapshot();
+  if (existing?.transcriptionDraft) {
+    saveSessionRecoverySnapshot({ transcriptionDraft: undefined }, { syncIdb: true });
+  }
+  void deleteRecoveryMediaBlob(RECOVERY_TRANS_SOURCE_KEY);
+  void deleteRecoveryMediaBlob(RECOVERY_TRANS_VOICE_KEY);
+  void deleteRecoveryMediaBlob(RECOVERY_TRANS_MUSIC_KEY);
+}
+
+export async function saveRecoveryMediaBlob(key: string, blob: Blob | null): Promise<string | null> {
+  if (!blob || blob.size === 0) return null;
+  try {
+    return await saveMediaBlob(key, blob);
+  } catch {
+    return null;
+  }
+}
+
+export async function loadRecoveryMediaBlob(keyOrUri: string): Promise<Blob | null> {
+  if (!keyOrUri) return null;
+  try {
+    const uri = keyOrUri.startsWith(IDB_MEDIA_PREFIX)
+      ? keyOrUri
+      : `${IDB_MEDIA_PREFIX}${keyOrUri}`;
+    return await getMediaBlobByUri(uri);
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteRecoveryMediaBlob(keyOrUri: string): Promise<void> {
+  if (!keyOrUri) return;
+  const uri = keyOrUri.startsWith(IDB_MEDIA_PREFIX)
+    ? keyOrUri
+    : `${IDB_MEDIA_PREFIX}${keyOrUri}`;
+  await deleteMediaBlobByUri(uri);
+}
+
 export function hasRecoverableWork(snapshot: SessionRecoverySnapshot | null): boolean {
   if (!snapshot) return false;
   if (snapshot.dismissedAt && snapshot.updatedAt <= snapshot.dismissedAt && !snapshot.crashedOrInterrupted) {
@@ -330,11 +465,24 @@ export function hasRecoverableWork(snapshot: SessionRecoverySnapshot | null): bo
         (slam.visualMediaList && slam.visualMediaList.length > 0) ||
         Boolean(slam.activeVisualUrl))
   );
+  const trans = snapshot.transcriptionDraft;
+  const hasTranscriptionWork = Boolean(
+    trans &&
+      (Boolean(trans.rawText?.trim()) ||
+        (trans.segments && trans.segments.length > 0) ||
+        Boolean(trans.hasSourceMediaBlob) ||
+        Boolean(trans.hasVoiceoverBlob) ||
+        Boolean(trans.hasMusicBlob) ||
+        (trans.visualGalleryItems && trans.visualGalleryItems.length > 0))
+  );
   const hasAudio = Boolean(snapshot.hasAudioDraftBlob);
-  if (snapshot.crashedOrInterrupted && (hasMainText || hasSlamText || hasSlamProgress || hasAudio || snapshot.hashRoute !== 'home')) {
+  if (
+    snapshot.crashedOrInterrupted &&
+    (hasMainText || hasSlamText || hasSlamProgress || hasTranscriptionWork || hasAudio || snapshot.hashRoute !== 'home')
+  ) {
     return true;
   }
-  return hasSlamText || hasSlamProgress || hasAudio;
+  return hasSlamText || hasSlamProgress || hasTranscriptionWork || hasAudio;
 }
 
 const IGNORED_GLOBAL_ERRORS = [

@@ -1139,6 +1139,100 @@ export async function compressAudioForVideoUpload(sourceBlob: Blob): Promise<Blo
 }
 
 /**
+ * Extracts and compresses audio locally into a lightweight mono 16 kHz MP3 for /api/transcribe.
+ * Shrinks 30–100 MB videos & WAVs down to ~0.5–4 MB so Cloud Run 32 MB limits and slow 4G resets are avoided.
+ */
+export async function prepareAudioBlobForTranscription(
+  sourceBlob: Blob,
+  sourceName = 'media'
+): Promise<{ blob: Blob; filename: string; extractedLocally: boolean }> {
+  const lowerName = (sourceName || '').toLowerCase();
+  const mime = (sourceBlob.type || '').toLowerCase();
+  const isVideoFile =
+    mime.startsWith('video/') || /\.(mp4|mov|webm|mkv|avi|m4v)$/i.test(lowerName);
+  const isSmallCompressedAudio =
+    !isVideoFile &&
+    (mime.includes('mpeg') ||
+      mime.includes('mp3') ||
+      mime.includes('mp4') ||
+      mime.includes('aac') ||
+      mime.includes('ogg') ||
+      /\.(mp3|m4a|aac|ogg)$/i.test(lowerName)) &&
+    sourceBlob.size <= 8 * 1024 * 1024;
+
+  if (isSmallCompressedAudio) {
+    return { blob: sourceBlob, filename: sourceName || 'audio.mp3', extractedLocally: false };
+  }
+
+  const AudioCtx =
+    typeof window !== 'undefined'
+      ? window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+      : undefined;
+
+  if (AudioCtx) {
+    const ctx = new AudioCtx();
+    try {
+      const ab = await sourceBlob.arrayBuffer();
+      const decoded = await ctx.decodeAudioData(ab.slice(0));
+      const targetRate = 16000;
+      const outFrames = Math.max(1, Math.ceil(decoded.duration * targetRate));
+      const offline = new OfflineAudioContext(1, outFrames, targetRate);
+      const src = offline.createBufferSource();
+      src.buffer = decoded;
+      src.connect(offline.destination);
+      src.start(0);
+      const monoBuffer = await offline.startRendering();
+
+      const monoInt16 = float32ToInt16(monoBuffer.getChannelData(0));
+      // Keep output comfortably under Gemini inlineData (~14 MB) & Cloud Run (32 MB) limits
+      const kbps = decoded.duration > 1500 ? 32 : 64;
+      const encoder = new Mp3Encoder(1, targetRate, kbps);
+      const chunkSize = 1152;
+      const mp3Parts: Uint8Array[] = [];
+
+      for (let i = 0; i < monoInt16.length; i += chunkSize) {
+        const encoded = encoder.encodeBuffer(monoInt16.subarray(i, i + chunkSize));
+        if (encoded.length > 0) {
+          mp3Parts.push(new Uint8Array(encoded));
+        }
+      }
+      const flushed = encoder.flush();
+      if (flushed.length > 0) {
+        mp3Parts.push(new Uint8Array(flushed));
+      }
+
+      const mp3Blob = new Blob(mp3Parts as BlobPart[], { type: 'audio/mpeg' });
+      if (mp3Blob.size > 0 && mp3Blob.size < sourceBlob.size) {
+        const cleanBase =
+          (sourceName || 'transcription')
+            .replace(/\.(mp4|mov|webm|mkv|avi|m4v|wav|mp3|m4a|ogg|aac|bin)$/i, '')
+            .trim() || 'transcription';
+        return {
+          blob: mp3Blob,
+          filename: `${cleanBase}.mp3`,
+          extractedLocally: true,
+        };
+      }
+    } catch (decodeErr) {
+      console.warn('Local transcription audio extraction fallback:', decodeErr);
+    } finally {
+      ctx.close().catch(() => {});
+    }
+  }
+
+  // Guard against Cloud Run's hard 32 MB HTTP request payload limit if extraction failed
+  if (sourceBlob.size > 28 * 1024 * 1024) {
+    const sizeMb = (sourceBlob.size / (1024 * 1024)).toFixed(1);
+    throw new Error(
+      `Ce fichier (${sizeMb} Mo) dépasse la limite de transfert serveur (28 Mo) et sa piste audio n'a pas pu être extraite localement. Importez directement la piste audio (.mp3/.m4a) ou une vidéo plus courte.`
+    );
+  }
+
+  return { blob: sourceBlob, filename: sourceName || 'media.bin', extractedLocally: false };
+}
+
+/**
  * Fetches an audio data URL / URL, converts it to a true 16-bit PCM WAV Blob
  * with RIFF LIST INFO tags, and downloads it as `<name>.wav`.
  */

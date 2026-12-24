@@ -78,7 +78,7 @@ export const ROUTE_TITLES: Record<AppRouteId, string> = {
   slam_poetry: 'Slam & Poésie',
   music_rhythm: 'Atelier Rythmes',
   music_mixer: 'Fond Sonore & Mixage',
-  ai_assistant: 'Assistant Créatif',
+  ai_assistant: 'Keman AI · par RidiaLArt',
   ai_knowledge: 'Base de Connaissance',
   library: 'Bibliothèque',
   settings: 'Réglages',
@@ -170,14 +170,14 @@ export const HUB_CATEGORIES: HubCategoryItem[] = [
   {
     id: 'ai',
     title: 'Création & Savoir',
-    subtitle: 'Assistant · Documents',
+    subtitle: 'Keman AI · Base de Connaissance',
     accent: '#cba6f7',
     iconName: 'bot',
     subcategories: [
       {
         route: 'ai_assistant',
-        title: 'Assistant Créatif',
-        description: 'Rédiger des scripts, scénarios ou prompts visuels et les envoyer au studio.',
+        title: 'Keman AI · par RidiaLArt',
+        description: 'Prompts sénégalais & africains sans clichés, oralité vocale et scénarios.',
         iconName: 'bot',
       },
       {

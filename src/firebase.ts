@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { initializeApp } from 'firebase/app';
 import {
   initializeFirestore,
@@ -5,7 +6,15 @@ import {
   doc,
   setLogLevel,
 } from 'firebase/firestore';
-import { getAuth, signInAnonymously } from 'firebase/auth';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  signInAnonymously,
+  signInWithPopup,
+  signOut,
+  type User,
+} from 'firebase/auth';
 import firebaseConfig from '../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
@@ -24,6 +33,10 @@ export const db = initializeFirestore(
 setLogLevel('error');
 
 export const auth = getAuth(app);
+export const ADMIN_EMAIL = 'rasbaytifire@gmail.com';
+
+const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export enum OperationType {
   CREATE = 'create',
@@ -101,6 +114,63 @@ export function isCloudOnline(): boolean {
   return navigator.onLine !== false;
 }
 
+export function isVerifiedContributor(user: User | null | undefined): boolean {
+  return Boolean(user && !user.isAnonymous && user.emailVerified);
+}
+
+export function isAdminUser(user: User | null | undefined): boolean {
+  return Boolean(
+    user &&
+      !user.isAnonymous &&
+      user.emailVerified &&
+      user.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase()
+  );
+}
+
+export function getPublicDisplayName(user: User | null | undefined): string {
+  if (!user || user.isAnonymous) return 'Visiteur';
+  if (user.displayName && user.displayName.trim()) {
+    return user.displayName.trim().slice(0, 80);
+  }
+  if (user.email) {
+    return user.email.split('@')[0].slice(0, 50);
+  }
+  return 'Contributeur';
+}
+
+export async function signInWithGoogle(): Promise<User> {
+  const result = await signInWithPopup(auth, googleProvider);
+  return result.user;
+}
+
+export async function signOutUser(): Promise<void> {
+  await signOut(auth);
+}
+
+export function useFirebaseAuth() {
+  const [user, setUser] = useState<User | null>(auth.currentUser);
+  const [authReady, setAuthReady] = useState<boolean>(false);
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+    });
+    return unsubscribe;
+  }, []);
+
+  return {
+    user,
+    authReady,
+    isSignedIn: Boolean(user && !user.isAnonymous),
+    isVerified: isVerifiedContributor(user),
+    isAdmin: isAdminUser(user),
+    displayName: getPublicDisplayName(user),
+    signInWithGoogle,
+    signOutUser,
+  };
+}
+
 // Startup connectivity check per SDK guidelines
 async function testConnection() {
   if (!isCloudOnline()) return;
@@ -117,7 +187,7 @@ void testConnection();
 
 let pendingAuthPromise: Promise<void> | null = null;
 
-// Helper to ensure anonymous auth for cloud storage access
+// Helper to ensure anonymous auth for passive cloud reads when not signed in with Google
 export async function ensureAuth(): Promise<void> {
   if (auth.currentUser || !isCloudOnline()) return;
   if (pendingAuthPromise) return pendingAuthPromise;
@@ -127,7 +197,7 @@ export async function ensureAuth(): Promise<void> {
       await signInAnonymously(auth);
     } catch (e: any) {
       if (e?.code === 'auth/admin-restricted-operation' || e?.code === 'auth/network-request-failed') {
-        // Expected when anonymous auth is disabled in console or offline; public firestore rules permit read/write.
+        // Expected when anonymous auth is disabled in console or offline; indexed chunks remain readable.
       } else {
         console.warn('Firebase auth warning:', e);
       }

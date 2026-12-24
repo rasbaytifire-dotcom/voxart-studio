@@ -6,20 +6,26 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { 
   Sparkles, Send, X, RefreshCw, Paperclip, Film, 
-  Image as ImageIcon, Settings, Volume2, Copy, Check, Square, Mic, Key, ShieldCheck, AlertCircle
+  Image as ImageIcon, Music, Settings, Volume2, Copy, Check, Square, Mic, Key, ShieldCheck, AlertCircle, BookOpen,
+  ThumbsUp, ThumbsDown, MessageSquarePlus
 } from 'lucide-react';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { useApiAuth, authFetch, apiAuthStore, safeJsonResponse } from '../services/apiAuth';
+import { retrieveKnowledgeContext } from '../services/knowledgeRag';
+import { useFirebaseAuth } from '../firebase';
+import { submitKemanFeedback, submitKnowledgeProposal } from '../services/kemanModeration';
+import { KEMAN_SEAL_IMAGE_URL, KEMAN_SEAL_ANIMATED_GIF_URL } from '../utils/kemanSeal';
+import { KemanSealIntroModal } from './KemanSealIntroModal';
+import {
+  getDefaultAttachmentPrompt,
+  readChatMediaAttachment,
+  type KemanMediaAttachment,
+} from '../utils/mediaAttachment';
 
 interface ChatMessage {
   role: 'user' | 'model';
   content: string;
-  attachment?: {
-    mimeType: string;
-    data: string;
-    name: string;
-    type: 'image' | 'video';
-  };
+  attachment?: KemanMediaAttachment;
 }
 
 interface AIAgentChatProps {
@@ -39,15 +45,122 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
 }) => {
   const { apiKey: centralizedKey, isValidKey, setApiKey: setCentralizedKey, backendStatus } = useApiAuth();
   const [isOpen, setIsOpen] = useState(false);
+  const [showSealIntro, setShowSealIntro] = useState(false);
   const [showKeyConfig, setShowKeyConfig] = useState(false);
   const [keyInputVal, setKeyInputVal] = useState('');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
-  const [attachment, setAttachment] = useState<{ mimeType: string; data: string; name: string; type: 'image' | 'video' } | null>(null);
+  const [attachment, setAttachment] = useState<KemanMediaAttachment | null>(null);
   
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [speakingIndex, setSpeakingIndex] = useState<number | null>(null);
+  const [useKnowledgeBase, setUseKnowledgeBase] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('voxart_use_knowledge_base') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+
+  const { isVerified, signInWithGoogle } = useFirebaseAuth();
+  const [feedbackRatings, setFeedbackRatings] = useState<Record<number, 'up' | 'down'>>({});
+  const [correctionIdx, setCorrectionIdx] = useState<number | null>(null);
+  const [correctionNote, setCorrectionNote] = useState('');
+  const [isSubmittingFeedback, setIsSubmittingFeedback] = useState(false);
+
+  const toggleKnowledgeBase = () => {
+    setUseKnowledgeBase(prev => {
+      const next = !prev;
+      try {
+        localStorage.setItem('voxart_use_knowledge_base', String(next));
+      } catch {}
+      addToast(
+        next ? 'Base de Connaissance activée pour le chat.' : 'Base de Connaissance désactivée pour le chat.',
+        'info'
+      );
+      return next;
+    });
+  };
+
+  const getPrecedingUserPrompt = (modelMsgIndex: number): string => {
+    for (let i = modelMsgIndex - 1; i >= 0; i--) {
+      if (messages[i]?.role === 'user' && messages[i]?.content) {
+        return messages[i].content;
+      }
+    }
+    return 'Question Keman AI';
+  };
+
+  const ensureContributorSignedIn = async (): Promise<boolean> => {
+    if (isVerified) return true;
+    try {
+      const user = await signInWithGoogle();
+      if (!user.emailVerified) return false;
+      addToast('Connecté avec Google !', 'success');
+      return true;
+    } catch {
+      addToast('Connexion Google requise pour envoyer un retour.', 'info');
+      return false;
+    }
+  };
+
+  const handleQuickFeedback = async (idx: number, modelReply: string, rating: 'up' | 'down') => {
+    if (rating === 'down') {
+      setCorrectionIdx(prev => (prev === idx ? null : idx));
+      return;
+    }
+    const ok = await ensureContributorSignedIn();
+    if (!ok) return;
+    try {
+      await submitKemanFeedback({
+        rating: 'up',
+        userPrompt: getPrecedingUserPrompt(idx),
+        modelReply,
+      });
+      setFeedbackRatings(prev => ({ ...prev, [idx]: 'up' }));
+      addToast('Merci ! Avis positif enregistré.', 'success');
+    } catch (err: any) {
+      addToast(err?.message || "Impossible d'enregistrer votre avis.", 'error');
+    }
+  };
+
+  const handleSubmitCorrection = async (idx: number, modelReply: string) => {
+    if (correctionNote.trim().length < 5) {
+      addToast('Précisez la correction en quelques mots.', 'info');
+      return;
+    }
+    const ok = await ensureContributorSignedIn();
+    if (!ok) return;
+    setIsSubmittingFeedback(true);
+    const userPrompt = getPrecedingUserPrompt(idx);
+    try {
+      await submitKemanFeedback({
+        rating: 'down',
+        userPrompt,
+        modelReply,
+        correctionNote: correctionNote.trim(),
+      });
+      if (correctionNote.trim().length >= 10) {
+        await submitKnowledgeProposal({
+          title: `Correction : ${userPrompt.slice(0, 60)}`,
+          category: 'axes',
+          content: correctionNote.trim(),
+          sourceType: 'correction',
+          originalQuestion: userPrompt,
+          aiReply: modelReply,
+        });
+      }
+      setFeedbackRatings(prev => ({ ...prev, [idx]: 'down' }));
+      setCorrectionIdx(null);
+      setCorrectionNote('');
+      addToast('Correction envoyée pour validation admin !', 'success');
+    } catch (err: any) {
+      addToast(err?.message || "Erreur lors de l'envoi.", 'error');
+    } finally {
+      setIsSubmittingFeedback(false);
+    }
+  };
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -107,31 +220,23 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
     return blocks.length > 0 ? blocks : [{ type: 'text', content }];
   };
 
-  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
 
-    const isVideo = file.type.startsWith('video/');
-    const isImage = file.type.startsWith('image/');
-
-    if (!isVideo && !isImage) {
-      addToast("Veuillez importer un fichier image ou vidéo valide.", "error");
-      return;
+    try {
+      const nextAttachment = await readChatMediaAttachment(file);
+      setAttachment(nextAttachment);
+      addToast(
+        nextAttachment.type === 'audio'
+          ? `Audio "${file.name}" attaché pour analyse sonore.`
+          : `Média "${file.name}" attaché pour analyse.`,
+        'success'
+      );
+    } catch (err: any) {
+      addToast(err?.message || "Veuillez importer un fichier image, audio ou vidéo valide.", "error");
     }
-
-    const reader = new FileReader();
-    reader.onload = () => {
-      const base64String = (reader.result as string).split(',')[1];
-      setAttachment({
-        mimeType: file.type,
-        data: base64String,
-        name: file.name,
-        type: isVideo ? 'video' : 'image'
-      });
-      addToast(`Média "${file.name}" attaché pour analyse.`, "success");
-    };
-    reader.readAsDataURL(file);
-    e.target.value = '';
   };
 
   const handleSend = async (textToSend?: string) => {
@@ -140,7 +245,7 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
 
     const userMessage: ChatMessage = { 
       role: 'user', 
-      content: query || (attachment ? `Analyse ce fichier ${attachment.type === 'video' ? 'vidéo' : 'image'} (${attachment.name})` : ''),
+      content: query || (attachment ? getDefaultAttachmentPrompt(attachment) : ''),
       attachment: attachment || undefined
     };
     
@@ -154,6 +259,15 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
     const effectiveKey = (centralizedKey && centralizedKey.trim()) || (apiKey && apiKey.trim()) || apiAuthStore.getKey();
 
     try {
+      let knowledgeContext: Array<{ title: string; category: string; content: string; referenceImage?: string }> = [];
+      if (useKnowledgeBase && query) {
+        try {
+          knowledgeContext = await retrieveKnowledgeContext(query, effectiveKey, 3);
+        } catch {
+          knowledgeContext = [];
+        }
+      }
+
       const res = await authFetch('/api/chat', {
         method: 'POST',
         headers: { 
@@ -162,6 +276,7 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
         body: JSON.stringify({
           messages: newMessages,
           currentText: currentText,
+          knowledgeContext,
           apiKey: effectiveKey
         })
       }, effectiveKey);
@@ -239,11 +354,13 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
       {!isOpen && (
         <button
           onClick={() => setIsOpen(true)}
-          className="fixed bottom-6 right-6 z-50 group flex items-center gap-2 bg-[#1e1e2e] hover:bg-[#28293d] text-[#cdd6f4] px-3.5 py-3 rounded-full shadow-2xl hover:scale-105 active:scale-95 transition-all duration-300 font-medium border border-[#45475a]"
-          title="Ouvrir la discussion IA"
+          className="fixed bottom-6 right-6 z-50 group flex items-center gap-2 bg-[#1e1e2e] hover:bg-[#28293d] text-[#cdd6f4] pl-2 pr-3.5 py-2 rounded-full shadow-2xl hover:scale-105 active:scale-95 transition-all duration-300 font-medium border border-amber-400/35"
+          title="Ouvrir Keman AI · par RidiaLArt"
         >
-          <Sparkles className="w-4 h-4 text-[#89b4fa]" />
-          <span className="text-xs font-semibold">Discussion IA</span>
+          <span className="w-7 h-7 rounded-full overflow-hidden ring-1 ring-amber-400/50 shrink-0 bg-black">
+            <img src={KEMAN_SEAL_ANIMATED_GIF_URL} alt="Keman AI" className="w-full h-full object-cover object-center scale-[1.09]" />
+          </span>
+          <span className="text-xs font-semibold">Keman AI</span>
         </button>
       )}
 
@@ -253,9 +370,16 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
           {/* Header */}
           <div className="flex items-center justify-between px-4 py-2.5 bg-[#181825] border-b border-[#313244]">
             <div className="flex items-center gap-2">
-              <Sparkles className="w-4 h-4 text-[#89b4fa]" />
-              <span className="text-xs font-bold text-[#cdd6f4]">Discussion IA</span>
-              <span className="text-[10px] text-[#a6adc8] font-mono">Gemini Flash</span>
+              <button
+                type="button"
+                onClick={() => setShowSealIntro(true)}
+                className="w-6 h-6 rounded-full overflow-hidden ring-1 ring-amber-400/45 shrink-0 bg-black cursor-pointer hover:scale-105 transition-transform"
+                title="Voir l'animation d'apparition du sceau Keman AI"
+              >
+                <img src={KEMAN_SEAL_ANIMATED_GIF_URL} alt="Keman AI" className="w-full h-full object-cover object-center scale-[1.09]" />
+              </button>
+              <span className="text-xs font-bold text-[#cdd6f4]">Keman AI</span>
+              <span className="text-[10px] text-[#a6adc8] font-mono">par RidiaLArt</span>
 
               {/* Centralized Key Status Badge */}
               {(isValidKey || backendStatus.hasKey) ? (
@@ -281,6 +405,19 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
               )}
             </div>
             <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={toggleKnowledgeBase}
+                className={`px-2 py-1 rounded-lg text-[10px] font-semibold flex items-center gap-1 transition-all border ${
+                  useKnowledgeBase
+                    ? 'bg-[#89b4fa]/15 text-[#89b4fa] border-[#89b4fa]/30 hover:bg-[#89b4fa]/25'
+                    : 'bg-transparent text-[#6c7086] border-transparent hover:bg-white/10 hover:text-[#a6adc8]'
+                }`}
+                title={useKnowledgeBase ? 'Base de Connaissance activée (cliquer pour couper)' : 'Base de Connaissance désactivée (cliquer pour activer)'}
+              >
+                <BookOpen className="w-3 h-3" />
+                <span>{useKnowledgeBase ? 'Base ON' : 'Base OFF'}</span>
+              </button>
               <button
                 onClick={() => setShowKeyConfig(prev => !prev)}
                 className={`p-1.5 rounded-lg transition-all ${
@@ -361,11 +498,18 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
           {/* Messages Body */}
           <div className="flex-1 overflow-y-auto p-4 space-y-3.5 bg-[#11111b]/50">
             {messages.length === 0 ? (
-              <div className="h-full flex flex-col items-center justify-center text-center p-4 space-y-2">
-                <Sparkles className="w-8 h-8 text-[#89b4fa]/60 mb-1" />
-                <div className="text-xs font-bold text-[#cdd6f4]">Que souhaitez-vous explorer ?</div>
+              <div className="h-full flex flex-col items-center justify-center text-center p-4 space-y-2.5">
+                <button
+                  type="button"
+                  onClick={() => setShowSealIntro(true)}
+                  title="Lire l'animation d'apparition du sceau Keman AI"
+                  className="w-20 h-20 rounded-full overflow-hidden ring-2 ring-amber-400/55 shadow-xl bg-black mb-0.5 cursor-pointer hover:scale-105 transition-transform"
+                >
+                  <img src={KEMAN_SEAL_ANIMATED_GIF_URL} alt="Sceau Keman AI by RidiaLArt" className="w-full h-full object-cover object-center scale-[1.09]" />
+                </button>
+                <div className="text-xs font-bold text-[#cdd6f4]">Keman AI · par RidiaLArt</div>
                 <div className="text-[11px] text-[#a6adc8]">
-                  Présentez une idée pour analyse ou demandez un script vocal formaté en un bloc avec son ton adapté.
+                  Prompts visuels sénégalais & africains sans clichés, scripts d’oralité et analyse créative.
                 </div>
               </div>
             ) : (
@@ -378,11 +522,15 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
                     key={idx}
                     className={`flex gap-2.5 items-start ${msg.role === 'user' ? 'flex-row-reverse' : 'flex-row'}`}
                   >
-                    <div className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 text-[10px] ${
-                      msg.role === 'user' ? 'bg-[#cba6f7]/20 text-[#cba6f7] border border-[#cba6f7]/30' : 'bg-[#89b4fa]/20 text-[#89b4fa] border border-[#89b4fa]/30'
-                    }`}>
-                      {msg.role === 'user' ? 'Vous' : <Sparkles className="w-3 h-3" />}
-                    </div>
+                    {msg.role === 'user' ? (
+                      <div className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0 text-[10px] bg-[#cba6f7]/20 text-[#cba6f7] border border-[#cba6f7]/30">
+                        Vous
+                      </div>
+                    ) : (
+                      <div className="w-6 h-6 rounded-full overflow-hidden shrink-0 ring-1 ring-amber-400/40 bg-black">
+                        <img src={KEMAN_SEAL_IMAGE_URL} alt="Keman AI" className="w-full h-full object-cover scale-[1.15]" />
+                      </div>
+                    )}
 
                     <div className={`max-w-[85%] rounded-2xl text-xs leading-relaxed ${
                       msg.role === 'user'
@@ -390,9 +538,24 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
                         : 'text-[#cdd6f4] space-y-2 w-full'
                     }`}>
                       {msg.attachment && (
-                        <div className="p-1.5 rounded-lg bg-black/40 border border-white/10 flex items-center gap-1.5 text-[11px] font-mono mb-1.5">
-                          {msg.attachment.type === 'video' ? <Film className="w-3.5 h-3.5 text-[#89b4fa]" /> : <ImageIcon className="w-3.5 h-3.5 text-[#a6e3a1]" />}
-                          <span className="truncate text-white">{msg.attachment.name}</span>
+                        <div className="p-1.5 rounded-lg bg-black/40 border border-white/10 space-y-1.5 text-[11px] font-mono mb-1.5">
+                          <div className="flex items-center gap-1.5">
+                            {msg.attachment.type === 'video' ? (
+                              <Film className="w-3.5 h-3.5 text-[#89b4fa]" />
+                            ) : msg.attachment.type === 'audio' ? (
+                              <Music className="w-3.5 h-3.5 text-amber-300" />
+                            ) : (
+                              <ImageIcon className="w-3.5 h-3.5 text-[#a6e3a1]" />
+                            )}
+                            <span className="truncate text-white">{msg.attachment.name}</span>
+                          </div>
+                          {msg.attachment.type === 'audio' && (
+                            <audio
+                              controls
+                              src={`data:${msg.attachment.mimeType};base64,${msg.attachment.data}`}
+                              className="w-full h-7"
+                            />
+                          )}
                         </div>
                       )}
 
@@ -508,6 +671,59 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
                               <span>🎙️ Coller dans Studio Vocal</span>
                             </button>
                           )}
+
+                          <div className="ml-auto flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleQuickFeedback(idx, msg.content, 'up')}
+                              className={`p-1 rounded transition-all ${
+                                feedbackRatings[idx] === 'up' ? 'bg-emerald-500/20 text-emerald-300' : 'hover:bg-[#313244] hover:text-emerald-300'
+                              }`}
+                              title="Bonne réponse"
+                            >
+                              <ThumbsUp className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleQuickFeedback(idx, msg.content, 'down')}
+                              className={`p-1 rounded transition-all flex items-center gap-0.5 ${
+                                correctionIdx === idx || feedbackRatings[idx] === 'down' ? 'bg-amber-500/20 text-amber-300' : 'hover:bg-[#313244] hover:text-amber-300'
+                              }`}
+                              title="Corriger / enrichir"
+                            >
+                              <ThumbsDown className="w-3 h-3" />
+                              <MessageSquarePlus className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {msg.role === 'model' && correctionIdx === idx && (
+                        <div className="mt-1.5 p-2.5 rounded-xl bg-[#11111b] border border-amber-500/30 space-y-2 text-[11px]">
+                          <textarea
+                            rows={2}
+                            value={correctionNote}
+                            onChange={(e) => setCorrectionNote(e.target.value)}
+                            placeholder="Correction wolof, culturelle ou visuelle à proposer..."
+                            className="w-full p-2 rounded-lg bg-[#1e1e2e] border border-[#313244] text-[#cdd6f4] text-[11px] focus:outline-none focus:border-[#89b4fa]"
+                          />
+                          <div className="flex justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setCorrectionIdx(null)}
+                              className="px-2 py-1 rounded-lg bg-[#313244] text-[#a6adc8]"
+                            >
+                              Annuler
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleSubmitCorrection(idx, msg.content)}
+                              disabled={isSubmittingFeedback}
+                              className="px-2.5 py-1 rounded-lg bg-amber-500 text-[#11111b] font-bold disabled:opacity-50"
+                            >
+                              {isSubmittingFeedback ? 'Envoi...' : isVerified ? 'Envoyer' : 'Google & Envoyer'}
+                            </button>
+                          </div>
                         </div>
                       )}
                     </div>
@@ -518,8 +734,8 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
 
             {isLoading && (
               <div className="flex gap-2.5 items-start">
-                <div className="w-6 h-6 rounded-lg bg-[#89b4fa]/20 text-[#89b4fa] border border-[#89b4fa]/30 flex items-center justify-center shrink-0">
-                  <Sparkles className="w-3 h-3" />
+                <div className="w-6 h-6 rounded-full overflow-hidden ring-1 ring-amber-400/45 bg-black shrink-0">
+                  <img src={KEMAN_SEAL_ANIMATED_GIF_URL} alt="Keman AI" className="w-full h-full object-cover object-center scale-[1.09]" />
                 </div>
                 <div className="bg-[#313244] p-2.5 rounded-2xl rounded-tl-none text-xs text-[#a6adc8] flex items-center gap-2">
                   <RefreshCw className="w-3 h-3 animate-spin text-[#89b4fa]" />
@@ -534,7 +750,13 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
           {attachment && (
             <div className="px-3 py-1.5 bg-[#181825] border-t border-[#313244] flex items-center justify-between text-xs">
               <div className="flex items-center gap-2 text-[#cdd6f4]">
-                {attachment.type === 'video' ? <Film className="w-3.5 h-3.5 text-[#89b4fa]" /> : <ImageIcon className="w-3.5 h-3.5 text-[#a6e3a1]" />}
+                {attachment.type === 'video' ? (
+                  <Film className="w-3.5 h-3.5 text-[#89b4fa]" />
+                ) : attachment.type === 'audio' ? (
+                  <Music className="w-3.5 h-3.5 text-amber-300" />
+                ) : (
+                  <ImageIcon className="w-3.5 h-3.5 text-[#a6e3a1]" />
+                )}
                 <span className="truncate font-mono text-[11px] max-w-[260px]">{attachment.name}</span>
               </div>
               <button
@@ -552,13 +774,13 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
               type="file"
               ref={fileInputRef}
               onChange={handleFileSelect}
-              accept="image/*,video/*"
+              accept="image/*,video/*,audio/*"
               className="hidden"
             />
             <button
               onClick={() => fileInputRef.current?.click()}
               className="p-2 rounded-xl text-[#a6adc8] hover:text-[#89b4fa] hover:bg-[#313244] transition-all shrink-0"
-              title="Attacher un fichier"
+              title="Attacher une image, un audio ou une vidéo"
             >
               <Paperclip className="w-4 h-4" />
             </button>
@@ -586,6 +808,7 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
           </div>
         </div>
       )}
+      <KemanSealIntroModal isOpen={showSealIntro} onClose={() => setShowSealIntro(false)} />
     </>
   );
 };

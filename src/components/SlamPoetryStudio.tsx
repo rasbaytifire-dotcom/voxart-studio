@@ -33,6 +33,7 @@ import {
   Tag,
   Layers,
   Wand2,
+  Copy,
 } from 'lucide-react';
 import { TextToneBadge } from './TextToneBadge';
 import { detectTextToneRealTime } from '../utils/textToneDetector';
@@ -87,6 +88,14 @@ import {
   triggerSafeDownload,
 } from '../utils/audioExport';
 import { compileSlamVideoInBrowser } from '../utils/clientVideoCompiler';
+import {
+  KEMAN_SEAL_IMAGE_URL,
+  KEMAN_SEAL_ANIMATED_GIF_URL,
+  KEMAN_SEAL_INTRO_VIDEO_URL,
+  drawKemanSealOverlay,
+  loadKemanSealImage,
+  stampKemanSealOnImageUrl,
+} from '../utils/kemanSeal';
 import { renderStudioMixWithDucking } from '../utils/audioDuckingEngine';
 import { SlamPoetryEditor } from './SlamPoetryEditor';
 import { LiteraryExpertAssistant } from './LiteraryExpertAssistant';
@@ -111,15 +120,25 @@ import {
 } from '../utils/sessionRecovery';
 import {
   computeActiveSlideState,
+  computeSlideTimelineSlots,
+  duplicateSlideRecordIndex,
   getAnimationLabel,
   getEffectLabel,
+  getSubtitleBgColorRgba,
+  getSubtitleBorderColorRgba,
   getTransitionLabel,
+  insertSlideRecordIndices,
   loadSubtitleAndVisualSettings,
+  removeSlideRecordIndex,
   saveSubtitleAndVisualSettings,
+  shiftSlideRecordIndices,
   SUBTITLE_VISUAL_SETTINGS_EVENT,
+  swapSlideRecordIndices,
   type SlideAnimationStyle,
   type SlideEffectStyle,
   type SlideTransitionStyle,
+  type SubtitleBgTintOption,
+  type SubtitleCornerStyleOption,
 } from '../utils/subtitleSettings';
 import {
   SlideshowStageView,
@@ -127,6 +146,8 @@ import {
   type VisualSlidePreviewItem,
 } from './VisualTransitionStudioModal';
 import { InlineVisualStudioDrawer } from './InlineVisualStudioDrawer';
+import { SlideDurationEditorBar } from './SlideDurationEditorBar';
+import { VoiceoverWaveformTimeline } from './VoiceoverWaveformTimeline';
 
 interface SlamPoetryStudioProps {
   apiKey: string;
@@ -367,14 +388,24 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       if (projDraft.animationStyle) setAnimationStyle(projDraft.animationStyle);
       if (projDraft.effectStyle) setEffectStyle(projDraft.effectStyle);
       if (projDraft.perPairTransitions) setPerPairTransitions(projDraft.perPairTransitions);
+      if (projDraft.perSlideDurations) setPerSlideDurations(projDraft.perSlideDurations);
+      if (projDraft.perSlideStartTimes) setPerSlideStartTimes(projDraft.perSlideStartTimes);
       if (typeof projDraft.slideDurationSec === 'number') setSlideDurationSec(projDraft.slideDurationSec);
       if (typeof projDraft.autoFitSlidesToAudio === 'boolean') setAutoFitSlidesToAudio(projDraft.autoFitSlidesToAudio);
       if (projDraft.activeVisualType === 'video' && projDraft.activeVisualUrl) {
         setBgVideoUrl(projDraft.activeVisualUrl);
         setImageUrl(null);
+        const matched = projDraft.visualMediaList?.find(
+          (v) => v.type === 'video' && v.url === projDraft.activeVisualUrl
+        );
+        setSelectedVisualId(matched?.id || null);
       } else if (projDraft.activeVisualType === 'image' && projDraft.activeVisualUrl) {
         setImageUrl(projDraft.activeVisualUrl);
         setBgVideoUrl(null);
+        const matched = projDraft.visualMediaList?.find(
+          (v) => v.type === 'image' && v.url === projDraft.activeVisualUrl
+        );
+        setSelectedVisualId(matched?.id || null);
       }
       addToast(`Projet « ${projName} » restauré depuis la sauvegarde automatique !`, 'info');
     } else {
@@ -517,6 +548,18 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   const [bgVideoTitle, setBgVideoTitle] = useState<string | null>(
     () => (initialSlamDraftRef.current?.activeVisualType === 'video' ? 'Vidéo sauvegardée' : null)
   );
+  const [selectedVisualId, setSelectedVisualId] = useState<string | null>(() => {
+    const draftList = initialSlamDraftRef.current?.visualMediaList || [];
+    const activeUrl = initialSlamDraftRef.current?.activeVisualUrl;
+    const activeType = initialSlamDraftRef.current?.activeVisualType;
+    if (activeUrl && draftList.length > 0) {
+      const matched = draftList.find(
+        (it) => it.url === activeUrl && (!activeType || it.type === activeType)
+      );
+      if (matched) return matched.id;
+    }
+    return draftList[0]?.id || null;
+  });
   const [lastAutoSaveTime, setLastAutoSaveTime] = useState<string | null>(() => {
     if (initialSlamDraftRef.current?.updatedAt) {
       return new Date(initialSlamDraftRef.current.updatedAt).toLocaleTimeString('fr-FR', {
@@ -546,6 +589,22 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   // Video Format (9:16 Vertical Smartphone by default) & Persisted Subtitle/Visual Display Settings
   const initialSubSettingsRef = useRef(loadSubtitleAndVisualSettings());
   const [videoFormat, setVideoFormat] = useState<'9:16' | '16:9' | '1:1'>('9:16');
+  const [showKemanSeal, setShowKemanSeal] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('voxart_slam_keman_seal') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const toggleKemanSeal = () => {
+    setShowKemanSeal((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('voxart_slam_keman_seal', String(next));
+      } catch {}
+      return next;
+    });
+  };
   const [subtitlePosition, setSubtitlePosition] = useState<'bottom' | 'center' | 'top'>(
     () => initialSlamDraftRef.current?.subtitlePosition || initialSubSettingsRef.current.position
   );
@@ -554,6 +613,21 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   );
   const [subtitleSize, setSubtitleSize] = useState<'sm' | 'md' | 'lg'>(
     () => initialSlamDraftRef.current?.subtitleSize || initialSubSettingsRef.current.size
+  );
+  const [subtitleBgOpacity, setSubtitleBgOpacity] = useState<number>(
+    () => initialSubSettingsRef.current.subtitleBgOpacity ?? 80
+  );
+  const [subtitleBgTint, setSubtitleBgTint] = useState<SubtitleBgTintOption>(
+    () => initialSubSettingsRef.current.subtitleBgTint || 'auto'
+  );
+  const [subtitleOutline, setSubtitleOutline] = useState<boolean>(
+    () => initialSubSettingsRef.current.subtitleOutline !== false
+  );
+  const [subtitleUppercase, setSubtitleUppercase] = useState<boolean>(
+    () => Boolean(initialSubSettingsRef.current.subtitleUppercase)
+  );
+  const [subtitleCornerStyle, setSubtitleCornerStyle] = useState<SubtitleCornerStyleOption>(
+    () => initialSubSettingsRef.current.subtitleCornerStyle || 'rounded'
   );
   const [syncOffsetSec, setSyncOffsetSec] = useState<number>(
     () =>
@@ -570,8 +644,20 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   const [effectStyle, setEffectStyle] = useState<SlideEffectStyle>(
     () => initialSlamDraftRef.current?.effectStyle || initialSubSettingsRef.current.effectStyle
   );
+  const [effectIntensity, setEffectIntensity] = useState<number>(
+    () =>
+      typeof initialSlamDraftRef.current?.effectIntensity === 'number'
+        ? initialSlamDraftRef.current.effectIntensity
+        : initialSubSettingsRef.current.effectIntensity
+  );
   const [perPairTransitions, setPerPairTransitions] = useState<Record<number, SlideTransitionStyle>>(
     () => initialSlamDraftRef.current?.perPairTransitions || initialSubSettingsRef.current.perPairTransitions || {}
+  );
+  const [perSlideDurations, setPerSlideDurations] = useState<Record<number, number>>(
+    () => initialSlamDraftRef.current?.perSlideDurations || initialSubSettingsRef.current.perSlideDurations || {}
+  );
+  const [perSlideStartTimes, setPerSlideStartTimes] = useState<Record<number, number>>(
+    () => initialSlamDraftRef.current?.perSlideStartTimes || initialSubSettingsRef.current.perSlideStartTimes || {}
   );
   const [transitionStudioModal, setTransitionStudioModal] = useState<{
     isOpen: boolean;
@@ -603,6 +689,7 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
 
   const voiceAudioRef = useRef<HTMLAudioElement | null>(null);
   const musicAudioRef = useRef<HTMLAudioElement | null>(null);
+  const bgVideoRef = useRef<HTMLVideoElement | null>(null);
   const bgFileInputRef = useRef<HTMLInputElement | null>(null);
   const imageFileInputRef = useRef<HTMLInputElement | null>(null);
   const textFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -610,6 +697,8 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   const bgVideoFileInputRef = useRef<HTMLInputElement | null>(null);
   const multiMediaFileInputRef = useRef<HTMLInputElement | null>(null);
   const animFrameRef = useRef<number | null>(null);
+  const playbackAnchorMsRef = useRef<number>(0);
+  const lastReportedTimeRef = useRef<number>(0);
 
   const resolvedImageUrl = useResolvedMediaUrl(imageUrl);
   const resolvedBgVideoUrl = useResolvedMediaUrl(bgVideoUrl);
@@ -623,11 +712,19 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       setSubtitlePosition(latest.position);
       setSubtitleStyle(latest.slamStyle);
       setSubtitleSize(latest.size);
+      setSubtitleBgOpacity(latest.subtitleBgOpacity ?? 80);
+      setSubtitleBgTint(latest.subtitleBgTint || 'auto');
+      setSubtitleOutline(latest.subtitleOutline !== false);
+      setSubtitleUppercase(Boolean(latest.subtitleUppercase));
+      setSubtitleCornerStyle(latest.subtitleCornerStyle || 'rounded');
       setSyncOffsetSec(latest.syncOffsetSec);
       setTransitionStyle(latest.transitionStyle);
       setAnimationStyle(latest.animationStyle);
       setEffectStyle(latest.effectStyle);
+      setEffectIntensity(latest.effectIntensity);
       setPerPairTransitions(latest.perPairTransitions || {});
+      setPerSlideDurations(latest.perSlideDurations || {});
+      setPerSlideStartTimes(latest.perSlideStartTimes || {});
       setSlideDurationSec(latest.slideDurationSec);
       setAutoFitSlidesToAudio(latest.autoFitSlidesToAudio);
     };
@@ -649,6 +746,27 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     setSubtitleSize(sz);
     saveSubtitleAndVisualSettings({ size: sz });
   };
+  const updateSubtitleBgOpacity = (op: number) => {
+    const clamped = Math.round(Math.max(0, Math.min(100, op)));
+    setSubtitleBgOpacity(clamped);
+    saveSubtitleAndVisualSettings({ subtitleBgOpacity: clamped });
+  };
+  const updateSubtitleBgTint = (tint: SubtitleBgTintOption) => {
+    setSubtitleBgTint(tint);
+    saveSubtitleAndVisualSettings({ subtitleBgTint: tint });
+  };
+  const updateSubtitleOutline = (enabled: boolean) => {
+    setSubtitleOutline(enabled);
+    saveSubtitleAndVisualSettings({ subtitleOutline: enabled });
+  };
+  const updateSubtitleUppercase = (enabled: boolean) => {
+    setSubtitleUppercase(enabled);
+    saveSubtitleAndVisualSettings({ subtitleUppercase: enabled });
+  };
+  const updateSubtitleCornerStyle = (corner: SubtitleCornerStyleOption) => {
+    setSubtitleCornerStyle(corner);
+    saveSubtitleAndVisualSettings({ subtitleCornerStyle: corner });
+  };
   const updateSyncOffsetSec = (nextOffset: number) => {
     const clamped = Math.round(Math.max(-3.0, Math.min(3.0, nextOffset)) * 20) / 20;
     setSyncOffsetSec(clamped);
@@ -666,17 +784,46 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     setEffectStyle(nextEff);
     saveSubtitleAndVisualSettings({ effectStyle: nextEff });
   };
+  const updateEffectIntensity = (nextVal: number) => {
+    const clamped = Math.round(Math.max(0, Math.min(100, nextVal)));
+    setEffectIntensity(clamped);
+    saveSubtitleAndVisualSettings({ effectIntensity: clamped });
+  };
   const updatePairTransition = (pairIdx: number, style: SlideTransitionStyle | null) => {
-    setPerPairTransitions((prev) => {
-      const next = { ...prev };
-      if (style === null) {
-        delete next[pairIdx];
-      } else {
-        next[pairIdx] = style;
-      }
-      saveSubtitleAndVisualSettings({ perPairTransitions: next });
-      return next;
-    });
+    const next = { ...perPairTransitions };
+    if (style === null) {
+      delete next[pairIdx];
+    } else {
+      next[pairIdx] = style;
+    }
+    setPerPairTransitions(next);
+    saveSubtitleAndVisualSettings({ perPairTransitions: next });
+  };
+  const updateSlideCustomDuration = (slideIdx: number, nextDur: number | null) => {
+    const next = { ...perSlideDurations };
+    if (nextDur === null) {
+      delete next[slideIdx];
+    } else {
+      next[slideIdx] = Math.round(Math.max(0.3, Math.min(180, nextDur)) * 10) / 10;
+    }
+    setPerSlideDurations(next);
+    saveSubtitleAndVisualSettings({ perSlideDurations: next });
+  };
+  const updateSlideStartTime = (slideIdx: number, nextStartSec: number | null) => {
+    if (slideIdx <= 0) return;
+    const next = { ...perSlideStartTimes };
+    if (nextStartSec === null) {
+      delete next[slideIdx];
+    } else {
+      next[slideIdx] = Math.round(Math.max(0.3, Math.min(3600, nextStartSec)) * 10) / 10;
+    }
+    setPerSlideStartTimes(next);
+    saveSubtitleAndVisualSettings({ perSlideStartTimes: next });
+  };
+  const resetAllSlideDurations = () => {
+    setPerSlideDurations({});
+    setPerSlideStartTimes({});
+    saveSubtitleAndVisualSettings({ perSlideDurations: {}, perSlideStartTimes: {} });
   };
   const updateSlideDurationSec = (nextDur: number) => {
     setSlideDurationSec(nextDur);
@@ -697,6 +844,60 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     () => visualMediaList.filter((item) => item.type === 'image'),
     [visualMediaList]
   );
+  const activeSelectedImgIdx = useMemo(() => {
+    if (rawImageItems.length === 0) return 0;
+    if (selectedVisualId) {
+      const byId = rawImageItems.findIndex((it) => it.id === selectedVisualId);
+      if (byId >= 0) return byId;
+    }
+    const matched = imageUrl ? rawImageItems.findIndex((it) => it.url === imageUrl) : -1;
+    return matched >= 0 ? matched : 0;
+  }, [rawImageItems, selectedVisualId, imageUrl]);
+
+  const getVisualInsertionIndices = (list: VisualMediaItem[]) => {
+    if (list.length === 0) {
+      return { insertListIdx: 0, insertImgIdx: 0 };
+    }
+    let selectedListIdx = selectedVisualId
+      ? list.findIndex((it) => it.id === selectedVisualId)
+      : -1;
+    if (selectedListIdx < 0 && imageUrl) {
+      selectedListIdx = list.findIndex((it) => it.type === 'image' && it.url === imageUrl);
+    }
+    if (selectedListIdx < 0 && bgVideoUrl) {
+      selectedListIdx = list.findIndex((it) => it.type === 'video' && it.url === bgVideoUrl);
+    }
+    if (selectedListIdx < 0) {
+      const firstImgIdx = list.findIndex((it) => it.type === 'image');
+      selectedListIdx = firstImgIdx >= 0 ? firstImgIdx : list.length - 1;
+    }
+    const insertListIdx = Math.min(list.length, selectedListIdx + 1);
+    const insertImgIdx = list.slice(0, insertListIdx).filter((it) => it.type === 'image').length;
+    return { insertListIdx, insertImgIdx };
+  };
+
+  const insertVisualItemsAfterSelected = (itemsToInsert: VisualMediaItem[]) => {
+    if (itemsToInsert.length === 0) return;
+    const { insertListIdx, insertImgIdx } = getVisualInsertionIndices(visualMediaList);
+    const nextList = [...visualMediaList];
+    nextList.splice(insertListIdx, 0, ...itemsToInsert);
+    setVisualMediaList(nextList);
+
+    const addedImgsCount = itemsToInsert.filter((it) => it.type === 'image').length;
+    if (addedImgsCount > 0) {
+      const nextDurations = insertSlideRecordIndices(perSlideDurations, insertImgIdx, addedImgsCount);
+      const nextTransitions = insertSlideRecordIndices(perPairTransitions, insertImgIdx, addedImgsCount);
+      const nextStartTimes = insertSlideRecordIndices(perSlideStartTimes, insertImgIdx, addedImgsCount);
+      setPerSlideDurations(nextDurations);
+      setPerPairTransitions(nextTransitions);
+      setPerSlideStartTimes(nextStartTimes);
+      saveSubtitleAndVisualSettings({
+        perSlideDurations: nextDurations,
+        perPairTransitions: nextTransitions,
+        perSlideStartTimes: nextStartTimes,
+      });
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -720,6 +921,31 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   }, [rawImageItems, resolvedImageUrl, poemTitle]);
 
   const effectiveDuration = measuredVoiceDuration || Math.max(4, estimatedMetrics.estimatedSeconds);
+  const slideTimelineMeta = useMemo(
+    () =>
+      computeSlideTimelineSlots(
+        rawImageItems.length,
+        effectiveDuration,
+        slideDurationSec,
+        autoFitSlidesToAudio,
+        perSlideDurations,
+        perSlideStartTimes
+      ),
+    [rawImageItems.length, effectiveDuration, slideDurationSec, autoFitSlidesToAudio, perSlideDurations, perSlideStartTimes]
+  );
+  const stageTotalDuration = useMemo(() => {
+    if (rawImageItems.length === 0) return effectiveDuration;
+    if (!measuredVoiceDuration || !autoFitSlidesToAudio) {
+      return Math.max(effectiveDuration, slideTimelineMeta.totalSlidesDurationSec);
+    }
+    return effectiveDuration;
+  }, [
+    rawImageItems.length,
+    measuredVoiceDuration,
+    autoFitSlidesToAudio,
+    effectiveDuration,
+    slideTimelineMeta.totalSlidesDurationSec,
+  ]);
 
   // Flatten saved library audio tracks with project scope & fine sub-category filters
   const libraryAudioTracks = useMemo(() => {
@@ -805,7 +1031,10 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
         transitionStyle,
         animationStyle,
         effectStyle,
+        effectIntensity,
         perPairTransitions,
+        perSlideDurations,
+        perSlideStartTimes,
         slideDurationSec,
         autoFitSlidesToAudio,
         voiceSourceTab,
@@ -846,7 +1075,10 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     transitionStyle,
     animationStyle,
     effectStyle,
+    effectIntensity,
     perPairTransitions,
+    perSlideDurations,
+    perSlideStartTimes,
     slideDurationSec,
     autoFitSlidesToAudio,
     voiceSourceTab,
@@ -878,7 +1110,10 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       transitionStyle,
       animationStyle,
       effectStyle,
+      effectIntensity,
       perPairTransitions,
+      perSlideDurations,
+      perSlideStartTimes,
       slideDurationSec,
       autoFitSlidesToAudio,
       voiceSourceTab,
@@ -904,7 +1139,9 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     transitionStyle,
     animationStyle,
     effectStyle,
+    effectIntensity,
     perPairTransitions,
+    perSlideDurations,
     slideDurationSec,
     autoFitSlidesToAudio,
     voiceSourceTab,
@@ -1237,9 +1474,19 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
         setBgVideoUrl(null);
         setBgVideoBlob(null);
         setBgVideoTitle(null);
-        setImageUrl(picked.dataOrContent);
-        setImageIsPhoto(picked.subCategory === 'photo');
-        addToast(`Image « ${picked.name} » chargée (${picked.projectName}) !`, 'success');
+        const newItem: VisualMediaItem = {
+          id: `lib_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          type: 'image',
+          name: picked.name,
+          url: picked.dataOrContent,
+          isPhoto: picked.subCategory === 'photo',
+          date: Date.now(),
+        };
+        insertVisualItemsAfterSelected([newItem]);
+        setSelectedVisualId(newItem.id);
+        setImageUrl(newItem.url);
+        setImageIsPhoto(Boolean(newItem.isPhoto));
+        addToast(`Image « ${picked.name} » ajoutée après la sélection (${picked.projectName}) !`, 'success');
         return;
       }
 
@@ -1248,9 +1495,19 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
         const vidBlob = new Blob([buffer], { type: mimeType || 'video/mp4' });
         const objUrl = URL.createObjectURL(vidBlob);
         if (bgVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(bgVideoUrl);
+        const newVidItem: VisualMediaItem = {
+          id: `libvid_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          type: 'video',
+          name: picked.name,
+          url: objUrl,
+          date: Date.now(),
+        };
+        insertVisualItemsAfterSelected([newVidItem]);
+        setSelectedVisualId(newVidItem.id);
         setBgVideoUrl(objUrl);
         setBgVideoBlob(vidBlob);
         setBgVideoTitle(`${picked.name} (${picked.projectName})`);
+        setImageUrl(null);
         addToast(`Vidéo d'arrière-plan « ${picked.name} » chargée !`, 'success');
       }
     } catch (err: any) {
@@ -1627,14 +1884,15 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       setImageIsPhoto(false);
 
       const newItem: VisualMediaItem = {
-        id: `gen_${Date.now()}`,
+        id: `gen_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         type: 'image',
         name: `Illustration IA (${videoFormat})`,
         url: persistedUri,
         isPhoto: false,
         date: Date.now(),
       };
-      setVisualMediaList((prev) => [newItem, ...prev.filter((it) => it.url !== persistedUri)]);
+      insertVisualItemsAfterSelected([newItem]);
+      setSelectedVisualId(newItem.id);
       addToast(`Illustration artistique générée (${videoFormat}) !`, 'success');
     } catch {
       addToast('Erreur lors de la génération de l’illustration.', 'error');
@@ -1684,7 +1942,8 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     }
 
     if (newItems.length > 0) {
-      setVisualMediaList((prev) => [...newItems, ...prev]);
+      insertVisualItemsAfterSelected(newItems);
+      setSelectedVisualId(newItems[0].id);
       if (bgVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(bgVideoUrl);
       setBgVideoUrl(null);
       setBgVideoBlob(null);
@@ -1737,9 +1996,10 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     }
 
     if (newItems.length > 0) {
-      setVisualMediaList((prev) => [...newItems, ...prev]);
+      insertVisualItemsAfterSelected(newItems);
       const first = newItems[0];
       const firstFile = validVideos[0];
+      setSelectedVisualId(first.id);
       if (bgVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(bgVideoUrl);
       setBgVideoUrl(first.url);
       setBgVideoBlob(firstFile);
@@ -1822,10 +2082,11 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       return;
     }
 
-    setVisualMediaList((prev) => [...newItems, ...prev]);
+    insertVisualItemsAfterSelected(newItems);
 
     // Activate the first imported item
     const first = newItems[0];
+    setSelectedVisualId(first.id);
     if (first.type === 'image') {
       if (bgVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(bgVideoUrl);
       setBgVideoUrl(null);
@@ -1847,7 +2108,39 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     addToast(`${parts.join(' et ')} importée(s) et sauvegardée(s) !`, 'success');
   };
 
+  const handleUseKemanSealIntroVideo = async () => {
+    try {
+      const res = await fetch(KEMAN_SEAL_INTRO_VIDEO_URL);
+      if (!res.ok) throw new Error('Vidéo introuvable');
+      const blob = await res.blob();
+      let mediaUri: string;
+      try {
+        mediaUri = await saveMediaBlob(`slam_keman_intro_${Date.now()}`, blob);
+      } catch {
+        mediaUri = URL.createObjectURL(blob);
+      }
+      const item: VisualMediaItem = {
+        id: `vid_keman_${Date.now()}`,
+        type: 'video',
+        name: 'Intro Sceau Keman AI',
+        url: mediaUri,
+        date: Date.now(),
+      };
+      insertVisualItemsAfterSelected([item]);
+      if (bgVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(bgVideoUrl);
+      setSelectedVisualId(item.id);
+      setBgVideoUrl(mediaUri);
+      setBgVideoBlob(blob);
+      setBgVideoTitle('Intro Sceau Keman AI · by RidiaLArt');
+      setImageUrl(null);
+      addToast('Animation « Intro Sceau Keman AI » activée en fond vidéo !', 'success');
+    } catch {
+      addToast("Impossible de charger l'animation vidéo du sceau Keman AI.", 'error');
+    }
+  };
+
   const handleSelectVisualMedia = (item: VisualMediaItem) => {
+    setSelectedVisualId(item.id);
     if (item.type === 'video') {
       if (bgVideoUrl?.startsWith('blob:') && bgVideoUrl !== item.url) {
         URL.revokeObjectURL(bgVideoUrl);
@@ -1872,57 +2165,160 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     }
   };
 
+  const handleDuplicateVisualMedia = (targetItem: VisualMediaItem, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    const sourceListIdx = visualMediaList.findIndex((it) => it.id === targetItem.id);
+    if (sourceListIdx < 0) return;
+
+    const cleanBase =
+      targetItem.name.replace(/\s*\(copie(?:\s+\d+)?\)$/i, '').trim() || 'Image';
+    const dupItem: VisualMediaItem = {
+      ...targetItem,
+      id: `dup_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: `${cleanBase} (copie)`,
+      date: Date.now(),
+    };
+
+    const nextList = [...visualMediaList];
+    nextList.splice(sourceListIdx + 1, 0, dupItem);
+    setVisualMediaList(nextList);
+
+    if (targetItem.type === 'image') {
+      const sourceImgIdx = rawImageItems.findIndex((r) => r.id === targetItem.id);
+      if (sourceImgIdx >= 0) {
+        const nextDurations = duplicateSlideRecordIndex(perSlideDurations, sourceImgIdx, true);
+        const nextTransitions = insertSlideRecordIndices(perPairTransitions, sourceImgIdx + 1, 1);
+        const nextStartTimes = duplicateSlideRecordIndex(perSlideStartTimes, sourceImgIdx, false);
+        setPerSlideDurations(nextDurations);
+        setPerPairTransitions(nextTransitions);
+        setPerSlideStartTimes(nextStartTimes);
+        saveSubtitleAndVisualSettings({
+          perSlideDurations: nextDurations,
+          perPairTransitions: nextTransitions,
+          perSlideStartTimes: nextStartTimes,
+        });
+      }
+      if (bgVideoUrl?.startsWith('blob:')) URL.revokeObjectURL(bgVideoUrl);
+      setBgVideoUrl(null);
+      setBgVideoBlob(null);
+      setBgVideoTitle(null);
+      setSelectedVisualId(dupItem.id);
+      setImageUrl(dupItem.url);
+      setImageIsPhoto(Boolean(dupItem.isPhoto));
+      addToast(
+        `Image « ${targetItem.name} » dupliquée${sourceImgIdx >= 0 ? ` en #${sourceImgIdx + 2}` : ''} !`,
+        'success'
+      );
+    } else {
+      setSelectedVisualId(dupItem.id);
+      addToast(`Visuel « ${targetItem.name} » dupliqué !`, 'success');
+    }
+  };
+
   const handleMoveVisualMedia = (index: number, direction: -1 | 1, e: React.MouseEvent) => {
     e.stopPropagation();
+    const targetIdx = index + direction;
+    if (targetIdx < 0 || targetIdx >= visualMediaList.length) return;
+    const itemA = visualMediaList[index];
+    const itemB = visualMediaList[targetIdx];
+    if (itemA?.type === 'image' && itemB?.type === 'image') {
+      const imgIdxA = rawImageItems.findIndex((r) => r.id === itemA.id);
+      const imgIdxB = rawImageItems.findIndex((r) => r.id === itemB.id);
+      if (imgIdxA >= 0 && imgIdxB >= 0) {
+        const nextDurations = swapSlideRecordIndices(perSlideDurations, imgIdxA, imgIdxB);
+        setPerSlideDurations(nextDurations);
+        saveSubtitleAndVisualSettings({ perSlideDurations: nextDurations });
+      }
+    }
     setVisualMediaList((prev) => {
-      const targetIdx = index + direction;
-      if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+      const tIdx = index + direction;
+      if (tIdx < 0 || tIdx >= prev.length) return prev;
       const next = [...prev];
       const [moved] = next.splice(index, 1);
-      next.splice(targetIdx, 0, moved);
+      next.splice(tIdx, 0, moved);
       return next;
     });
   };
 
   const handleRemoveVisualMedia = (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    const target = visualMediaList.find((it) => it.id === id);
+    const removedListIdx = visualMediaList.findIndex((it) => it.id === id);
+    const target = removedListIdx >= 0 ? visualMediaList[removedListIdx] : undefined;
+    if (target?.type === 'image') {
+      const removedImgIdx = rawImageItems.findIndex((r) => r.id === id);
+      if (removedImgIdx >= 0) {
+        const nextDurations = removeSlideRecordIndex(perSlideDurations, removedImgIdx);
+        const nextTransitions = removeSlideRecordIndex(perPairTransitions, removedImgIdx);
+        const nextStartTimes = removeSlideRecordIndex(perSlideStartTimes, removedImgIdx);
+        setPerSlideDurations(nextDurations);
+        setPerPairTransitions(nextTransitions);
+        setPerSlideStartTimes(nextStartTimes);
+        saveSubtitleAndVisualSettings({
+          perSlideDurations: nextDurations,
+          perPairTransitions: nextTransitions,
+          perSlideStartTimes: nextStartTimes,
+        });
+      }
+    }
     const remaining = visualMediaList.filter((it) => it.id !== id);
     setVisualMediaList(remaining);
 
-    if (target) {
+    const hasOtherActiveId = Boolean(selectedVisualId && selectedVisualId !== id && remaining.some((r) => r.id === selectedVisualId));
+    if (target && !hasOtherActiveId) {
+      const fallbackItem =
+        remaining.length > 0
+          ? remaining[Math.min(Math.max(0, removedListIdx), remaining.length - 1)]
+          : null;
       if (target.type === 'video' && bgVideoUrl === target.url) {
         setBgVideoUrl(null);
         setBgVideoBlob(null);
         setBgVideoTitle(null);
-        if (remaining.length > 0) {
-          handleSelectVisualMedia(remaining[0]);
+        if (fallbackItem) {
+          handleSelectVisualMedia(fallbackItem);
+        } else {
+          setSelectedVisualId(null);
         }
-      } else if (target.type === 'image' && imageUrl === target.url) {
+      } else if (target.type === 'image' && (selectedVisualId === id || imageUrl === target.url)) {
         setImageUrl(null);
-        if (remaining.length > 0) {
-          handleSelectVisualMedia(remaining[0]);
+        if (fallbackItem) {
+          handleSelectVisualMedia(fallbackItem);
+        } else {
+          setSelectedVisualId(null);
         }
       }
     }
   };
 
   const handleSaveCurrentImageToGallery = async () => {
-    if (!imageUrl) {
+    const targetImageSource = resolvedImageUrl || imageUrl;
+    if (!targetImageSource) {
       addToast('Générez ou importez d’abord une image/photo.', 'info');
       return;
     }
     try {
+      const finalImageSource = showKemanSeal
+        ? await stampKemanSealOnImageUrl(targetImageSource)
+        : targetImageSource;
       const targetProj = selectedProject && selectedProject !== '__NEW__' ? selectedProject : undefined;
       const result = await saveImageToPhoneGallery(
-        imageUrl,
+        finalImageSource,
         `${sanitizeFileSlug(poemTitle)}_Visuel`,
         targetProj
       );
       if (result === 'apk_gallery') {
-        addToast('Photo enregistrée dans la Galerie du téléphone (Pictures/VoxArt) !', 'success');
+        addToast(
+          showKemanSeal
+            ? 'Photo avec sceau Keman AI enregistrée dans la Galerie (Pictures/VoxArt) !'
+            : 'Photo enregistrée dans la Galerie du téléphone (Pictures/VoxArt) !',
+          'success'
+        );
       } else {
-        addToast('Image prête à enregistrer dans votre Galerie / Téléchargements !', 'success');
+        addToast(
+          showKemanSeal
+            ? 'Image avec sceau Keman AI prête à enregistrer !'
+            : 'Image prête à enregistrer dans votre Galerie / Téléchargements !',
+          'success'
+        );
       }
     } catch (err: any) {
       addToast(err?.message || 'Erreur lors de la sauvegarde photo.', 'error');
@@ -2036,6 +2432,11 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       ctx.fillText(poemTitle.toUpperCase(), width / 2, isVertical ? 96 : 68, width - 80);
       ctx.shadowBlur = 0;
 
+      const kemanSealImg = showKemanSeal ? await loadKemanSealImage() : null;
+      if (kemanSealImg && !activeBgVideoBlob) {
+        drawKemanSealOverlay(ctx, kemanSealImg, width, height);
+      }
+
       const fontPx =
         subtitleSize === 'sm'
           ? isVertical ? 30 : 32
@@ -2071,10 +2472,10 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
           (loadedSlideImages.length === 1 &&
             (transitionStyle === 'zoom' || animationStyle !== 'none' || effectStyle !== 'none')));
 
-      // Skip server upload if user attached a huge >24 MB background video or when compiling a multi-image transition slideshow
+      // Skip server upload if user attached a huge >24 MB background video, active Keman seal on video, or slideshow compiler
       const skipServerUpload =
         useClientSlideshowCompiler ||
-        Boolean(activeBgVideoBlob && activeBgVideoBlob.size > 24 * 1024 * 1024);
+        Boolean(activeBgVideoBlob && (activeBgVideoBlob.size > 24 * 1024 * 1024 || Boolean(kemanSealImg)));
 
       if (!skipServerUpload) {
         const uploadAudioBlob = await compressAudioForVideoUpload(audioBlobForVideo);
@@ -2100,6 +2501,10 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
         formData.append('subtitleStyle', subtitleStyle);
         formData.append('subtitlePosition', subtitlePosition);
         formData.append('subtitleFontPx', String(fontPx));
+        formData.append('subtitleBgOpacity', String(subtitleBgOpacity));
+        formData.append('subtitleBgTint', subtitleBgTint);
+        formData.append('subtitleOutline', subtitleOutline ? 'true' : 'false');
+        formData.append('subtitleUppercase', subtitleUppercase ? 'true' : 'false');
         formData.append('segmentsJson', JSON.stringify(wrappedSegments));
 
         progressTimer = window.setInterval(() => {
@@ -2145,10 +2550,14 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
           audioBlob: audioBlobForVideo,
           backdropCanvas: canvas,
           slides: loadedSlideImages,
+          kemanSealImage: kemanSealImg,
           transitionStyle,
           animationStyle,
           effectStyle,
+          effectIntensity,
           perPairTransitions,
+          perSlideDurations,
+          perSlideStartTimes,
           slideDurationSec,
           autoFitSlidesToAudio,
           bgVideoBlob: activeBgVideoBlob,
@@ -2158,6 +2567,11 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
           subtitleStyle,
           subtitlePosition,
           subtitleFontPx: fontPx,
+          subtitleBgOpacity,
+          subtitleBgTint,
+          subtitleOutline,
+          subtitleUppercase,
+          subtitleCornerStyle,
           segments: wrappedSegments,
           title: poemTitle,
           onProgress: (pct) => setVideoExportProgress(pct),
@@ -2186,10 +2600,43 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     }
   };
 
-  // Handle Play/Pause (Synchronized Voice + Backing Music)
+  // Scrub / Seek Timeline in Real Time (updates visual slide, subtitles, voice, music & background video)
+  const handleSeekTimeline = (nextSec: number) => {
+    const maxDuration = Math.max(0.1, stageTotalDuration);
+    const clamped = Math.max(0, Math.min(maxDuration, Number.isFinite(nextSec) ? nextSec : 0));
+    playbackAnchorMsRef.current = performance.now() - clamped * 1000;
+    lastReportedTimeRef.current = clamped;
+    setCurrentTime(clamped);
+
+    if (voiceAudioRef.current) {
+      const vDur = voiceAudioRef.current.duration;
+      const vTarget =
+        vDur && Number.isFinite(vDur) && vDur > 0
+          ? Math.min(clamped, Math.max(0, vDur - 0.01))
+          : clamped;
+      voiceAudioRef.current.currentTime = vTarget;
+    }
+    if (musicAudioRef.current && bgMusicUrl) {
+      const mDur = musicAudioRef.current.duration;
+      musicAudioRef.current.currentTime =
+        mDur && Number.isFinite(mDur) && mDur > 0 ? clamped % mDur : clamped;
+    }
+    if (bgVideoRef.current) {
+      const bDur = bgVideoRef.current.duration;
+      bgVideoRef.current.currentTime =
+        bDur && Number.isFinite(bDur) && bDur > 0 ? clamped % bDur : clamped;
+    }
+  };
+
+  // Handle Play/Pause (Synchronized Voice + Backing Music + Visual Timeline)
   const togglePlay = () => {
-    if (!voiceAudioUrl) {
-      addToast('Générez d’abord la voix off audio.', 'info');
+    const canPlay =
+      Boolean(voiceAudioUrl) ||
+      resolvedSlideshowUrls.length > 0 ||
+      Boolean(resolvedBgVideoUrl) ||
+      segments.length > 0;
+    if (!canPlay) {
+      addToast('Ajoutez un texte, un visuel ou générez la voix off pour lancer la lecture.', 'info');
       return;
     }
 
@@ -2202,47 +2649,60 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       setIsPlaying(false);
       if (voiceAudioRef.current) voiceAudioRef.current.pause();
       if (musicAudioRef.current) musicAudioRef.current.pause();
+      if (bgVideoRef.current) bgVideoRef.current.pause();
       if (animFrameRef.current) {
         cancelAnimationFrame(animFrameRef.current);
         animFrameRef.current = null;
       }
     } else {
+      const startAt = currentTime >= stageTotalDuration - 0.05 ? 0 : currentTime;
+      if (startAt !== currentTime) {
+        setCurrentTime(startAt);
+      }
       setIsPlaying(true);
       if (voiceAudioRef.current) {
         voiceAudioRef.current.volume = Math.max(0, Math.min(1, voiceVolume));
-        voiceAudioRef.current.currentTime = currentTime;
+        voiceAudioRef.current.currentTime = startAt;
         voiceAudioRef.current.play().catch(() => {});
       }
       if (musicAudioRef.current && bgMusicUrl) {
-        musicAudioRef.current.currentTime = currentTime % (musicAudioRef.current.duration || 10);
+        musicAudioRef.current.currentTime = startAt % (musicAudioRef.current.duration || 10);
         musicAudioRef.current.volume = Math.max(0, Math.min(1, bgMusicVolume));
         musicAudioRef.current.play().catch(() => {});
+      }
+      if (bgVideoRef.current) {
+        const bDur = bgVideoRef.current.duration;
+        bgVideoRef.current.currentTime = bDur && Number.isFinite(bDur) && bDur > 0 ? startAt % bDur : startAt;
+        bgVideoRef.current.play().catch(() => {});
       }
 
       if (animFrameRef.current) {
         cancelAnimationFrame(animFrameRef.current);
       }
-      let startTime = performance.now() - currentTime * 1000;
-      let lastReportedTime = currentTime;
+      playbackAnchorMsRef.current = performance.now() - startAt * 1000;
+      lastReportedTimeRef.current = startAt;
       const updateTime = () => {
         const vEl = voiceAudioRef.current;
         let audioPos: number;
         if (vEl && !vEl.paused && !vEl.ended && vEl.readyState >= 2) {
           audioPos = vEl.currentTime;
-          startTime = performance.now() - audioPos * 1000;
+          playbackAnchorMsRef.current = performance.now() - audioPos * 1000;
         } else {
-          audioPos = (performance.now() - startTime) / 1000;
+          audioPos = (performance.now() - playbackAnchorMsRef.current) / 1000;
         }
-        const stopLimit = vEl && vEl.duration && Number.isFinite(vEl.duration) ? vEl.duration : effectiveDuration;
+        const stopLimit = vEl && vEl.duration && Number.isFinite(vEl.duration) ? vEl.duration : stageTotalDuration;
         if (audioPos >= stopLimit) {
           setIsPlaying(false);
           setCurrentTime(0);
+          playbackAnchorMsRef.current = performance.now();
+          lastReportedTimeRef.current = 0;
           if (musicAudioRef.current) musicAudioRef.current.pause();
+          if (bgVideoRef.current) bgVideoRef.current.pause();
           animFrameRef.current = null;
           return;
         }
-        if (Math.abs(audioPos - lastReportedTime) >= 0.04) {
-          lastReportedTime = audioPos;
+        if (Math.abs(audioPos - lastReportedTimeRef.current) >= 0.04) {
+          lastReportedTimeRef.current = audioPos;
           setCurrentTime(audioPos);
         }
         animFrameRef.current = requestAnimationFrame(updateTime);
@@ -2312,6 +2772,7 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
             type="button"
             onClick={onBackToHome}
             className="p-2 rounded-xl bg-[#313244] text-[#89b4fa] hover:bg-[#89b4fa] hover:text-[#11111b] transition-colors cursor-pointer"
+            title="Retour à l'accueil"
           >
             <ArrowLeft className="w-5 h-5" />
           </button>
@@ -3179,6 +3640,15 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                 </button>
                 <button
                   type="button"
+                  onClick={() => void handleUseKemanSealIntroVideo()}
+                  className="px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-400/40 text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                  title="Charger l'animation vidéo officielle du sceau Keman AI (9:16) en fond"
+                >
+                  <Sparkles className="w-3 h-3" />
+                  <span>Sceau Intro</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() =>
                     setPickerConfig({
                       isOpen: true,
@@ -3204,131 +3674,204 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                     <Film className="w-3.5 h-3.5 text-[#f59e0b]" />
                     <span>Ordre pour la voix off ({visualMediaList.length}) · Déplacez ◀ / ▶</span>
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => multiMediaFileInputRef.current?.click()}
-                    className="text-[11px] text-[#f59e0b] hover:underline font-bold cursor-pointer"
-                  >
-                    + Ajouter
-                  </button>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {rawImageItems.length > 0 && rawImageItems[activeSelectedImgIdx] && (
+                      <button
+                        type="button"
+                        onClick={() => handleDuplicateVisualMedia(rawImageItems[activeSelectedImgIdx])}
+                        className="px-2 py-1 rounded-lg bg-[#89b4fa]/15 hover:bg-[#89b4fa]/25 text-[#89b4fa] border border-[#89b4fa]/40 text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                        title="Dupliquer l'image sélectionnée juste après elle"
+                      >
+                        <Copy className="w-3 h-3" />
+                        <span>Dupliquer #{activeSelectedImgIdx + 1}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => multiMediaFileInputRef.current?.click()}
+                      className="px-2 py-1 rounded-lg bg-[#f59e0b]/15 hover:bg-[#f59e0b]/25 text-[#f59e0b] border border-[#f59e0b]/40 text-[11px] font-bold cursor-pointer transition-colors"
+                      title="Ajouter automatiquement juste après l'image sélectionnée"
+                    >
+                      {rawImageItems.length > 0
+                        ? `+ Ajouter après #${activeSelectedImgIdx + 1}`
+                        : '+ Ajouter'}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="flex items-center gap-1.5 overflow-x-auto pb-2 pt-0.5 no-scrollbar">
-                  {visualMediaList.map((item, idx) => {
-                    const isSelected = item.type === 'video' ? bgVideoUrl === item.url : imageUrl === item.url;
-                    const imgOrderIdx = item.type === 'image' ? rawImageItems.findIndex((r) => r.id === item.id) : -1;
-                    const nextItem = visualMediaList[idx + 1];
-                    const showTransitionConnector =
-                      item.type === 'image' && nextItem && nextItem.type === 'image' && imgOrderIdx >= 0;
-                    const pairStyle =
-                      imgOrderIdx >= 0 && perPairTransitions[imgOrderIdx]
-                        ? perPairTransitions[imgOrderIdx]
-                        : transitionStyle;
+                  {(() => {
+                    const hasActiveIdMatch = Boolean(
+                      selectedVisualId && visualMediaList.some((v) => v.id === selectedVisualId)
+                    );
+                    return visualMediaList.map((item, idx) => {
+                      const isSelected = hasActiveIdMatch
+                        ? item.id === selectedVisualId
+                        : item.type === 'video'
+                        ? bgVideoUrl === item.url
+                        : imageUrl === item.url;
+                      const imgOrderIdx = item.type === 'image' ? rawImageItems.findIndex((r) => r.id === item.id) : -1;
+                      const nextItem = visualMediaList[idx + 1];
+                      const showTransitionConnector =
+                        item.type === 'image' && nextItem && nextItem.type === 'image' && imgOrderIdx >= 0;
+                      const pairStyle =
+                        imgOrderIdx >= 0 && perPairTransitions[imgOrderIdx]
+                          ? perPairTransitions[imgOrderIdx]
+                          : transitionStyle;
 
-                    const perSlideSec =
-                      rawImageItems.length > 0 && autoFitSlidesToAudio && effectiveDuration > 0
-                        ? Math.max(1.4, effectiveDuration / rawImageItems.length)
-                        : slideDurationSec;
-                    const slotStart = imgOrderIdx >= 0 ? Math.round(imgOrderIdx * perSlideSec) : 0;
-                    const slotEnd = imgOrderIdx >= 0 ? Math.round((imgOrderIdx + 1) * perSlideSec) : 0;
+                      const activeSlot =
+                        imgOrderIdx >= 0 ? slideTimelineMeta.slots[imgOrderIdx] : null;
+                      const slotStart = activeSlot ? Math.round(activeSlot.startSec * 10) / 10 : 0;
+                      const slotEnd = activeSlot ? Math.round(activeSlot.endSec * 10) / 10 : 0;
 
-                    return (
-                      <React.Fragment key={item.id}>
-                        <div className="shrink-0 flex flex-col items-center gap-1">
-                          <div
-                            onClick={() => handleSelectVisualMedia(item)}
-                            className={`group relative w-22 h-22 sm:w-24 sm:h-24 rounded-xl overflow-hidden border-2 cursor-pointer transition-all duration-150 ${
-                              isSelected
-                                ? 'border-[#f59e0b] ring-2 ring-[#f59e0b]/45 shadow-lg'
-                                : 'border-[#313244] hover:border-[#89b4fa]/60'
-                            }`}
-                            title={item.name}
-                          >
-                            {item.type === 'video' ? (
-                              <div className="w-full h-full bg-[#11111b] flex flex-col items-center justify-center p-1 text-center">
-                                <Film className={`w-5 h-5 mb-1 ${isSelected ? 'text-[#f59e0b]' : 'text-[#f38ba8]'}`} />
-                                <span className="text-[9px] font-bold text-[#cdd6f4] truncate w-full px-1">{item.name}</span>
-                                <span className="text-[8px] text-[#a6adc8] uppercase">Vidéo</span>
-                              </div>
-                            ) : (
-                              <ResolvedImage
-                                src={item.url}
-                                alt={item.name}
-                                className="w-full h-full object-cover"
-                                loading="lazy"
-                              />
-                            )}
-
-                            {/* Badge ordre chrono ou type */}
-                            <span className="absolute top-1 left-1 px-1.5 py-0.5 rounded text-[9px] font-extrabold bg-black/80 text-white">
-                              {item.type === 'video' ? 'Vidéo' : `#${imgOrderIdx + 1}`}
-                            </span>
-
-                            {/* Créneau estimé sur la voix off */}
-                            {item.type === 'image' && rawImageItems.length > 1 && (
-                              <span className="absolute bottom-1 left-1 px-1 py-0.5 rounded text-[8px] font-mono bg-black/75 text-[#fde68a]">
-                                {slotStart}–{slotEnd}s
-                              </span>
-                            )}
-
-                            {/* Retirer */}
-                            <button
-                              type="button"
-                              onClick={(e) => handleRemoveVisualMedia(item.id, e)}
-                              title="Retirer de la sélection"
-                              className="absolute top-1 right-1 w-5 h-5 rounded-full bg-black/85 hover:bg-red-600 text-white flex items-center justify-center text-[10px] cursor-pointer"
+                      return (
+                        <React.Fragment key={item.id}>
+                          <div className="shrink-0 flex flex-col items-center gap-1">
+                            <div
+                              onClick={() => handleSelectVisualMedia(item)}
+                              className={`group relative w-22 h-22 sm:w-24 sm:h-24 rounded-xl overflow-hidden border-2 cursor-pointer transition-all duration-150 ${
+                                isSelected
+                                  ? 'border-[#f59e0b] ring-2 ring-[#f59e0b]/45 shadow-lg'
+                                  : 'border-[#313244] hover:border-[#89b4fa]/60'
+                              }`}
+                              title={item.name}
                             >
-                              ✕
-                            </button>
-                          </div>
+                              {item.type === 'video' ? (
+                                <div className="w-full h-full bg-[#11111b] flex flex-col items-center justify-center p-1 text-center">
+                                  <Film className={`w-5 h-5 mb-1 ${isSelected ? 'text-[#f59e0b]' : 'text-[#f38ba8]'}`} />
+                                  <span className="text-[9px] font-bold text-[#cdd6f4] truncate w-full px-1">{item.name}</span>
+                                  <span className="text-[8px] text-[#a6adc8] uppercase">Vidéo</span>
+                                </div>
+                              ) : (
+                                <ResolvedImage
+                                  src={item.url}
+                                  alt={item.name}
+                                  className="w-full h-full object-cover"
+                                  loading="lazy"
+                                />
+                              )}
 
-                          {/* Contrôles Gauche / Droite */}
-                          {visualMediaList.length > 1 && (
-                            <div className="flex items-center gap-1">
+                              {/* Badge ordre chrono ou type */}
+                              <span className="absolute top-1 left-1 px-1.5 py-0.5 rounded text-[9px] font-extrabold bg-black/80 text-white">
+                                {item.type === 'video' ? 'Vidéo' : `#${imgOrderIdx + 1}`}
+                              </span>
+
+                              {/* Créneau estimé sur la voix off ou durée personnalisée / ancrée */}
+                              {item.type === 'image' && activeSlot && (
+                                <span
+                                  className={`absolute bottom-1 left-1 px-1 py-0.5 rounded text-[8px] font-mono ${
+                                    activeSlot.isAnchored || activeSlot.isCustom
+                                      ? 'bg-[#f59e0b] text-[#11111b] font-extrabold'
+                                      : 'bg-black/75 text-[#fde68a]'
+                                  }`}
+                                >
+                                  {activeSlot.isAnchored ? `📍${slotStart}s` : `${slotStart}–${slotEnd}s`}
+                                </span>
+                              )}
+
+                              {/* Retirer */}
                               <button
                                 type="button"
-                                disabled={idx === 0}
-                                onClick={(e) => handleMoveVisualMedia(idx, -1, e)}
-                                title="Déplacer vers la gauche"
-                                aria-label="Déplacer l'image vers la gauche"
-                                className="min-w-[30px] min-h-[28px] px-1.5 rounded-lg bg-[#11111b] hover:bg-[#313244] border border-[#313244] text-[#cdd6f4] disabled:opacity-30 flex items-center justify-center cursor-pointer"
+                                onClick={(e) => handleRemoveVisualMedia(item.id, e)}
+                                title="Retirer de la sélection"
+                                className="absolute top-1 right-1 w-5 h-5 rounded-full bg-black/85 hover:bg-red-600 text-white flex items-center justify-center text-[10px] cursor-pointer"
                               >
-                                <ArrowLeft className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                disabled={idx === visualMediaList.length - 1}
-                                onClick={(e) => handleMoveVisualMedia(idx, 1, e)}
-                                title="Déplacer vers la droite"
-                                aria-label="Déplacer l'image vers la droite"
-                                className="min-w-[30px] min-h-[28px] px-1.5 rounded-lg bg-[#11111b] hover:bg-[#313244] border border-[#313244] text-[#cdd6f4] disabled:opacity-30 flex items-center justify-center cursor-pointer"
-                              >
-                                <ArrowRight className="w-3.5 h-3.5" />
+                                ✕
                               </button>
                             </div>
-                          )}
-                        </div>
 
-                        {/* Connecteur de transition cliquable entre deux images */}
-                        {showTransitionConnector && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setTransitionStudioModal({ isOpen: true, pairIndex: imgOrderIdx })
-                            }
-                            title="Cliquer pour configurer et prévisualiser en temps réel la transition, les animations et les effets"
-                            className="shrink-0 self-center -mt-7 min-h-[44px] px-2 py-1.5 rounded-xl bg-[#11111b] hover:bg-[#f59e0b]/20 border border-[#f59e0b]/50 hover:border-[#f59e0b] text-[#fbbf24] flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-all shadow-sm"
-                          >
-                            <Layers className="w-3.5 h-3.5" />
-                            <span className="text-[9px] font-extrabold whitespace-nowrap">
-                              {getTransitionLabel(pairStyle, true)}
-                            </span>
-                          </button>
-                        )}
-                      </React.Fragment>
-                    );
-                  })}
+                            {/* Contrôles Gauche / Dupliquer / Droite */}
+                            {(visualMediaList.length > 1 || item.type === 'image') && (
+                              <div className="flex items-center gap-1">
+                                {visualMediaList.length > 1 && (
+                                  <button
+                                    type="button"
+                                    disabled={idx === 0}
+                                    onClick={(e) => handleMoveVisualMedia(idx, -1, e)}
+                                    title="Déplacer vers la gauche"
+                                    aria-label="Déplacer l'image vers la gauche"
+                                    className="min-w-[26px] min-h-[28px] px-1 rounded-lg bg-[#11111b] hover:bg-[#313244] border border-[#313244] text-[#cdd6f4] disabled:opacity-30 flex items-center justify-center cursor-pointer"
+                                  >
+                                    <ArrowLeft className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                                {item.type === 'image' && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => handleDuplicateVisualMedia(item, e)}
+                                    title="Dupliquer cette image juste après"
+                                    aria-label={`Dupliquer l'image ${imgOrderIdx + 1}`}
+                                    className="min-w-[26px] min-h-[28px] px-1.5 rounded-lg bg-[#11111b] hover:bg-[#89b4fa]/25 border border-[#89b4fa]/40 text-[#89b4fa] flex items-center justify-center cursor-pointer"
+                                  >
+                                    <Copy className="w-3 h-3" />
+                                  </button>
+                                )}
+                                {visualMediaList.length > 1 && (
+                                  <button
+                                    type="button"
+                                    disabled={idx === visualMediaList.length - 1}
+                                    onClick={(e) => handleMoveVisualMedia(idx, 1, e)}
+                                    title="Déplacer vers la droite"
+                                    aria-label="Déplacer l'image vers la droite"
+                                    className="min-w-[26px] min-h-[28px] px-1 rounded-lg bg-[#11111b] hover:bg-[#313244] border border-[#313244] text-[#cdd6f4] disabled:opacity-30 flex items-center justify-center cursor-pointer"
+                                  >
+                                    <ArrowRight className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Connecteur de transition cliquable entre deux images */}
+                          {showTransitionConnector && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setTransitionStudioModal({ isOpen: true, pairIndex: imgOrderIdx })
+                              }
+                              title="Cliquer pour configurer et prévisualiser en temps réel la transition, les animations et les effets"
+                              className="shrink-0 self-center -mt-7 min-h-[44px] px-2 py-1.5 rounded-xl bg-[#11111b] hover:bg-[#f59e0b]/20 border border-[#f59e0b]/50 hover:border-[#f59e0b] text-[#fbbf24] flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-all shadow-sm"
+                            >
+                              <Layers className="w-3.5 h-3.5" />
+                              <span className="text-[9px] font-extrabold whitespace-nowrap">
+                                {getTransitionLabel(pairStyle, true)}
+                              </span>
+                            </button>
+                          )}
+                        </React.Fragment>
+                      );
+                    });
+                  })()}
                 </div>
+
+                {/* Éditeur de durée individuelle pour l'image sélectionnée */}
+                {rawImageItems.length > 0 && (
+                  <SlideDurationEditorBar
+                    selectedSlideIndex={activeSelectedImgIdx}
+                    selectedSlideName={rawImageItems[activeSelectedImgIdx]?.name}
+                    slots={slideTimelineMeta.slots}
+                    totalSlidesDurationSec={slideTimelineMeta.totalSlidesDurationSec}
+                    referenceAudioDurationSec={effectiveDuration}
+                    currentTimeSec={currentTime}
+                    onSelectSlideIndex={(nextIdx) => {
+                      const target = rawImageItems[nextIdx];
+                      if (target) handleSelectVisualMedia(target);
+                    }}
+                    onChangeSlideDuration={updateSlideCustomDuration}
+                    onAnchorAtTime={(slideIdx, sec) => {
+                      updateSlideStartTime(slideIdx, sec);
+                      if (sec !== null) {
+                        addToast(`Image #${slideIdx + 1} placée à ${sec.toFixed(1)}s !`, 'success');
+                      }
+                    }}
+                    onDuplicateSlide={(slideIdx) => {
+                      const target = rawImageItems[slideIdx];
+                      if (target) handleDuplicateVisualMedia(target);
+                    }}
+                    onResetAllDurations={resetAllSlideDurations}
+                    onPreviewFromTime={(startSec) => handleSeekTimeline(startSec)}
+                  />
+                )}
               </div>
             )}
 
@@ -3491,6 +4034,27 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                 <SquareIcon className="w-3 h-3" />
                 <span>1:1</span>
               </button>
+
+              <button
+                type="button"
+                onClick={toggleKemanSeal}
+                aria-pressed={showKemanSeal}
+                title="Apposer le sceau officiel Keman AI · by RidiaLArt en bas à droite de vos images et vidéos"
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1.5 cursor-pointer border transition-colors ${
+                  showKemanSeal
+                    ? 'bg-amber-500/20 text-amber-300 border-amber-400/60 shadow-sm'
+                    : 'bg-[#11111b] text-[#a6adc8] border-[#313244] hover:text-[#cdd6f4]'
+                }`}
+              >
+                <span className="w-4 h-4 rounded-full overflow-hidden ring-1 ring-amber-400/50 bg-black shrink-0">
+                  <img
+                    src={showKemanSeal ? KEMAN_SEAL_ANIMATED_GIF_URL : KEMAN_SEAL_IMAGE_URL}
+                    alt="Sceau Keman AI"
+                    className={showKemanSeal ? 'w-full h-full object-cover object-center scale-[1.09]' : 'w-full h-full object-cover scale-[1.15]'}
+                  />
+                </span>
+                <span>Sceau {showKemanSeal ? 'ON' : 'OFF'}</span>
+              </button>
             </div>
           </div>
 
@@ -3506,6 +4070,7 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
           >
             {resolvedBgVideoUrl ? (
               <video
+                ref={bgVideoRef}
                 src={resolvedBgVideoUrl}
                 muted
                 loop
@@ -3517,11 +4082,13 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
               const slideState = computeActiveSlideState(
                 resolvedSlideshowUrls.length,
                 currentTime,
-                effectiveDuration,
+                stageTotalDuration,
                 transitionStyle,
                 slideDurationSec,
                 autoFitSlidesToAudio,
-                perPairTransitions
+                perPairTransitions,
+                perSlideDurations,
+                perSlideStartTimes
               );
               const currSrc = resolvedSlideshowUrls[slideState.currentIndex] || resolvedSlideshowUrls[0];
               const nextSrc = resolvedSlideshowUrls[slideState.nextIndex] || currSrc;
@@ -3535,6 +4102,8 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                     activeTransitionStyle={slideState.activeTransitionStyle}
                     animationStyle={animationStyle}
                     effectStyle={effectStyle}
+                    effectIntensity={effectIntensity}
+                    timeSec={currentTime}
                     slideProgress={slideState.slideProgress}
                     transitionProgress={slideState.transitionProgress}
                     isMulti={isMulti}
@@ -3569,12 +4138,19 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                   ? 'justify-center'
                   : 'justify-end pb-20';
 
-              const styleClass =
+              const textColor =
                 subtitleStyle === 'gold_slam'
-                  ? 'bg-[#140c04]/80 text-[#fde68a] border border-[#f59e0b]/50'
+                  ? '#fde68a'
                   : subtitleStyle === 'neon_cyan'
-                  ? 'bg-[#06101c]/80 text-[#e0f2fe] border border-[#38bdf8]/50'
-                  : 'bg-black/70 text-white border border-white/10';
+                  ? '#e0f2fe'
+                  : '#ffffff';
+
+              const cornerClass =
+                subtitleCornerStyle === 'sharp'
+                  ? 'rounded-sm'
+                  : subtitleCornerStyle === 'pill'
+                  ? 'rounded-full'
+                  : 'rounded-xl';
 
               const sizeClass =
                 subtitleSize === 'sm'
@@ -3584,7 +4160,7 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                   : 'text-sm sm:text-base';
 
               const stageWordTimeline =
-                isPlaying && activeCue
+                (isPlaying || currentTime > 0) && activeCue
                   ? buildWordPlaybackTimeline(activeCue.text, Math.max(0.5, activeCue.end - activeCue.start), cadenceWpm)
                   : null;
               const cueLocalTime = activeCue ? Math.max(0, currentTime - activeCue.start) : 0;
@@ -3593,7 +4169,17 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                 <div className={`relative z-10 flex-1 flex flex-col items-center px-2 ${posClass}`}>
                   {segments.length > 0 && activeCue ? (
                     <div
-                      className={`max-w-[94%] text-center font-extrabold leading-snug break-words whitespace-pre-wrap px-3.5 py-2 rounded-xl backdrop-blur-sm shadow-lg ${styleClass} ${sizeClass}`}
+                      className={`max-w-[94%] text-center font-extrabold leading-snug break-words whitespace-pre-wrap px-3.5 py-2 ${cornerClass} ${
+                        subtitleBgOpacity > 5 ? 'backdrop-blur-sm border shadow-lg' : ''
+                      } ${subtitleUppercase ? 'uppercase' : ''} ${sizeClass}`}
+                      style={{
+                        backgroundColor: getSubtitleBgColorRgba(subtitleStyle, subtitleBgOpacity, subtitleBgTint),
+                        borderColor: getSubtitleBorderColorRgba(subtitleStyle, subtitleBgOpacity, subtitleBgTint),
+                        color: textColor,
+                        textShadow: subtitleOutline
+                          ? '0 2px 4px rgba(0,0,0,0.95), 0 0 2px rgba(0,0,0,0.9)'
+                          : '0 1px 2px rgba(0,0,0,0.45)',
+                      }}
                     >
                       {stageWordTimeline && stageWordTimeline.words.length > 0 ? (
                         <span className="inline-flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5">
@@ -3624,6 +4210,20 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
               );
             })()}
 
+            {/* Optional Keman AI by RidiaLArt Bottom-Right Animated Seal Overlay */}
+            {showKemanSeal && (
+              <div
+                className="absolute bottom-[74px] right-3 z-[15] w-11 h-11 sm:w-12 sm:h-12 rounded-full overflow-hidden ring-1 ring-amber-400/60 shadow-lg bg-black/90 pointer-events-none opacity-95"
+                title="Sceau officiel Keman AI by RidiaLArt"
+              >
+                <img
+                  src={KEMAN_SEAL_ANIMATED_GIF_URL}
+                  alt="Sceau Keman AI by RidiaLArt"
+                  className="w-full h-full object-cover object-center scale-[1.09]"
+                />
+              </div>
+            )}
+
             {/* Hidden audio elements */}
             {resolvedVoiceUrl && (
               <audio
@@ -3650,44 +4250,117 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
               />
             )}
 
-            {/* Play/Pause Control Bar */}
-            <div className="absolute bottom-3 left-3 right-3 z-20 flex items-center justify-between gap-2 p-2.5 rounded-xl bg-black/70 backdrop-blur-md border border-white/10">
-              <button
-                type="button"
-                onClick={togglePlay}
-                disabled={!voiceAudioUrl}
-                className="w-9 h-9 rounded-full bg-[#f59e0b] text-[#11111b] flex items-center justify-center cursor-pointer hover:scale-105 transition-transform disabled:opacity-45 shrink-0"
-              >
-                {isPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current ml-0.5" />}
-              </button>
+            {/* Play/Pause & Interactive Timeline Seek Control Bar */}
+            {(() => {
+              const totalTimelineSpan = Math.max(0.1, stageTotalDuration);
+              const clampedTimelinePos = Math.min(currentTime, totalTimelineSpan);
+              const timelinePct = Math.min(100, Math.max(0, (clampedTimelinePos / totalTimelineSpan) * 100));
+              const canPlayTimeline =
+                Boolean(voiceAudioUrl) ||
+                resolvedSlideshowUrls.length > 0 ||
+                Boolean(resolvedBgVideoUrl) ||
+                segments.length > 0;
+              const activeSlideLabel =
+                resolvedSlideshowUrls.length > 1
+                  ? (() => {
+                      const sState = computeActiveSlideState(
+                        resolvedSlideshowUrls.length,
+                        clampedTimelinePos,
+                        totalTimelineSpan,
+                        transitionStyle,
+                        slideDurationSec,
+                        autoFitSlidesToAudio,
+                        perPairTransitions,
+                        perSlideDurations,
+                        perSlideStartTimes
+                      );
+                      return `Img ${sState.currentIndex + 1}/${resolvedSlideshowUrls.length}`;
+                    })()
+                  : null;
 
-              <div className="flex-1 mx-1.5 min-w-0">
-                <div className="flex justify-between text-[10px] text-[#a6adc8] mb-1 tabular-nums">
-                  <span>{currentTime.toFixed(1)}s</span>
-                  <span>
-                    {effectiveDuration.toFixed(1)}s {measuredVoiceDuration ? '(voix)' : `(${cadenceWpm} mpm)`}
-                  </span>
-                </div>
-                <div className="w-full bg-white/20 h-1.5 rounded-full overflow-hidden">
-                  <div
-                    className="bg-[#f59e0b] h-full transition-all"
-                    style={{ width: `${Math.min(100, (currentTime / (effectiveDuration || 1)) * 100)}%` }}
-                  />
-                </div>
-              </div>
+              return (
+                <div className="absolute bottom-3 left-3 right-3 z-20 flex items-center justify-between gap-2.5 p-2.5 rounded-xl bg-black/75 backdrop-blur-md border border-white/15">
+                  <button
+                    type="button"
+                    onClick={togglePlay}
+                    disabled={!canPlayTimeline}
+                    aria-label={isPlaying ? 'Mettre en pause' : 'Lire la timeline'}
+                    className="w-10 h-10 rounded-full bg-[#f59e0b] text-[#11111b] flex items-center justify-center cursor-pointer hover:scale-105 transition-transform disabled:opacity-45 shrink-0 shadow-md"
+                  >
+                    {isPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current ml-0.5" />}
+                  </button>
 
-              <button
-                type="button"
-                onClick={bgMusicUrl ? () => void handleMixAndDownload('mp3') : () => void handleDownloadVoiceMp3()}
-                disabled={!voiceAudioUrl || isMixingAudio}
-                className="px-2.5 py-1.5 rounded-lg bg-[#89b4fa] text-[#11111b] font-bold text-[11px] flex items-center gap-1 cursor-pointer disabled:opacity-40 shrink-0"
-                title="Télécharger l'audio MP3 universel"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>MP3</span>
-              </button>
-            </div>
+                  <div className="flex-1 mx-1 min-w-0">
+                    <div className="flex items-center justify-between text-[10px] mb-0.5 tabular-nums gap-2">
+                      <span className="font-bold text-[#fbbf24]">{clampedTimelinePos.toFixed(1)}s</span>
+                      {activeSlideLabel && (
+                        <span className="font-semibold text-[#cdd6f4] truncate">{activeSlideLabel}</span>
+                      )}
+                      <span className="text-[#a6adc8]">
+                        {totalTimelineSpan.toFixed(1)}s {measuredVoiceDuration ? '(voix)' : `(${cadenceWpm} mpm)`}
+                      </span>
+                    </div>
+
+                    <div className="relative w-full h-7 flex items-center select-none touch-none">
+                      <div className="w-full h-2 rounded-full bg-white/20 overflow-hidden pointer-events-none">
+                        <div
+                          className="h-full bg-gradient-to-r from-[#f59e0b] to-[#fbbf24]"
+                          style={{ width: `${timelinePct}%` }}
+                        />
+                      </div>
+                      <div
+                        className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-4 h-4 rounded-full bg-[#fbbf24] border-2 border-[#11111b] shadow-[0_0_10px_rgba(245,158,11,0.9)] pointer-events-none"
+                        style={{ left: `${timelinePct}%` }}
+                      />
+                      <input
+                        type="range"
+                        min={0}
+                        max={totalTimelineSpan}
+                        step={0.05}
+                        value={clampedTimelinePos}
+                        onChange={(e) => handleSeekTimeline(parseFloat(e.target.value))}
+                        aria-label="Curseur de position sur la timeline"
+                        className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                      />
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={bgMusicUrl ? () => void handleMixAndDownload('mp3') : () => void handleDownloadVoiceMp3()}
+                    disabled={!voiceAudioUrl || isMixingAudio}
+                    className="min-h-[36px] px-2.5 py-1.5 rounded-lg bg-[#89b4fa] text-[#11111b] font-bold text-[11px] flex items-center gap-1 cursor-pointer disabled:opacity-40 shrink-0"
+                    title="Télécharger l'audio MP3 universel"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>MP3</span>
+                  </button>
+                </div>
+              );
+            })()}
           </div>
+
+          {rawImageItems.length > 0 && (
+            <VoiceoverWaveformTimeline
+              audioSource={voiceBlob || resolvedVoiceUrl || resolvedBgMusicUrl || null}
+              totalDurationSec={Math.max(effectiveDuration, stageTotalDuration)}
+              currentTimeSec={currentTime}
+              slots={slideTimelineMeta.slots}
+              selectedSlideIndex={activeSelectedImgIdx}
+              slideNames={rawImageItems.map((it) => it.name)}
+              segments={segments}
+              isPlaying={isPlaying}
+              onTogglePlay={togglePlay}
+              onSelectSlideIndex={(nextIdx) => {
+                const target = rawImageItems[nextIdx];
+                if (target) handleSelectVisualMedia(target);
+              }}
+              onSeekTime={(sec) => handleSeekTimeline(sec)}
+              onAnchorSlideStartTime={(slideIdx, sec) => {
+                updateSlideStartTime(slideIdx, sec);
+              }}
+            />
+          )}
 
           <InlineVisualStudioDrawer
             slidesCount={Math.max(1, rawImageItems.length)}
@@ -3695,11 +4368,14 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
             transitionStyle={transitionStyle}
             animationStyle={animationStyle}
             effectStyle={effectStyle}
+            effectIntensity={effectIntensity}
             perPairTransitions={perPairTransitions}
             onChangeGlobalTransition={updateTransitionStyle}
             onChangePairTransition={updatePairTransition}
             onChangeAnimation={updateAnimationStyle}
             onChangeEffect={updateEffectStyle}
+            onChangeEffectIntensity={updateEffectIntensity}
+            previewThumbUrl={resolvedSlideItems[0]?.src || resolvedImageUrl || null}
           />
 
           {/* Export Audio, SRT & Video Bar */}
@@ -3856,6 +4532,84 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
               </select>
             </div>
 
+            {/* Opacité du fond & options d'affichage */}
+            <div className="p-2.5 rounded-lg bg-[#11111b] border border-[#313244] space-y-2 text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[#a6adc8] font-semibold">
+                  Opacité du fond :
+                  <span className="ml-1.5 font-mono font-bold text-[#67e8f9]">{subtitleBgOpacity}%</span>
+                </span>
+                <div className="flex items-center gap-1 flex-wrap">
+                  {[0, 40, 80, 100].map((v) => (
+                    <button
+                      key={v}
+                      type="button"
+                      onClick={() => updateSubtitleBgOpacity(v)}
+                      className={`px-2 py-0.5 rounded text-[10px] font-semibold border cursor-pointer ${
+                        subtitleBgOpacity === v
+                          ? 'bg-[#f59e0b] text-[#11111b] border-[#f59e0b]'
+                          : 'bg-[#181825] text-[#cdd6f4] border-[#313244]'
+                      }`}
+                    >
+                      {v === 0 ? '0% Transp.' : `${v}%`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                value={subtitleBgOpacity}
+                onChange={(e) => updateSubtitleBgOpacity(Number(e.target.value))}
+                aria-label="Opacité du fond des sous-titres"
+                className="w-full accent-[#f59e0b] cursor-pointer"
+              />
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <select
+                  value={subtitleBgTint}
+                  onChange={(e) => updateSubtitleBgTint(e.target.value as SubtitleBgTintOption)}
+                  aria-label="Couleur du fond des sous-titres"
+                  className="flex-1 min-w-[120px] p-1.5 rounded-lg bg-[#181825] border border-[#313244] text-[11px] text-[#cdd6f4]"
+                >
+                  <option value="auto">Fond : Auto</option>
+                  <option value="black">Fond : Noir pur</option>
+                  <option value="obsidian">Fond : Obsidienne</option>
+                  <option value="amber">Fond : Ambre sombre</option>
+                  <option value="navy">Fond : Bleu nuit</option>
+                </select>
+                <select
+                  value={subtitleCornerStyle}
+                  onChange={(e) => updateSubtitleCornerStyle(e.target.value as SubtitleCornerStyleOption)}
+                  aria-label="Forme du fond des sous-titres"
+                  className="flex-1 min-w-[115px] p-1.5 rounded-lg bg-[#181825] border border-[#313244] text-[11px] text-[#cdd6f4]"
+                >
+                  <option value="rounded">Cadre : Arrondi</option>
+                  <option value="sharp">Cadre : Rectangulaire</option>
+                  <option value="pill">Cadre : Pilule</option>
+                </select>
+                <label className="flex items-center gap-1.5 px-2 py-1 rounded bg-[#181825] border border-[#313244] text-[#cdd6f4] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={subtitleOutline}
+                    onChange={(e) => updateSubtitleOutline(e.target.checked)}
+                    className="accent-[#f59e0b]"
+                  />
+                  <span>Contour</span>
+                </label>
+                <label className="flex items-center gap-1.5 px-2 py-1 rounded bg-[#181825] border border-[#313244] text-[#cdd6f4] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={subtitleUppercase}
+                    onChange={(e) => updateSubtitleUppercase(e.target.checked)}
+                    className="accent-[#f59e0b]"
+                  />
+                  <span>MAJ.</span>
+                </label>
+              </div>
+            </div>
+
             {/* Calibration Synchro Légende / Voix Off */}
             <div className="p-2.5 rounded-lg bg-[#11111b] border border-[#313244] flex flex-wrap items-center justify-between gap-2 text-[11px]">
               <span className="text-[#a6adc8] font-semibold">
@@ -3951,11 +4705,13 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
         transitionStyle={transitionStyle}
         animationStyle={animationStyle}
         effectStyle={effectStyle}
+        effectIntensity={effectIntensity}
         perPairTransitions={perPairTransitions}
         onChangeGlobalTransition={updateTransitionStyle}
         onChangePairTransition={updatePairTransition}
         onChangeAnimation={updateAnimationStyle}
         onChangeEffect={updateEffectStyle}
+        onChangeEffectIntensity={updateEffectIntensity}
       />
     </div>
   );

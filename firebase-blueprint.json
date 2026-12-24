@@ -1,0 +1,266 @@
+{
+  "entities": {
+    "VoxLibraryDoc": {
+      "title": "VoxLibraryDoc",
+      "description": "Studio library, custom voice profiles, or RidiaLArt portfolio document synced for the studio owner.",
+      "type": "object",
+      "properties": {
+        "library": {
+          "type": "object",
+          "description": "Project library map"
+        },
+        "profiles": {
+          "type": "array",
+          "description": "Custom voice design profiles"
+        },
+        "artworks": {
+          "type": "array",
+          "description": "Portfolio artworks metadata"
+        },
+        "customWritings": {
+          "type": "array",
+          "description": "Portfolio writings"
+        },
+        "updatedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Last update timestamp or epoch"
+        }
+      }
+    },
+    "KnowledgeChunk": {
+      "title": "KnowledgeChunk",
+      "description": "Validated endogenous knowledge document indexed for Keman AI RAG retrieval.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Document title"
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Doctrinal category slug"
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20000,
+          "description": "Document content text or Markdown"
+        },
+        "embedding": {
+          "type": "array",
+          "description": "Numerical embedding vector (up to 3072 dimensions)"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["indexed", "archived"],
+          "description": "Publication status in active Keman AI knowledge base"
+        },
+        "referenceImage": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 180000,
+          "pattern": "^(data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+|https://.+|/assets/.+)$",
+          "description": "Optional compressed reference image data URL or asset URL"
+        },
+        "authorUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Optional contributor UID when promoted from a submission"
+        },
+        "sourceSubmissionId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Optional origin submission ID"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        }
+      },
+      "required": ["title", "category", "content", "embedding", "status", "createdAt"]
+    },
+    "KnowledgeSubmission": {
+      "title": "KnowledgeSubmission",
+      "description": "User-submitted cultural knowledge proposal or correction awaiting admin moderation.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 200,
+          "description": "Proposed document title"
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Category slug"
+        },
+        "content": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 12000,
+          "description": "Proposed endogenous content"
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": ["proposal", "correction"],
+          "description": "Whether this is a new knowledge fiche or a chat correction"
+        },
+        "referenceImage": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 180000,
+          "pattern": "^(data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+|https://.+|/assets/.+)$",
+          "description": "Optional compressed reference image data URL or asset URL"
+        },
+        "originalQuestion": {
+          "type": "string",
+          "maxLength": 1500,
+          "description": "Optional original user prompt when submitting a chat correction"
+        },
+        "aiReply": {
+          "type": "string",
+          "maxLength": 5000,
+          "description": "Optional Keman AI reply being corrected"
+        },
+        "authorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Authenticated contributor UID"
+        },
+        "authorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Public contributor display name (no email PII)"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"],
+          "description": "Moderation state"
+        },
+        "reviewNote": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional admin review note"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "reviewedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server moderation timestamp"
+        }
+      },
+      "required": ["title", "category", "content", "sourceType", "authorUid", "authorName", "status", "createdAt"]
+    },
+    "KemanFeedback": {
+      "title": "KemanFeedback",
+      "description": "User rating (thumbs up/down) and optional correction on a Keman AI response.",
+      "type": "object",
+      "properties": {
+        "rating": {
+          "type": "string",
+          "enum": ["up", "down"],
+          "description": "Thumbs up or down"
+        },
+        "userPrompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "Prompt sent by user"
+        },
+        "modelReply": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 6000,
+          "description": "Keman AI reply text"
+        },
+        "correctionNote": {
+          "type": "string",
+          "maxLength": 3000,
+          "description": "Optional user correction or cultural nuance"
+        },
+        "authorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Authenticated contributor UID"
+        },
+        "authorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Non-PII display name"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["new", "reviewed", "promoted"],
+          "description": "Admin review status"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "reviewedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server review timestamp"
+        }
+      },
+      "required": ["rating", "userPrompt", "modelReply", "authorUid", "authorName", "status", "createdAt"]
+    },
+    "AdminMarker": {
+      "title": "AdminMarker",
+      "description": "Admin privilege marker document keyed by UID.",
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["admin"]
+        }
+      },
+      "required": ["role"]
+    }
+  },
+  "firestore": {
+    "/vox_library/{docId}": {
+      "schema": { "$ref": "#/entities/VoxLibraryDoc" },
+      "description": "Studio library, custom voice profiles, and RidiaLArt portfolio snapshots."
+    },
+    "/knowledge_chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/KnowledgeChunk" },
+      "description": "Validated Keman AI endogenous knowledge chunks."
+    },
+    "/knowledge_submissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/KnowledgeSubmission" },
+      "description": "Contributor knowledge proposals and corrections awaiting admin validation."
+    },
+    "/keman_feedback/{feedbackId}": {
+      "schema": { "$ref": "#/entities/KemanFeedback" },
+      "description": "User thumbs up/down feedback and suggested corrections for Keman AI."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminMarker" },
+      "description": "Trusted admin UID records."
+    }
+  }
+}

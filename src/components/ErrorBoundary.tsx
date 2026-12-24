@@ -64,13 +64,22 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       const hasDraft = Boolean(
         snap.text?.trim() ||
           snap.slamDraft?.poemText?.trim() ||
+          snap.transcriptionDraft?.rawText?.trim() ||
+          (snap.transcriptionDraft?.segments && snap.transcriptionDraft.segments.length > 0) ||
+          snap.transcriptionDraft?.hasSourceMediaBlob ||
+          snap.transcriptionDraft?.hasVoiceoverBlob ||
           snap.hasAudioDraftBlob
       );
       this.setState({ hasSavedDraft: hasDraft });
     } catch {
       const existing = loadSessionRecoverySnapshot();
       this.setState({
-        hasSavedDraft: Boolean(existing?.text?.trim() || existing?.slamDraft?.poemText?.trim()),
+        hasSavedDraft: Boolean(
+          existing?.text?.trim() ||
+            existing?.slamDraft?.poemText?.trim() ||
+            existing?.transcriptionDraft?.rawText?.trim() ||
+            (existing?.transcriptionDraft?.segments && existing.transcriptionDraft.segments.length > 0)
+        ),
       });
     }
   }

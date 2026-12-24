@@ -302,6 +302,95 @@ export async function authFetch(
   };
 
   const isApiCall = url.startsWith('/api/') || url.includes('/api/');
+
+  const sendViaXhr = (): Promise<Response> =>
+    new Promise<Response>((resolve, reject) => {
+      if (typeof XMLHttpRequest === 'undefined') {
+        reject(new Error('XMLHttpRequest unavailable'));
+        return;
+      }
+      if (mergedInit.signal?.aborted) {
+        reject(new DOMException('The operation was aborted.', 'AbortError'));
+        return;
+      }
+
+      const xhr = new XMLHttpRequest();
+      const method = (mergedInit.method || 'GET').toUpperCase();
+      xhr.open(method, url, true);
+      xhr.responseType = 'arraybuffer';
+      xhr.timeout = body instanceof FormData ? 180000 : 90000;
+
+      headers.forEach((value, key) => {
+        try {
+          // Skip forbidden headers just in case
+          if (!/^(content-length|host|origin|referer|user-agent)$/i.test(key)) {
+            xhr.setRequestHeader(key, value);
+          }
+        } catch {
+          // ignore restricted header
+        }
+      });
+
+      const onAbort = () => {
+        try {
+          xhr.abort();
+        } catch {}
+        reject(new DOMException('The operation was aborted.', 'AbortError'));
+      };
+      mergedInit.signal?.addEventListener('abort', onAbort, { once: true });
+
+      const cleanup = () => {
+        mergedInit.signal?.removeEventListener('abort', onAbort);
+      };
+
+      xhr.onload = () => {
+        cleanup();
+        if (xhr.status < 200 || xhr.status > 599) {
+          reject(new Error('Failed to fetch via XHR'));
+          return;
+        }
+        const respHeaders = new Headers();
+        const rawHeaders = xhr.getAllResponseHeaders() || '';
+        rawHeaders.split(/\r?\n/).forEach((line) => {
+          const idx = line.indexOf(':');
+          if (idx > 0) {
+            const k = line.slice(0, idx).trim();
+            const v = line.slice(idx + 1).trim();
+            if (k) {
+              try {
+                respHeaders.append(k, v);
+              } catch {}
+            }
+          }
+        });
+        const nullBodyStatus = xhr.status === 204 || xhr.status === 205 || xhr.status === 304;
+        const respBody = nullBodyStatus ? null : (xhr.response as ArrayBuffer) || new ArrayBuffer(0);
+        resolve(
+          new Response(respBody, {
+            status: xhr.status,
+            statusText: xhr.statusText || '',
+            headers: respHeaders,
+          })
+        );
+      };
+
+      xhr.onerror = () => {
+        cleanup();
+        reject(new Error('Failed to fetch via XHR'));
+      };
+      xhr.ontimeout = () => {
+        cleanup();
+        reject(new Error('Délai d’attente dépassé lors de la communication avec le serveur.'));
+      };
+
+      try {
+        xhr.send((body as XMLHttpRequestBodyInit) ?? null);
+      } catch (sendErr) {
+        cleanup();
+        reject(sendErr);
+      }
+    });
+
   const runFetchWithRetry = async (): Promise<Response> => {
     try {
       return await fetch(input, mergedInit);
@@ -309,11 +398,28 @@ export async function authFetch(
       if (mergedInit.signal?.aborted) {
         throw networkErr;
       }
+
+      // First fallback: bypass iframe/service-worker fetch wrapper with XHR for /api/* routes
+      if (isApiCall) {
+        try {
+          return await sendViaXhr();
+        } catch {
+          // Proceed to brief backoff retry below
+        }
+      }
+
       // Retry once after brief backoff for transient mobile 4G / gateway resets
       await new Promise((r) => setTimeout(r, 1200));
       try {
         return await fetch(input, mergedInit);
       } catch (retryErr: any) {
+        if (isApiCall) {
+          try {
+            return await sendViaXhr();
+          } catch {
+            // Fall through to structured error
+          }
+        }
         const rawMsg = retryErr?.message || networkErr?.message || '';
         if (/failed to fetch|load failed|networkerror|network request failed/i.test(rawMsg)) {
           throw new Error(
@@ -329,10 +435,11 @@ export async function authFetch(
   const contentType = (response.headers.get('content-type') || '').toLowerCase();
   const isTransientGatewayHtml =
     isApiCall &&
+    response.status !== 413 &&
     (response.status === 502 ||
       response.status === 503 ||
       response.status === 504 ||
-      contentType.includes('text/html'));
+      (contentType.includes('text/html') && response.status >= 500));
 
   if (isTransientGatewayHtml) {
     await new Promise((r) => setTimeout(r, 1100));
@@ -351,6 +458,12 @@ export async function safeJsonResponse<T = any>(
   response: Response,
   fallbackContext = 'du serveur'
 ): Promise<T> {
+  if (response.status === 413) {
+    throw new Error(
+      'Fichier trop volumineux pour le serveur (HTTP 413). Réduisez la taille du média ou importez la piste audio (.mp3/.m4a).'
+    );
+  }
+
   const rawText = await response.text();
   const trimmed = rawText.trim();
 

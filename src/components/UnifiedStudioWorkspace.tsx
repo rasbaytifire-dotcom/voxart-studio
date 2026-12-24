@@ -5,22 +5,29 @@
 
 import React, { useState, useRef, useEffect } from 'react';
 import { 
-  Bot, Send, Sparkles, Image as ImageIcon, Film, Volume2, 
+  Bot, Send, Sparkles, Image as ImageIcon, Film, Music, Volume2, 
   Save, Copy, Check, RefreshCw, Paperclip, X, Mic, RotateCcw,
-  Square, Settings, FolderPlus
+  Square, Settings, FolderPlus, BookOpen, ThumbsUp, ThumbsDown, MessageSquarePlus, LogIn, LogOut
 } from 'lucide-react';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { authFetch, apiAuthStore, safeJsonResponse } from '../services/apiAuth';
+import { retrieveKnowledgeContext } from '../services/knowledgeRag';
+import { useFirebaseAuth } from '../firebase';
+import { submitKemanFeedback, submitKnowledgeProposal } from '../services/kemanModeration';
+import { KEMAN_SEAL_IMAGE_URL, KEMAN_SEAL_ANIMATED_GIF_URL } from '../utils/kemanSeal';
+import { KemanSealIntroModal } from './KemanSealIntroModal';
+import { compressReferenceImageFile } from '../utils/referenceImage';
+import {
+  getDefaultAttachmentPrompt,
+  inferSuggestedTitleFromAnalysis,
+  readChatMediaAttachment,
+  type KemanMediaAttachment,
+} from '../utils/mediaAttachment';
 
 interface ChatMessage {
   role: 'user' | 'model';
   content: string;
-  attachment?: {
-    mimeType: string;
-    data: string;
-    name: string;
-    type: 'image' | 'video';
-  };
+  attachment?: KemanMediaAttachment;
 }
 
 interface UnifiedStudioWorkspaceProps {
@@ -55,13 +62,177 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
 }) => {
   // Start with clean discussion space (no verbose agent presentation wall)
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [showSealIntro, setShowSealIntro] = useState(false);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
-  const [attachment, setAttachment] = useState<{ mimeType: string; data: string; name: string; type: 'image' | 'video' } | null>(null);
+  const [attachment, setAttachment] = useState<KemanMediaAttachment | null>(null);
   
   // Discrete state for message actions
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [speakingIndex, setSpeakingIndex] = useState<number | null>(null);
+  const [useKnowledgeBase, setUseKnowledgeBase] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('voxart_use_knowledge_base') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+
+  const { isVerified, isAdmin, displayName, signInWithGoogle, signOutUser } = useFirebaseAuth();
+  const [feedbackRatings, setFeedbackRatings] = useState<Record<number, 'up' | 'down'>>({});
+  const [correctionIdx, setCorrectionIdx] = useState<number | null>(null);
+  const [correctionTitle, setCorrectionTitle] = useState('');
+  const [correctionCategory, setCorrectionCategory] = useState('axes');
+  const [correctionNote, setCorrectionNote] = useState('');
+  const [alsoProposeCard, setAlsoProposeCard] = useState(true);
+  const [isSubmittingFeedback, setIsSubmittingFeedback] = useState(false);
+
+  const toggleKnowledgeBase = () => {
+    setUseKnowledgeBase(prev => {
+      const next = !prev;
+      try {
+        localStorage.setItem('voxart_use_knowledge_base', String(next));
+      } catch {}
+      addToast(
+        next ? 'Base de Connaissance activée pour la discussion.' : 'Base de Connaissance désactivée pour la discussion.',
+        'info'
+      );
+      return next;
+    });
+  };
+
+  const getPrecedingUserMessage = (modelMsgIndex: number): ChatMessage | null => {
+    for (let i = modelMsgIndex - 1; i >= 0; i--) {
+      if (messages[i]?.role === 'user') {
+        return messages[i];
+      }
+    }
+    return null;
+  };
+
+  const getPrecedingUserPrompt = (modelMsgIndex: number): string => {
+    return getPrecedingUserMessage(modelMsgIndex)?.content || 'Question Keman AI';
+  };
+
+  const ensureContributorSignedIn = async (): Promise<boolean> => {
+    if (isVerified) return true;
+    try {
+      const user = await signInWithGoogle();
+      if (!user.emailVerified) {
+        addToast('Veuillez utiliser un compte Google vérifié.', 'error');
+        return false;
+      }
+      addToast('Connecté avec Google ! Tu peux maintenant enrichir Keman AI.', 'success');
+      return true;
+    } catch (err: any) {
+      if (err?.code !== 'auth/popup-closed-by-user') {
+        addToast('Connexion Google annulée ou bloquée.', 'info');
+      }
+      return false;
+    }
+  };
+
+  const handleQuickFeedback = async (idx: number, modelReply: string, rating: 'up' | 'down') => {
+    if (rating === 'down') {
+      setCorrectionIdx(prev => (prev === idx ? null : idx));
+      const userPrompt = getPrecedingUserPrompt(idx);
+      setCorrectionTitle(`Précision : ${userPrompt.slice(0, 60)}`);
+      return;
+    }
+
+    const ok = await ensureContributorSignedIn();
+    if (!ok) return;
+    try {
+      await submitKemanFeedback({
+        rating: 'up',
+        userPrompt: getPrecedingUserPrompt(idx),
+        modelReply,
+      });
+      setFeedbackRatings(prev => ({ ...prev, [idx]: 'up' }));
+      addToast('Merci ! Avis positif enregistré pour Keman AI.', 'success');
+    } catch (err: any) {
+      addToast(err?.message || "Impossible d'enregistrer votre avis.", 'error');
+    }
+  };
+
+  const handleSubmitCorrection = async (idx: number, modelReply: string) => {
+    if (correctionNote.trim().length < 5) {
+      addToast('Écris au moins quelques mots pour préciser la correction.', 'info');
+      return;
+    }
+    const ok = await ensureContributorSignedIn();
+    if (!ok) return;
+
+    setIsSubmittingFeedback(true);
+    const userPrompt = getPrecedingUserPrompt(idx);
+    try {
+      await submitKemanFeedback({
+        rating: 'down',
+        userPrompt,
+        modelReply,
+        correctionNote: correctionNote.trim(),
+      });
+
+      let referenceImage: string | undefined;
+      const precedingAtt = getPrecedingUserMessage(idx)?.attachment;
+      if (precedingAtt && precedingAtt.type === 'image' && alsoProposeCard) {
+        try {
+          const res = await fetch(`data:${precedingAtt.mimeType};base64,${precedingAtt.data}`);
+          const blob = await res.blob();
+          const imgFile = new File([blob], precedingAtt.name || 'reference.jpg', {
+            type: precedingAtt.mimeType || 'image/jpeg',
+          });
+          const compressed = await compressReferenceImageFile(imgFile);
+          referenceImage = compressed.dataUrl;
+        } catch {
+          // Proceed without attaching reference image if compression fails
+        }
+      }
+
+      let proposed = false;
+      if (alsoProposeCard && correctionNote.trim().length >= 10) {
+        await submitKnowledgeProposal({
+          title: correctionTitle.trim() || `Correction : ${userPrompt.slice(0, 50)}`,
+          category: correctionCategory,
+          content: correctionNote.trim(),
+          sourceType: 'correction',
+          ...(referenceImage ? { referenceImage } : {}),
+          originalQuestion: userPrompt,
+          aiReply: modelReply,
+        });
+        proposed = true;
+      }
+
+      setFeedbackRatings(prev => ({ ...prev, [idx]: 'down' }));
+      setCorrectionIdx(null);
+      setCorrectionNote('');
+      setCorrectionTitle('');
+      addToast(
+        proposed
+          ? 'Fiche pré-remplie envoyée dans la file de validation administrateur !'
+          : 'Retour enregistré pour améliorer Keman AI. Merci !',
+        'success'
+      );
+    } catch (err: any) {
+      addToast(err?.message || "Erreur lors de l'envoi du retour.", 'error');
+    } finally {
+      setIsSubmittingFeedback(false);
+    }
+  };
+
+  const handleOpenSaveAsKnowledgeCard = (idx: number, modelReply: string) => {
+    const prevUser = getPrecedingUserMessage(idx);
+    const suggested = inferSuggestedTitleFromAnalysis(
+      modelReply,
+      prevUser?.content || '',
+      prevUser?.attachment?.name
+    );
+    setCorrectionIdx(prev => (prev === idx ? null : idx));
+    setCorrectionTitle(suggested.title);
+    setCorrectionCategory(suggested.category);
+    setCorrectionNote(modelReply.trim());
+    setAlsoProposeCard(true);
+  };
 
   // Save Modal state
   const [selectedProject, setSelectedProject] = useState<string>(Object.keys(library)[0] || 'Projet_Principal');
@@ -121,31 +292,23 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
     return blocks.length > 0 ? blocks : [{ type: 'text', content }];
   };
 
-  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
 
-    const isVideo = file.type.startsWith('video/');
-    const isImage = file.type.startsWith('image/');
-
-    if (!isVideo && !isImage) {
-      addToast("Veuillez importer un fichier image ou vidéo valide.", "error");
-      return;
+    try {
+      const nextAttachment = await readChatMediaAttachment(file);
+      setAttachment(nextAttachment);
+      addToast(
+        nextAttachment.type === 'audio'
+          ? `Audio "${file.name}" attaché pour analyse sonore`
+          : `Média "${file.name}" attaché pour analyse`,
+        'success'
+      );
+    } catch (err: any) {
+      addToast(err?.message || "Veuillez importer un fichier image, audio ou vidéo valide.", "error");
     }
-
-    const reader = new FileReader();
-    reader.onload = () => {
-      const base64String = (reader.result as string).split(',')[1];
-      setAttachment({
-        mimeType: file.type,
-        data: base64String,
-        name: file.name,
-        type: isVideo ? 'video' : 'image'
-      });
-      addToast(`Média "${file.name}" attaché pour analyse`, "success");
-    };
-    reader.readAsDataURL(file);
-    e.target.value = '';
   };
 
   const handleSend = async (textToSend?: string) => {
@@ -154,7 +317,7 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
 
     const userMessage: ChatMessage = {
       role: 'user',
-      content: query || (attachment ? `Analyse ce fichier ${attachment.type === 'video' ? 'vidéo' : 'image'} (${attachment.name})` : ''),
+      content: query || (attachment ? getDefaultAttachmentPrompt(attachment) : ''),
       attachment: attachment || undefined
     };
 
@@ -167,6 +330,15 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
     const effectiveKey = (apiKey && apiKey.trim()) || apiAuthStore.getKey();
 
     try {
+      let knowledgeContext: Array<{ title: string; category: string; content: string; referenceImage?: string }> = [];
+      if (useKnowledgeBase && query) {
+        try {
+          knowledgeContext = await retrieveKnowledgeContext(query, effectiveKey, 3);
+        } catch {
+          knowledgeContext = [];
+        }
+      }
+
       const res = await authFetch('/api/chat', {
         method: 'POST',
         headers: { 
@@ -175,6 +347,7 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
         body: JSON.stringify({
           messages: newMessages,
           currentText: currentText,
+          knowledgeContext,
           apiKey: effectiveKey
         })
       }, effectiveKey);
@@ -272,36 +445,80 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
   const quickSuggestions = [
     {
       title: "💡 Analyser mon idée",
-      desc: "Posez votre concept, l'agent l'analyse avec rigueur",
+      desc: "Keman AI structure ton concept dans le contexte sénégalais & africain",
       prompt: "Voici mon idée : "
     },
     {
-      title: "🎙️ Créer un script vocal",
-      desc: "Conte ou texte avec indication du ton pour Text-to-Audio",
-      prompt: "Rédige un conte initiatique traditionnel pour le studio vocal avec le ton adapté."
+      title: "🎙️ Script d'oralité & Taasu",
+      desc: "Conte ou texte avec dictons, cadence griot et ton Text-to-Audio",
+      prompt: "Rédige un récit d'oralité sénégalaise (avec un dicton et des césures respiratoires) prêt pour le studio vocal sur : "
     },
     {
-      title: "🎨 Créer un prompt d'image",
-      desc: "Prompt cinématique pour image fixe (Anglais)",
-      prompt: "Crée un prompt d'image fixe cinématique inspiré de la charte RidiaLArt pour illustrer : "
+      title: "🎨 Prompt visuel anti-clichés",
+      desc: "Scène fidèle au Sénégal puis Afrique (en anglais, 0 stéréotype)",
+      prompt: "Crée un prompt d'image authentique ancré au Sénégal (sans aucun cliché générique) pour illustrer : "
+    },
+    {
+      title: "🎵 Analyser posture, tenue ou sonorité",
+      desc: "Joins une photo, un audio ou une vidéo (trombone 📎) pour l'analyser",
+      prompt: "Analyse ce média de référence (posture de jeu, habillement traditionnel, organologie ou sonorité & cadence) : "
     }
   ];
 
   return (
     <div className="bg-[#181825] border border-[#313244] rounded-2xl flex flex-col h-[650px] shadow-2xl overflow-hidden">
-      {/* Top Bar - Clean & Discrete Gemini Style */}
+      {/* Top Bar - Clean & Discrete Keman AI Style */}
       <div className="flex items-center justify-between px-4 py-2.5 bg-[#1e1e2e]/90 border-b border-[#313244]">
-        <div className="flex items-center gap-2">
-          <div className="w-7 h-7 rounded-lg bg-[#89b4fa]/20 border border-[#89b4fa]/30 flex items-center justify-center text-[#89b4fa]">
-            <Sparkles className="w-4 h-4" />
-          </div>
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => setShowSealIntro(true)}
+            title="Voir l'animation d'apparition du sceau Keman AI"
+            className="w-7 h-7 rounded-full overflow-hidden ring-1 ring-amber-400/50 shrink-0 bg-black shadow-sm cursor-pointer hover:scale-105 transition-transform"
+          >
+            <img src={KEMAN_SEAL_ANIMATED_GIF_URL} alt="Keman AI" className="w-full h-full object-cover object-center scale-[1.09]" />
+          </button>
           <div>
-            <span className="text-xs font-bold text-[#cdd6f4]">Discussion IA</span>
-            <span className="text-[10px] text-[#a6adc8] ml-2 font-mono">Gemini Flash • RidiaLArt</span>
+            <span className="text-xs font-bold text-[#cdd6f4]">Keman AI</span>
+            <span className="text-[10px] text-[#a6adc8] ml-2 font-mono">par RidiaLArt</span>
           </div>
         </div>
 
         <div className="flex items-center gap-1.5">
+          {isVerified ? (
+            <button
+              type="button"
+              onClick={() => signOutUser().then(() => addToast('Déconnecté.', 'info'))}
+              className="px-2 py-1 rounded-lg text-[10px] font-semibold flex items-center gap-1 bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25 transition-all"
+              title={`Connecté en tant que ${displayName}${isAdmin ? ' (Admin)' : ''} — Cliquer pour se déconnecter`}
+            >
+              <LogOut className="w-3 h-3" />
+              <span className="hidden sm:inline">{displayName.split(' ')[0]}{isAdmin ? ' · Admin' : ''}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => ensureContributorSignedIn()}
+              className="px-2 py-1 rounded-lg text-[10px] font-semibold flex items-center gap-1 bg-[#313244] text-[#cdd6f4] border border-[#45475a] hover:border-[#89b4fa] transition-all"
+              title="Se connecter avec Google pour contribuer à Keman AI"
+            >
+              <LogIn className="w-3 h-3 text-[#89b4fa]" />
+              <span className="hidden sm:inline">Connexion</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={toggleKnowledgeBase}
+            className={`px-2 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 transition-all border ${
+              useKnowledgeBase
+                ? 'bg-[#89b4fa]/15 text-[#89b4fa] border-[#89b4fa]/30 hover:bg-[#89b4fa]/25'
+                : 'bg-transparent text-[#6c7086] border-[#313244] hover:bg-[#313244] hover:text-[#a6adc8]'
+            }`}
+            title={useKnowledgeBase ? 'Base de Connaissance activée (cliquer pour couper)' : 'Base de Connaissance désactivée (cliquer pour activer)'}
+          >
+            <BookOpen className="w-3.5 h-3.5" />
+            <span>{useKnowledgeBase ? 'Base ON' : 'Base OFF'}</span>
+          </button>
           {onSwitchToStudio && (
              <button
                 onClick={onSwitchToStudio}
@@ -342,13 +559,18 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
       <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
         {messages.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center p-4 max-w-lg mx-auto space-y-4 animate-fadeIn">
-            <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-[#89b4fa]/20 to-[#cba6f7]/20 border border-[#89b4fa]/30 flex items-center justify-center text-[#89b4fa] shadow-lg">
-              <Bot className="w-6 h-6" />
-            </div>
+            <button
+              type="button"
+              onClick={() => setShowSealIntro(true)}
+              title="Voir l'animation d'apparition du sceau Keman AI"
+              className="w-20 h-20 rounded-full overflow-hidden ring-2 ring-amber-400/55 shadow-xl bg-black cursor-pointer hover:scale-105 transition-transform"
+            >
+              <img src={KEMAN_SEAL_ANIMATED_GIF_URL} alt="Sceau Keman AI by RidiaLArt" className="w-full h-full object-cover object-center scale-[1.09]" />
+            </button>
             <div>
-              <h3 className="text-sm sm:text-base font-bold text-[#cdd6f4]">Que souhaitez-vous explorer ?</h3>
+              <h3 className="text-sm sm:text-base font-bold text-[#cdd6f4]">Keman AI · par RidiaLArt</h3>
               <p className="text-xs text-[#a6adc8] mt-1">
-                Présentez votre idée pour analyse, demandez un script vocal formaté en bloc, ou un prompt d'image/animation.
+                Créez des prompts visuels fidèles au Sénégal et à l’Afrique, des scripts d’oralité prêts pour la voix, ou analysez votre idée.
               </p>
             </div>
 
@@ -380,13 +602,15 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
                 className={`flex gap-3 items-start animate-fadeIn ${msg.role === 'user' ? 'flex-row-reverse' : 'flex-row'}`}
               >
                 {/* Avatar */}
-                <div className={`w-7 h-7 rounded-xl flex items-center justify-center shrink-0 ${
-                  msg.role === 'user' 
-                    ? 'bg-[#cba6f7]/20 text-[#cba6f7] border border-[#cba6f7]/30 text-xs font-bold' 
-                    : 'bg-[#89b4fa]/20 text-[#89b4fa] border border-[#89b4fa]/30'
-                }`}>
-                  {msg.role === 'user' ? 'Vous' : <Sparkles className="w-3.5 h-3.5" />}
-                </div>
+                {msg.role === 'user' ? (
+                  <div className="w-7 h-7 rounded-xl flex items-center justify-center shrink-0 bg-[#cba6f7]/20 text-[#cba6f7] border border-[#cba6f7]/30 text-xs font-bold">
+                    Vous
+                  </div>
+                ) : (
+                  <div className="w-7 h-7 rounded-full overflow-hidden shrink-0 ring-1 ring-amber-400/45 bg-black">
+                    <img src={KEMAN_SEAL_IMAGE_URL} alt="Keman AI" className="w-full h-full object-cover scale-[1.15]" />
+                  </div>
+                )}
 
                 {/* Message Bubble & Content */}
                 <div className={`max-w-[85%] rounded-2xl text-xs sm:text-sm leading-relaxed ${
@@ -396,9 +620,24 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
                 }`}>
                   {/* Media attachment badge if any */}
                   {msg.attachment && (
-                    <div className="p-2 rounded-xl bg-black/40 border border-white/10 flex items-center gap-2 text-xs font-mono mb-2">
-                      {msg.attachment.type === 'video' ? <Film className="w-4 h-4 text-[#89b4fa]" /> : <ImageIcon className="w-4 h-4 text-[#a6e3a1]" />}
-                      <span className="truncate text-white">{msg.attachment.name}</span>
+                    <div className="p-2 rounded-xl bg-black/40 border border-white/10 space-y-1.5 text-xs font-mono mb-2">
+                      <div className="flex items-center gap-2">
+                        {msg.attachment.type === 'video' ? (
+                          <Film className="w-4 h-4 text-[#89b4fa]" />
+                        ) : msg.attachment.type === 'audio' ? (
+                          <Music className="w-4 h-4 text-amber-300" />
+                        ) : (
+                          <ImageIcon className="w-4 h-4 text-[#a6e3a1]" />
+                        )}
+                        <span className="truncate text-white">{msg.attachment.name}</span>
+                      </div>
+                      {msg.attachment.type === 'audio' && (
+                        <audio
+                          controls
+                          src={`data:${msg.attachment.mimeType};base64,${msg.attachment.data}`}
+                          className="w-full h-8"
+                        />
+                      )}
                     </div>
                   )}
 
@@ -540,6 +779,114 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
                         <FolderPlus className="w-3.5 h-3.5" />
                         <span className="hidden sm:inline">Enregistrer</span>
                       </button>
+
+                      {/* Save Analysis as Knowledge Base Card (pre-filled title) */}
+                      <button
+                        type="button"
+                        onClick={() => handleOpenSaveAsKnowledgeCard(idx, msg.content)}
+                        className="p-1.5 rounded-lg hover:bg-[#313244] text-amber-300 hover:text-amber-200 transition-all flex items-center gap-1 font-medium"
+                        title="Créer une fiche pré-remplie dans la Base de Connaissance depuis cette analyse"
+                      >
+                        <BookOpen className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">Mettre en fiche</span>
+                      </button>
+
+                      {/* Thumbs Up / Down + Correction for Keman AI training */}
+                      <div className="ml-auto flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleQuickFeedback(idx, msg.content, 'up')}
+                          className={`p-1.5 rounded-lg transition-all flex items-center gap-1 ${
+                            feedbackRatings[idx] === 'up'
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'hover:bg-[#313244] hover:text-emerald-300'
+                          }`}
+                          title="Bonne réponse (fidèle à la culture)"
+                        >
+                          <ThumbsUp className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleQuickFeedback(idx, msg.content, 'down')}
+                          className={`p-1.5 rounded-lg transition-all flex items-center gap-1 ${
+                            correctionIdx === idx || feedbackRatings[idx] === 'down'
+                              ? 'bg-amber-500/20 text-amber-300'
+                              : 'hover:bg-[#313244] hover:text-amber-300'
+                          }`}
+                          title="Corriger ou enrichir cette réponse pour Keman AI"
+                        >
+                          <ThumbsDown className="w-3.5 h-3.5" />
+                          <MessageSquarePlus className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">Corriger</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Inline Correction & Knowledge Proposal Box */}
+                  {msg.role === 'model' && correctionIdx === idx && (
+                    <div className="mt-2 p-3 rounded-xl bg-[#11111b] border border-amber-500/30 space-y-2.5 text-xs">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-amber-300">Fiche / Correction Keman AI (titre pré-rempli modifiable)</span>
+                        <button
+                          type="button"
+                          onClick={() => setCorrectionIdx(null)}
+                          className="text-[#a6adc8] hover:text-white"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          value={correctionTitle}
+                          onChange={(e) => setCorrectionTitle(e.target.value)}
+                          placeholder="Titre de la fiche..."
+                          className="p-2 rounded-lg bg-[#1e1e2e] border border-[#313244] text-[#cdd6f4] text-[11px] focus:outline-none focus:border-[#89b4fa]"
+                        />
+                        <select
+                          value={correctionCategory}
+                          onChange={(e) => setCorrectionCategory(e.target.value)}
+                          className="p-2 rounded-lg bg-[#1e1e2e] border border-[#313244] text-[#cdd6f4] text-[11px]"
+                        >
+                          <option value="axes">⚡ Culture & Repères</option>
+                          <option value="organologie">🎸 Instruments & Sons</option>
+                          <option value="vestimentaire">👘 Tenues & Apparat</option>
+                          <option value="bogolan">⬛ Matrice Bogolan</option>
+                          <option value="attaya">☕ Rituel de l'Attaya</option>
+                          <option value="contes">📖 Oralité, Dictons & Wolof</option>
+                        </select>
+                      </div>
+                      <textarea
+                        rows={3}
+                        value={correctionNote}
+                        onChange={(e) => setCorrectionNote(e.target.value)}
+                        placeholder="Quelle est la bonne information, prononciation wolof ou précision culturelle ?"
+                        className="w-full p-2 rounded-lg bg-[#1e1e2e] border border-[#313244] text-[#cdd6f4] text-[11px] focus:outline-none focus:border-[#89b4fa]"
+                      />
+                      <label className="flex items-center gap-2 text-[11px] text-[#a6adc8] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={alsoProposeCard}
+                          onChange={(e) => setAlsoProposeCard(e.target.checked)}
+                          className="rounded border-[#45475a] bg-[#313244]"
+                        />
+                        <span>Proposer aussi comme fiche officielle (soumise à validation admin)</span>
+                      </label>
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleSubmitCorrection(idx, msg.content)}
+                          disabled={isSubmittingFeedback}
+                          className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#11111b] font-bold text-[11px] transition-all disabled:opacity-50"
+                        >
+                          {isSubmittingFeedback
+                            ? 'Envoi...'
+                            : isVerified
+                              ? 'Envoyer la correction'
+                              : 'Connexion Google & Envoyer'}
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -551,8 +898,8 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
         {/* Loading Indicator */}
         {isLoading && (
           <div className="flex gap-3 items-start animate-fadeIn">
-            <div className="w-7 h-7 rounded-xl bg-[#89b4fa]/20 text-[#89b4fa] border border-[#89b4fa]/30 flex items-center justify-center shrink-0">
-              <Sparkles className="w-3.5 h-3.5" />
+            <div className="w-7 h-7 rounded-full overflow-hidden ring-1 ring-amber-400/45 bg-black shrink-0">
+              <img src={KEMAN_SEAL_ANIMATED_GIF_URL} alt="Keman AI" className="w-full h-full object-cover object-center scale-[1.09]" />
             </div>
             <div className="p-3 rounded-2xl bg-[#1e1e2e] border border-[#313244] text-xs text-[#a6adc8] flex items-center gap-2">
               <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#89b4fa]" />
@@ -566,15 +913,28 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
 
       {/* Attachment Preview Chip */}
       {attachment && (
-        <div className="px-4 py-2 bg-[#1e1e2e] border-t border-[#313244] flex items-center justify-between text-xs animate-fadeIn">
-          <div className="flex items-center gap-2 text-[#cdd6f4]">
-            {attachment.type === 'video' ? <Film className="w-3.5 h-3.5 text-[#89b4fa]" /> : <ImageIcon className="w-3.5 h-3.5 text-[#a6e3a1]" />}
-            <span className="truncate font-mono text-[11px] max-w-[280px]">{attachment.name}</span>
+        <div className="px-4 py-2 bg-[#1e1e2e] border-t border-[#313244] flex items-center justify-between gap-2 text-xs animate-fadeIn">
+          <div className="flex items-center gap-2 text-[#cdd6f4] min-w-0 flex-1">
+            {attachment.type === 'video' ? (
+              <Film className="w-3.5 h-3.5 text-[#89b4fa] shrink-0" />
+            ) : attachment.type === 'audio' ? (
+              <Music className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+            ) : (
+              <ImageIcon className="w-3.5 h-3.5 text-[#a6e3a1] shrink-0" />
+            )}
+            <span className="truncate font-mono text-[11px] max-w-[220px]">{attachment.name}</span>
+            {attachment.type === 'audio' && (
+              <audio
+                controls
+                src={`data:${attachment.mimeType};base64,${attachment.data}`}
+                className="h-7 max-w-[220px]"
+              />
+            )}
           </div>
           <button 
             type="button"
             onClick={() => setAttachment(null)} 
-            className="p-1 rounded hover:bg-white/10 text-[#a6adc8] hover:text-white"
+            className="p-1 rounded hover:bg-white/10 text-[#a6adc8] hover:text-white shrink-0"
             title="Retirer"
           >
             <X className="w-3.5 h-3.5" />
@@ -590,14 +950,14 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
             type="file"
             ref={fileInputRef}
             onChange={handleFileSelect}
-            accept="image/*,video/*"
+            accept="image/*,video/*,audio/*"
             className="hidden"
           />
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
             className="p-2 rounded-xl text-[#a6adc8] hover:text-[#89b4fa] hover:bg-[#313244] transition-all shrink-0 mb-0.5"
-            title="Joindre une image ou vidéo à analyser"
+            title="Joindre une image, un audio (.mp3, .wav, .m4a) ou une vidéo à analyser"
           >
             <Paperclip className="w-4 h-4" />
           </button>
@@ -710,6 +1070,7 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
           </div>
         </div>
       )}
+      <KemanSealIntroModal isOpen={showSealIntro} onClose={() => setShowSealIntro(false)} />
     </div>
   );
 };

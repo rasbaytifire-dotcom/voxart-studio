@@ -562,10 +562,120 @@ Retourne impérativement un objet JSON strict avec :
     }
   });
 
+  // Analyze an uploaded reference image for Keman AI Knowledge Base (Vision -> structured fiche)
+  app.post("/api/analyze-reference-image", async (req, res) => {
+    try {
+      const { imageBase64, mimeType, hintTitle, hintCategory } = req.body || {};
+      const effectiveKey = extractEffectiveApiKey(req);
+      if (!effectiveKey) {
+        return res.status(401).json({
+          error: "Clé API Gemini requise pour analyser automatiquement l'image de référence."
+        });
+      }
+
+      if (typeof imageBase64 !== "string" || imageBase64.length < 20 || imageBase64.length > 6_000_000) {
+        return res.status(400).json({ error: "Image base64 invalide ou trop volumineuse." });
+      }
+      const allowedMime = typeof mimeType === "string" && /^image\/(jpeg|jpg|png|webp)$/i.test(mimeType)
+        ? mimeType
+        : "image/jpeg";
+
+      const effectiveAi = getEffectiveAi(effectiveKey);
+      const validCategories = ["axes", "organologie", "vestimentaire", "bogolan", "attaya", "contes"];
+      const safeHintTitle = typeof hintTitle === "string" ? hintTitle.trim().slice(0, 120) : "";
+      const safeHintCategory = typeof hintCategory === "string" && validCategories.includes(hintCategory) ? hintCategory : "";
+
+      const visionPrompt = `Tu es Keman AI (Studio RidiaLArt-Vision), expert en patrimoine culturel sénégalais & ouest-africain, organologie traditionnelle, costume traditionnel (Yëre Wolof, Mbubb, Tubëy, Tiaya, Manjak, Bazin) et direction artistique Afrofuturiste Endogène.
+
+Analyse minutieusement cette IMAGE DE RÉFÉRENCE destinée à enrichir la Base de Connaissance officielle de Keman AI.
+${safeHintTitle ? `Titre indicatif fourni par l'utilisateur : "${safeHintTitle}".` : ""}
+${safeHintCategory ? `Catégorie indicative : "${safeHintCategory}".` : ""}
+
+Retourne un objet JSON strict avec :
+1. "title" : titre court, clair et précis en français (max 90 caractères).
+2. "category" : obligatoirement une des valeurs exactes : "axes", "organologie", "vestimentaire", "bogolan", "attaya", ou "contes".
+3. "description" : fiche technique complète en français (1200 à 2500 caractères max), structurée pour guider fidèlement les futurs prompts visuels et critiques de Keman AI :
+   - Éléments authentiques visibles (proportions, anatomie exacte d'instrument ou de tenue, matériaux, couleurs, posture de jeu, ornements).
+   - Mots-clés visuels précis (français + termes clés en anglais utiles pour les générateurs d'images).
+   - Erreurs / clichés à éviter absolument pour rester fidèle à cette référence.
+
+N'invente aucun détail absent de l'image.`;
+
+      const visionModels = ["gemini-3.1-flash-lite", "gemini-flash-latest", "gemini-3.8-flash"];
+      let response;
+      let lastError: any;
+
+      for (const m of visionModels) {
+        try {
+          response = await effectiveAi.models.generateContent({
+            model: m,
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  { text: visionPrompt },
+                  {
+                    inlineData: {
+                      mimeType: allowedMime,
+                      data: imageBase64
+                    }
+                  }
+                ]
+              }
+            ],
+            config: {
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  category: { type: Type.STRING },
+                  description: { type: Type.STRING }
+                },
+                required: ["title", "category", "description"]
+              }
+            }
+          });
+          if (response && response.text) break;
+        } catch (err: any) {
+          lastError = err;
+          const msg = err?.message || "";
+          if (msg.includes("API key not valid") || msg.includes("API_KEY_INVALID")) {
+            return res.status(401).json({ error: "Clé API Gemini invalide ou expirée." });
+          }
+        }
+      }
+
+      if (!response || !response.text) {
+        throw lastError || new Error("Impossible d'analyser cette image avec Gemini Vision.");
+      }
+
+      const parsed = JSON.parse(response.text);
+      const normalizedCat = validCategories.includes(parsed.category)
+        ? parsed.category
+        : (safeHintCategory || "organologie");
+
+      return res.json({
+        title: typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.trim().slice(0, 180) : (safeHintTitle || "Référence visuelle"),
+        category: normalizedCat,
+        description: typeof parsed.description === "string" ? parsed.description.trim().slice(0, 15000) : ""
+      });
+    } catch (err: any) {
+      console.warn("Analyze reference image warning:", err?.message || err);
+      const msg = err?.message || "";
+      const isQuota = msg.includes("RESOURCE_EXHAUSTED") || msg.includes("quota") || err?.status === 429;
+      return res.status(isQuota ? 429 : 500).json({
+        error: isQuota
+          ? "Quota Gemini temporairement atteint pendant l'analyse de l'image."
+          : (msg || "Erreur lors de l'analyse de l'image de référence.")
+      });
+    }
+  });
+
   // AI Agent Chat Endpoint powered by Gemini with multi-model fallback chain, literary expert mode & media support
   app.post("/api/chat", async (req, res) => {
     try {
-      const { messages, currentText, mode, literaryContext } = req.body;
+      const { messages, currentText, mode, literaryContext, knowledgeContext } = req.body;
       const effectiveKey = extractEffectiveApiKey(req);
 
       if (!effectiveKey) {
@@ -614,14 +724,48 @@ Règles de réponse :
 - Dès que tu crées, réécris ou adaptes un poème / texte de slam prêt à être récité, place IMPÉRATIVEMENT le texte final du poème seul dans un bloc de code balisé \`\`\`poeme\n...\n\`\`\` (sans commentaire à l'intérieur du bloc), afin que l'utilisateur puisse l'envoyer en un clic dans son éditeur vocal ou slam.
 ${ctxDetails ? `\nParamètres souhaités par l'auteur :\n${ctxDetails}` : ''}`;
 
+      const matchedReferenceImages: Array<{ title: string; category: string; mimeType: string; data: string }> = [];
+      const safeKnowledgeItems = Array.isArray(knowledgeContext)
+        ? knowledgeContext
+            .filter((item: any) => item && typeof item.content === 'string' && item.content.trim())
+            .slice(0, 5)
+            .map((item: any, idx: number) => {
+              const title = typeof item.title === 'string' && item.title.trim() ? item.title.trim().slice(0, 140) : `Document ${idx + 1}`;
+              const category = typeof item.category === 'string' && item.category.trim() ? item.category.trim().slice(0, 50) : 'general';
+              const content = item.content.trim().slice(0, 2000);
+              let hasRefImg = false;
+              if (
+                matchedReferenceImages.length < 2 &&
+                typeof item.referenceImage === 'string' &&
+                item.referenceImage.length <= 200_000
+              ) {
+                const match = item.referenceImage.match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=]+)$/i);
+                if (match) {
+                  hasRefImg = true;
+                  matchedReferenceImages.push({
+                    title,
+                    category,
+                    mimeType: match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase(),
+                    data: match[2],
+                  });
+                }
+              }
+              return `[Extrait ${idx + 1} — ${title} (${category})${hasRefImg ? ' · Image de référence jointe' : ''}]\n${content}`;
+            })
+        : [];
+
+      const knowledgeSection = safeKnowledgeItems.length > 0
+        ? `\n\n=== BASE DE CONNAISSANCE PERSONNALISÉE DE L'AUTEUR (PRIORITAIRE) ===\nAppuie-toi fidèlement sur ces extraits issus de la base documentaire personnelle de l'utilisateur dès qu'ils concernent sa demande :\n\n${safeKnowledgeItems.join('\n\n')}`
+        : '';
+
       const systemInstruction = isLiteraryExpert
-        ? `${LITERARY_POETRY_EXPERT_PROMPT}
+        ? `${LITERARY_POETRY_EXPERT_PROMPT}${knowledgeSection}
 
 Texte actuellement dans l'éditeur de l'auteur :
 ---
 ${currentText || "(Éditeur vide pour l'instant)"}
 ---`
-        : `${RIDIALART_DOCTRINE_PROMPT}
+        : `${RIDIALART_DOCTRINE_PROMPT}${knowledgeSection}
 
 Contexte actuel de l'éditeur :
 ---
@@ -647,10 +791,31 @@ ${currentText || "(Aucun texte dans l'éditeur pour l'instant)"}
 
       const lastParts: any[] = [{ text: lastMessageObj?.content || "Propose-moi une création littéraire inspirante." }];
       if (lastMessageObj?.attachment) {
+        const attMime = String(lastMessageObj.attachment.mimeType || '');
+        if (attMime.startsWith('audio/')) {
+          lastParts.push({
+            text: `[Audio de référence joint (${lastMessageObj.attachment.name || 'audio'}). Analyse avec précision la sonorité : timbre, attaque (percussive, pincée, frottée), résonance (calebasse, peau, bois de vène), tempo/polyrythmie, ambiance vocale/instrumentale éventuelle, et propose une transposition plastique synesthésique RidiaLArt-Vision. Commence ta réponse par une ligne « Titre suggéré : ... » court et descriptif afin de faciliter l'archivage si l'utilisateur souhaite sauvegarder cette analyse.]`
+          });
+        } else if (attMime.startsWith('image/') || attMime.startsWith('video/')) {
+          lastParts.push({
+            text: `[Média de référence joint (${lastMessageObj.attachment.name || 'média'}). Analyse fidèlement la posture, l'habillement traditionnel (tissus, coupe, broderies), l'organologie/proportions de l'instrument et la sonorité éventuelle (si vidéo sonore). Commence ou conclus par une ligne « Titre suggéré : ... » court et précis pour faciliter la mise en fiche.]`
+          });
+        }
         lastParts.push({
           inlineData: {
-            mimeType: lastMessageObj.attachment.mimeType,
+            mimeType: attMime,
             data: lastMessageObj.attachment.data
+          }
+        });
+      }
+      for (const refImg of matchedReferenceImages) {
+        lastParts.push({
+          text: `[Image de référence officielle de la base de connaissance — « ${refImg.title} » (${refImg.category}). Observe attentivement ses proportions, matériaux et détails visuels pour assurer la fidélité de ta réponse.]`
+        });
+        lastParts.push({
+          inlineData: {
+            mimeType: refImg.mimeType,
+            data: refImg.data
           }
         });
       }
@@ -755,11 +920,11 @@ ${currentText || "(Aucun texte dans l'éditeur pour l'instant)"}
     console.log("Transcribe request received");
     const fs = (await import('fs')).default;
     const path = (await import('path')).default;
-    const ffmpeg = (await import('fluent-ffmpeg')).default;
+    const ffmpeg = await getConfiguredFfmpeg();
     const os = (await import('os')).default;
     
     const file = req.file;
-    const ext = file ? (path.extname(file.originalname || '') || (file.mimetype?.includes('webm') ? '.webm' : file.mimetype?.includes('wav') ? '.wav' : file.mimetype?.includes('mp4') ? '.mp4' : '.bin')) : '.bin';
+    const ext = file ? (path.extname(file.originalname || '') || (file.mimetype?.includes('webm') ? '.webm' : file.mimetype?.includes('wav') ? '.wav' : file.mimetype?.includes('mp4') ? '.mp4' : file.mimetype?.includes('mpeg') ? '.mp3' : '.bin')) : '.bin';
     const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     let tempInputPath = path.join(os.tmpdir(), `input-${stamp}${ext}`);
     let tempOutputPath = path.join(os.tmpdir(), `output-${stamp}.mp3`);
@@ -769,47 +934,75 @@ ${currentText || "(Aucun texte dans l'éditeur pour l'instant)"}
       
       if (!file) return res.status(400).json({ error: "Aucun fichier téléversé" });
 
-      fs.writeFileSync(tempInputPath, file.buffer);
+      const isAlreadyCompactMp3 =
+        (ext.toLowerCase() === '.mp3' || (file.mimetype || '').toLowerCase().includes('mpeg')) &&
+        file.size > 0 &&
+        file.size <= 14 * 1024 * 1024;
 
-      // Probe streams first so silent videos return a clear actionable error
-      const probeData: any = await new Promise((resolve) => {
-        ffmpeg.ffprobe(tempInputPath, (err, metadata) => {
-          if (err) resolve(null);
-          else resolve(metadata);
+      let audioBuffer: Buffer;
+      if (isAlreadyCompactMp3) {
+        audioBuffer = file.buffer;
+      } else {
+        fs.writeFileSync(tempInputPath, file.buffer);
+
+        // Probe streams first so silent videos return a clear actionable error
+        const probeData: any = await new Promise((resolve) => {
+          ffmpeg.ffprobe(tempInputPath, (err, metadata) => {
+            if (err) resolve(null);
+            else resolve(metadata);
+          });
         });
-      });
-      const hasAudioStream = Array.isArray(probeData?.streams)
-        ? probeData.streams.some((s: any) => s.codec_type === 'audio')
-        : true;
-      if (!hasAudioStream) {
-        return res.status(400).json({
-          error: "Cette vidéo ne contient aucune piste audio exploitable. Enregistrez ou posez une voix off, ou générez les sous-titres directement depuis votre script."
+        const hasAudioStream = Array.isArray(probeData?.streams)
+          ? probeData.streams.some((s: any) => s.codec_type === 'audio')
+          : true;
+        if (!hasAudioStream) {
+          return res.status(400).json({
+            error: "Cette vidéo ne contient aucune piste audio exploitable. Enregistrez ou posez une voix off, ou générez les sous-titres directement depuis votre script."
+          });
+        }
+
+        // Pre-process audio or video file: extract audio stream into lightweight mono MP3 for transcription
+        await new Promise<void>((resolve, reject) => {
+          ffmpeg(tempInputPath)
+            .noVideo()
+            .toFormat('mp3')
+            .audioChannels(1)
+            .audioBitrate('64k')
+            .audioFrequency(16000)
+            .on('end', () => resolve())
+            .on('error', (err) => {
+              console.warn("FFmpeg optimized conversion failed, trying standard fallback:", err.message);
+              ffmpeg(tempInputPath)
+                .toFormat('mp3')
+                .audioChannels(1)
+                .audioBitrate('64k')
+                .on('end', () => resolve())
+                .on('error', reject)
+                .save(tempOutputPath);
+            })
+            .save(tempOutputPath);
         });
+
+        audioBuffer = fs.readFileSync(tempOutputPath);
+        if (audioBuffer.length > 14 * 1024 * 1024) {
+          const compactPath = path.join(os.tmpdir(), `output-compact-${stamp}.mp3`);
+          try {
+            await new Promise<void>((resolve, reject) => {
+              ffmpeg(tempOutputPath)
+                .toFormat('mp3')
+                .audioChannels(1)
+                .audioBitrate('32k')
+                .audioFrequency(16000)
+                .on('end', () => resolve())
+                .on('error', reject)
+                .save(compactPath);
+            });
+            audioBuffer = fs.readFileSync(compactPath);
+          } finally {
+            if (fs.existsSync(compactPath)) fs.unlinkSync(compactPath);
+          }
+        }
       }
-
-      // Pre-process audio or video file: extract audio stream into lightweight mono MP3 for transcription
-      await new Promise<void>((resolve, reject) => {
-        ffmpeg(tempInputPath)
-          .noVideo()
-          .toFormat('mp3')
-          .audioChannels(1)
-          .audioBitrate('64k')
-          .audioFrequency(16000)
-          .on('end', () => resolve())
-          .on('error', (err) => {
-            console.warn("FFmpeg optimized conversion failed, trying standard fallback:", err.message);
-            ffmpeg(tempInputPath)
-              .toFormat('mp3')
-              .audioChannels(1)
-              .audioBitrate('64k')
-              .on('end', () => resolve())
-              .on('error', reject)
-              .save(tempOutputPath);
-          })
-          .save(tempOutputPath);
-      });
-
-      const audioBuffer = fs.readFileSync(tempOutputPath);
 
       const effectiveKey = extractEffectiveApiKey(req);
       if (!effectiveKey) return res.status(401).json({ error: "Clé API invalide ou absente" });
@@ -844,7 +1037,7 @@ RÈGLES SRT STRICTES :
 3. Sois le plus précis possible sur les timecodes par rapport au timing réel de la voix dans l'audio.
 4. Ne mets aucun texte explicatif en dehors de ces deux blocs.`;
 
-      const transcribeModelsChain = ["gemini-3.5-transcribe", "gemini-3.1-flash-lite", "gemini-3.8-flash"];
+      const transcribeModelsChain = ["gemini-3.5-transcribe", "gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-flash-latest"];
       let result;
       let lastErr;
 
@@ -912,7 +1105,7 @@ RÈGLES SRT STRICTES :
   app.post("/api/voice-profile/analyze", upload.single("file"), async (req, res) => {
     const fs = (await import('fs')).default;
     const path = (await import('path')).default;
-    const ffmpeg = (await import('fluent-ffmpeg')).default;
+    const ffmpeg = await getConfiguredFfmpeg();
     const os = (await import('os')).default;
 
     const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -1116,7 +1309,7 @@ RÈGLES SRT STRICTES :
   app.post("/api/mix", mixUpload.fields([{ name: 'voice' }, { name: 'backing' }]), async (req, res) => {
     const fs = (await import('fs')).default;
     const path = (await import('path')).default;
-    const ffmpeg = (await import('fluent-ffmpeg')).default;
+    const ffmpeg = await getConfiguredFfmpeg();
     const os = (await import('os')).default;
 
     const files = req.files as { [fieldname: string]: Express.Multer.File[] };
@@ -1199,6 +1392,10 @@ RÈGLES SRT STRICTES :
       subtitleStyle = 'yellow', // 'yellow' | 'classic' | 'afro'
       subtitlePosition = 'bottom', // 'bottom' | 'center' | 'top'
       subtitleFontSize = '18',
+      subtitleBgOpacity = '80',
+      subtitleBgTint = 'auto',
+      subtitleOutline = 'true',
+      subtitleUppercase = 'false',
     } = req.body;
 
     const inferExt = (f?: Express.Multer.File, fallback = '.bin') => {
@@ -1282,25 +1479,48 @@ RÈGLES SRT STRICTES :
         if (shouldBurnSubs) {
           const alignment = subtitlePosition === 'top' ? 6 : subtitlePosition === 'center' ? 5 : 2;
           const marginV = subtitlePosition === 'center' ? 10 : 32;
-          let primaryColour = '&H0000FFFF';
-          let backColour = '&H80000000';
-          let outline = 1;
-          let shadow = 1;
+          const parsedBgOp = Math.max(0, Math.min(100, Number(subtitleBgOpacity)));
+          const bgOpacityPct = Number.isFinite(parsedBgOp) ? parsedBgOp : 80;
+          const useOutline = String(subtitleOutline) !== 'false';
+          const useUppercase = String(subtitleUppercase) === 'true';
 
+          let primaryColour = '&H0000FFFF';
+          let bgBgr = '000000';
           if (subtitleStyle === 'classic') {
             primaryColour = '&H00FFFFFF';
-            backColour = '&H80000000';
           } else if (subtitleStyle === 'afro') {
             primaryColour = '&H0033CCFF';
-            backColour = '&H90001030';
-            outline = 2;
-            shadow = 2;
+            bgBgr = '040F1C';
+          }
+          if (subtitleBgTint === 'black') bgBgr = '000000';
+          else if (subtitleBgTint === 'obsidian') bgBgr = '1B1111';
+          else if (subtitleBgTint === 'amber') bgBgr = '040F1C';
+          else if (subtitleBgTint === 'navy') bgBgr = '1C1006';
+
+          const assAlpha = Math.round((1 - bgOpacityPct / 100) * 255)
+            .toString(16)
+            .padStart(2, '0')
+            .toUpperCase();
+          const backColour = `&H${assAlpha}${bgBgr}`;
+          const borderStyle = bgOpacityPct <= 0 ? 1 : 4;
+          const outline = bgOpacityPct <= 0 ? (useOutline ? 2.5 : 0.8) : (useOutline ? 1.5 : 0);
+          const shadow = useOutline ? 1.5 : 0;
+
+          if (useUppercase) {
+            try {
+              const srtRaw = fs.readFileSync(tempSrtPath, 'utf8');
+              const upperSrt = srtRaw
+                .split('\n')
+                .map((line) => (/^\d+$/.test(line.trim()) || line.includes('-->') ? line : line.toUpperCase()))
+                .join('\n');
+              fs.writeFileSync(tempSrtPath, upperSrt, 'utf8');
+            } catch {}
           }
 
           const bundledFontsDir = path.join(__dirname, 'assets', 'fonts');
           const hasBundledFonts = fs.existsSync(bundledFontsDir);
           const escapedFontsDir = bundledFontsDir.replace(/\\/g, '/').replace(/:/g, '\\:');
-          const forceStyle = `Fontname=DejaVu Sans,Fontsize=${fontSize},PrimaryColour=${primaryColour},BackColour=${backColour},BorderStyle=4,Outline=${outline},Shadow=${shadow},Alignment=${alignment},MarginV=${marginV}`;
+          const forceStyle = `Fontname=DejaVu Sans,Fontsize=${fontSize},PrimaryColour=${primaryColour},BackColour=${backColour},BorderStyle=${borderStyle},Outline=${outline},Shadow=${shadow},Alignment=${alignment},MarginV=${marginV}`;
           const escapedSrtPath = tempSrtPath.replace(/\\/g, '/').replace(/:/g, '\\:');
           const fontsOpt = hasBundledFonts ? `:fontsdir='${escapedFontsDir}'` : '';
           complexFilters.push(`[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,subtitles='${escapedSrtPath}'${fontsOpt}:charenc=UTF-8:force_style='${forceStyle}'[vsub]`);
@@ -1440,6 +1660,11 @@ RÈGLES SRT STRICTES :
     const subtitleStyle = String(req.body?.subtitleStyle || 'gold_slam');
     const subtitlePosition = String(req.body?.subtitlePosition || 'bottom');
     const subtitleFontPx = Math.max(22, Math.min(64, parseInt(req.body?.subtitleFontPx || '36', 10) || 36));
+    const parsedSlamOp = Number(req.body?.subtitleBgOpacity ?? 80);
+    const slamBgOpacityPct = Math.max(0, Math.min(100, Number.isFinite(parsedSlamOp) ? parsedSlamOp : 80));
+    const slamBgTint = String(req.body?.subtitleBgTint || 'auto');
+    const slamUseOutline = String(req.body?.subtitleOutline ?? 'true') !== 'false';
+    const slamUseUppercase = String(req.body?.subtitleUppercase ?? 'false') === 'true';
 
     let segments: Array<{ start: number; end: number; text: string }> = [];
     try {
@@ -1525,7 +1750,22 @@ RÈGLES SRT STRICTES :
       const isGold = subtitleStyle === 'gold_slam';
       const isCyan = subtitleStyle === 'neon_cyan';
       const primaryColour = isGold ? '&H008AE6FD' : isCyan ? '&H00FEF2E0' : '&H00FFFFFF';
-      const boxColour = isGold ? '&H38040C14' : isCyan ? '&H331C1006' : '&H47000000';
+      let slamBgBgr = isGold ? '040C14' : isCyan ? '1C1006' : '000000';
+      if (slamBgTint === 'black') slamBgBgr = '000000';
+      else if (slamBgTint === 'obsidian') slamBgBgr = '1B1111';
+      else if (slamBgTint === 'amber') slamBgBgr = '040F1C';
+      else if (slamBgTint === 'navy') slamBgBgr = '1C1006';
+
+      const slamAssAlpha = Math.round((1 - slamBgOpacityPct / 100) * 255)
+        .toString(16)
+        .padStart(2, '0')
+        .toUpperCase();
+      const boxColour = `&H${slamAssAlpha}${slamBgBgr}`;
+      const slamBorderStyle = slamBgOpacityPct <= 0 ? 1 : 3;
+      const slamOutlineColour = slamBgOpacityPct <= 0 ? '&H00000000' : boxColour;
+      const slamOutlineWidth = slamBgOpacityPct <= 0 ? (slamUseOutline ? 3 : 0.8) : 14;
+      const slamShadowWidth = slamUseOutline ? 2 : 0;
+
       const alignment = subtitlePosition === 'top' ? 8 : subtitlePosition === 'center' ? 5 : 2;
       const isVertical = height > width;
       const marginV =
@@ -1545,7 +1785,7 @@ RÈGLES SRT STRICTES :
         '',
         '[V4+ Styles]',
         'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-        `Style: SlamSub,DejaVu Sans,${subtitleFontPx},${primaryColour},&H000000FF,${boxColour},${boxColour},-1,0,0,0,100,100,0,0,3,14,0,${alignment},40,40,${marginV},1`,
+        `Style: SlamSub,DejaVu Sans,${subtitleFontPx},${primaryColour},&H000000FF,${slamOutlineColour},${boxColour},-1,0,0,0,100,100,0,0,${slamBorderStyle},${slamOutlineWidth},${slamShadowWidth},${alignment},40,40,${marginV},1`,
         '',
         '[Events]',
         'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
@@ -1557,11 +1797,13 @@ RÈGLES SRT STRICTES :
         const nextSeg = segments[idx + 1];
         const rawEnd = Number(seg.end) || sStart + 2;
         const sEnd = Math.max(sStart + 0.15, Math.min(totalDur, nextSeg ? Math.min(rawEnd, nextSeg.start) : Math.max(rawEnd, totalDur)));
-        const cleanBody = String(seg.text || '')
+        const rawBody = String(seg.text || '')
           .replace(/\r\n/g, '\n')
           .replace(/\{/g, '(')
           .replace(/\}/g, ')')
-          .trim()
+          .trim();
+        const casedBody = slamUseUppercase ? rawBody.toUpperCase() : rawBody;
+        const cleanBody = casedBody
           .split('\n')
           .map((l) => l.trim())
           .filter(Boolean)
@@ -2318,6 +2560,9 @@ RÈGLES SRT STRICTES :
   app.use(vite.middlewares);
 
   const server = http.createServer(app);
+  server.requestTimeout = 300000;
+  server.headersTimeout = 65000;
+  server.keepAliveTimeout = 65000;
   const wss = new WebSocketServer({ noServer: true });
 
   server.on("upgrade", (request, socket, head) => {
