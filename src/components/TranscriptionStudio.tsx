@@ -5,7 +5,7 @@ import {
   Subtitles, Eye, ArrowRight, Sparkles, Volume2, Clock, Film,
   Sliders, CheckCircle2, Wand2, Square, ArrowLeft, Plus, Save, Folder,
   AlertCircle, Image as ImageIcon, Smartphone, Monitor, Square as SquareIcon, Layers, MapPin,
-  RotateCcw, ShieldCheck
+  RotateCcw, ShieldCheck, ChevronDown, X
 } from 'lucide-react';
 import JSZip from 'jszip';
 import { authFetch, apiAuthStore, safeJsonResponse } from '../services/apiAuth';
@@ -19,12 +19,19 @@ import {
   audioBufferToWavBlob,
   compressAudioForVideoUpload,
   compressWavForUpload,
+  isAndroidApkEnvironment,
+  materializeFileSafely,
   prepareAudioBlobForTranscription,
   presentReadyDownload,
   readSourceUrlToArrayBuffer,
   triggerSafeDownload,
 } from '../utils/audioExport';
 import { compileSlamVideoInBrowser } from '../utils/clientVideoCompiler';
+import {
+  alignChunksToVoiceProfile,
+  analyzeVoiceSpeechEnvelope,
+  type VoiceSpeechProfile,
+} from '../utils/voiceSubtitleAligner';
 import { CustomVoiceProfile } from '../types/voiceProfile';
 import {
   resolveVoicePayloadForTTS,
@@ -79,6 +86,7 @@ import {
 import { InlineVisualStudioDrawer } from './InlineVisualStudioDrawer';
 import { SlideDurationEditorBar } from './SlideDurationEditorBar';
 import { VoiceoverWaveformTimeline } from './VoiceoverWaveformTimeline';
+import { AudioTransductionPanel } from './AudioTransductionPanel';
 
 export interface ProjectStudioLaunchContext {
   projectName: string;
@@ -442,6 +450,8 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   );
   const [showInlineNewProject, setShowInlineNewProject] = useState<boolean>(false);
   const [inlineNewProjectName, setInlineNewProjectName] = useState<string>('');
+  const [showProjectPickerModal, setShowProjectPickerModal] = useState<boolean>(false);
+  const [projectSearchQuery, setProjectSearchQuery] = useState<string>('');
 
   const [file, setFile] = useState<File | null>(null);
   const [fileUrl, setFileUrl] = useState<string | null>(null);
@@ -538,6 +548,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   const [voiceoverSourceTab, setVoiceoverSourceTab] = useState<'mic' | 'ai' | 'library'>('mic');
   const [isGeneratingVoiceover, setIsGeneratingVoiceover] = useState(false);
   const [voiceoverAudioBlob, setVoiceoverAudioBlob] = useState<Blob | null>(null);
+  const [voiceSpeechProfile, setVoiceSpeechProfile] = useState<VoiceSpeechProfile | null>(null);
   const [voiceoverAudioUrl, setVoiceoverAudioUrl] = useState<string | null>(null);
   const [voiceoverLabel, setVoiceoverLabel] = useState<string | null>(null);
   const [voiceoverDuration, setVoiceoverDuration] = useState<number>(0);
@@ -798,30 +809,40 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
 
   // React to initialVideoFile passed from Home page or phone share/open-with
   useEffect(() => {
-    if (initialVideoFile) {
-      setFile(initialVideoFile);
+    if (!initialVideoFile) return;
+    let cancelled = false;
+    void materializeFileSafely(initialVideoFile).then((safeFile) => {
+      if (cancelled) return;
+      setFile(safeFile);
       setIsVideo(true);
-      if (fileUrl) URL.revokeObjectURL(fileUrl);
-      const newUrl = URL.createObjectURL(initialVideoFile);
-      setFileUrl(newUrl);
-    }
+      setFileUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return URL.createObjectURL(safeFile);
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [initialVideoFile]);
 
   // React to initialVoiceoverFile passed from phone share/open-with
   useEffect(() => {
     if (!initialVoiceoverFile) return;
     let cancelled = false;
-    const url = URL.createObjectURL(initialVoiceoverFile);
-    setVoiceoverAudioBlob(initialVoiceoverFile);
-    setVoiceoverAudioUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return url;
-    });
-    setVoiceoverLabel(initialVoiceoverFile.name);
-    setVoiceoverSourceTab('library');
-    measureAudioBlobDuration(initialVoiceoverFile).then((dur) => {
-      if (cancelled || dur <= 0) return;
-      setVoiceoverDuration(dur);
+    void materializeFileSafely(initialVoiceoverFile).then((safeVoice) => {
+      if (cancelled) return;
+      const url = URL.createObjectURL(safeVoice);
+      setVoiceoverAudioBlob(safeVoice);
+      setVoiceoverAudioUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return url;
+      });
+      setVoiceoverLabel(safeVoice.name);
+      setVoiceoverSourceTab('library');
+      measureAudioBlobDuration(safeVoice).then((dur) => {
+        if (cancelled || dur <= 0) return;
+        setVoiceoverDuration(dur);
+      });
     });
     return () => {
       cancelled = true;
@@ -876,7 +897,24 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
     setRawText(content);
   }, [initialScriptPayload]);
 
-  // Auto-generate / re-calibrate synchronized subtitles when rawText or measured voiceover duration becomes available
+  // Analyze acoustic speech envelope whenever voiceover audio changes
+  useEffect(() => {
+    if (!voiceoverAudioBlob || voiceoverAudioBlob.size === 0) {
+      setVoiceSpeechProfile(null);
+      return;
+    }
+    let cancelled = false;
+    void analyzeVoiceSpeechEnvelope(voiceoverAudioBlob).then((profile) => {
+      if (!cancelled) {
+        setVoiceSpeechProfile(profile);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [voiceoverAudioBlob]);
+
+  // Auto-generate / re-calibrate synchronized subtitles when rawText or measured voiceover profile becomes available
   useEffect(() => {
     if (!rawText || looksLikeSRT(rawText)) return;
     const cleanScript = cleanTextForSpeech(stripLibraryMetadataHeader(rawText));
@@ -885,21 +923,22 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
     const shouldInit = segments.length === 0;
     const shouldResyncWithMeasuredVoice =
       autoSyncSrtWithVoice &&
-      voiceoverDuration > 0.3 &&
-      lastVoiceSyncMetrics?.source === 'estimated';
+      (voiceoverDuration > 0.3 || Boolean(voiceSpeechProfile)) &&
+      lastVoiceSyncMetrics?.source !== 'voice';
 
     if (shouldInit || shouldResyncWithMeasuredVoice) {
       const { segments: generated, metrics } = buildVoiceSynchronizedSRT(
         rawText,
-        voiceoverDuration,
-        voiceDelaySeconds + syncOffsetSec
+        voiceSpeechProfile?.durationSec || voiceoverDuration,
+        voiceDelaySeconds + syncOffsetSec,
+        voiceSpeechProfile
       );
       if (generated.length > 0) {
         setSegments(generated);
         setLastVoiceSyncMetrics(metrics);
       }
     }
-  }, [rawText, voiceoverDuration, autoSyncSrtWithVoice, syncOffsetSec]);
+  }, [rawText, voiceoverDuration, voiceSpeechProfile, autoSyncSrtWithVoice, syncOffsetSec]);
 
   // Auto-restauration du dernier brouillon de montage (après crash, rechargement ou changement d'onglet)
   useEffect(() => {
@@ -1461,20 +1500,26 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       setVoiceoverAudioUrl(newUrl);
       setVoiceoverLabel(trackName);
 
-      const measuredDur = await measureAudioBlobDuration(blob);
-      if (measuredDur > 0) {
-        setVoiceoverDuration(measuredDur);
+      const [measuredDur, speechProfile] = await Promise.all([
+        measureAudioBlobDuration(blob),
+        analyzeVoiceSpeechEnvelope(blob),
+      ]);
+      if (speechProfile) setVoiceSpeechProfile(speechProfile);
+      if (measuredDur > 0 || speechProfile) {
+        const resolvedDur = speechProfile?.durationSec || measuredDur;
+        setVoiceoverDuration(resolvedDur);
         if (autoSyncSrtWithVoice && rawText.trim() && !looksLikeSRT(rawText)) {
           const { segments: synced, metrics } = buildVoiceSynchronizedSRT(
             rawText,
-            measuredDur,
-            voiceDelaySeconds + syncOffsetSec
+            resolvedDur,
+            voiceDelaySeconds + syncOffsetSec,
+            speechProfile
           );
           if (synced.length > 0) {
             setSegments(synced);
             setLastVoiceSyncMetrics(metrics);
             const rateTxt = metrics ? ` (${metrics.charsPerSec.toFixed(1)} car./s)` : '';
-            addToast(`Voix off "${trackName}" (${measuredDur.toFixed(1)}s) chargée et ${synced.length} sous-titres synchronisés${rateTxt} !`, 'success');
+            addToast(`Voix off "${trackName}" (${resolvedDur.toFixed(1)}s) chargée et ${synced.length} sous-titres synchronisés${rateTxt} !`, 'success');
             return;
           }
         }
@@ -1543,7 +1588,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
         if (!vAudio.paused) vAudio.pause();
         vAudio.currentTime = 0;
       } else if (!vAudio.duration || offsetTime <= vAudio.duration) {
-        if (forceSeek || Math.abs(vAudio.currentTime - offsetTime) > 0.25) {
+        if (forceSeek || Math.abs(vAudio.currentTime - offsetTime) > 0.12) {
           vAudio.currentTime = offsetTime;
         }
         if (shouldPlay && vAudio.paused) {
@@ -1557,7 +1602,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       const mAudio = musicAudioRef.current;
       const dur = mAudio.duration || 10;
       const target = t % dur;
-      if (forceSeek || Math.abs(mAudio.currentTime - target) > 0.3) {
+      if (forceSeek || Math.abs(mAudio.currentTime - target) > 0.25) {
         mAudio.currentTime = target;
       }
       if (shouldPlay && mAudio.paused) {
@@ -1589,7 +1634,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   const handleMediaPlay = () => {
     setIsPlaying(true);
     const t = mediaRef.current?.currentTime || 0;
-    syncAuxiliaryTracksToTime(t, true);
+    syncAuxiliaryTracksToTime(t, true, true);
     startMediaRaf();
   };
 
@@ -1658,30 +1703,32 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
     addToast(`Projet « ${trimmed} » créé et sélectionné !`, 'success');
   };
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files[0]) {
-      const f = e.target.files[0];
-      setFile(f);
-      const isVid = f.type.startsWith('video/') || /\.(mp4|webm|mov|mkv|avi|m4v)$/i.test(f.name);
-      setIsVideo(isVid);
-      // When importing an audio track (e.g. instrumental/song), keep its mix level audible by default
-      if (!isVid && originalAudioVolume <= 0.25) {
-        setOriginalAudioVolume(0.9);
-      } else if (isVid && originalAudioVolume >= 0.85) {
-        setOriginalAudioVolume(0.15);
-      }
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const rawFile = e.target.files?.[0];
+    e.target.value = '';
+    if (!rawFile) return;
 
-      if (fileUrl) URL.revokeObjectURL(fileUrl);
-      if (exportedVideoUrl) URL.revokeObjectURL(exportedVideoUrl);
-
-      const newUrl = URL.createObjectURL(f);
-      setFileUrl(newUrl);
-      setCurrentTime(0);
-      setIsPlaying(false);
-      setExportedVideoUrl(null);
-      setExportedVideoBlob(null);
-      addToast(`Fichier ${isVid ? 'vidéo' : 'audio'} prêt pour le montage`, 'info');
+    const f = await materializeFileSafely(rawFile);
+    setFile(f);
+    const isVid = f.type.startsWith('video/') || /\.(mp4|webm|mov|mkv|avi|m4v)$/i.test(f.name);
+    setIsVideo(isVid);
+    // When importing an audio track (e.g. instrumental/song), keep its mix level audible by default
+    if (!isVid && originalAudioVolume <= 0.25) {
+      setOriginalAudioVolume(0.9);
+    } else if (isVid && originalAudioVolume >= 0.85) {
+      setOriginalAudioVolume(0.15);
     }
+
+    if (fileUrl) URL.revokeObjectURL(fileUrl);
+    if (exportedVideoUrl) URL.revokeObjectURL(exportedVideoUrl);
+
+    const newUrl = URL.createObjectURL(f);
+    setFileUrl(newUrl);
+    setCurrentTime(0);
+    setIsPlaying(false);
+    setExportedVideoUrl(null);
+    setExportedVideoBlob(null);
+    addToast(`Fichier ${isVid ? 'vidéo' : 'audio'} prêt pour le montage`, 'info');
   };
 
   const handleLoadProjectAudioAsSource = async (audItem: { id: number; name: string; data: string }) => {
@@ -1872,10 +1919,10 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
     });
   };
 
-  const handleUploadCoverImage = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const pickedFiles = Array.from(e.target.files || []);
+  const handleUploadCoverImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const rawFiles = Array.from(e.target.files || []);
     e.target.value = '';
-    if (pickedFiles.length === 0) return;
+    if (rawFiles.length === 0) return;
 
     const newGalleryItems: Array<{
       id: string;
@@ -1885,10 +1932,12 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       name: string;
     }> = [];
 
-    pickedFiles.forEach((f, idx) => {
-      const isImg = f.type.startsWith('image/');
-      const isVid = f.type.startsWith('video/') || /\.(mp4|webm|mov|mkv|avi|m4v)$/i.test(f.name);
-      if (!isImg && !isVid) return;
+    for (let idx = 0; idx < rawFiles.length; idx++) {
+      const raw = rawFiles[idx];
+      const isImg = raw.type.startsWith('image/');
+      const isVid = raw.type.startsWith('video/') || /\.(mp4|webm|mov|mkv|avi|m4v)$/i.test(raw.name);
+      if (!isImg && !isVid) continue;
+      const f = await materializeFileSafely(raw);
       const objUrl = URL.createObjectURL(f);
       newGalleryItems.push({
         id: `vis_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
@@ -1897,7 +1946,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
         blob: f,
         name: f.name,
       });
-    });
+    }
 
     if (newGalleryItems.length === 0) {
       addToast('Veuillez sélectionner une ou plusieurs images/vidéos valides.', 'error');
@@ -2045,11 +2094,12 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
     await handleTranscribeMediaBlob(file, file.name, 'media');
   };
 
-  // Build voice-speed-synchronized SRT segments from project text
+  // Build voice-speed-synchronized SRT segments from project text (using acoustic speech envelope when available)
   const buildVoiceSynchronizedSRT = (
     scriptSource: string,
     measuredVoiceDurationSec: number,
-    delaySec: number
+    delaySec: number,
+    speechProfileOverride?: VoiceSpeechProfile | null
   ): { segments: Segment[]; metrics: VoiceSyncMetrics | null } => {
     const cleanScript = cleanTextForSpeech(stripLibraryMetadataHeader(scriptSource));
     if (!cleanScript.trim()) return { segments: [], metrics: null };
@@ -2092,21 +2142,58 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
 
     if (subtitleChunks.length === 0) return { segments: [], metrics: null };
 
-    // Compute linguistic articulation + breath pause weight per chunk
+    // Separate spoken articulation weight from post-chunk punctuation pause weight
     const chunkStats = subtitleChunks.map((chunk) => {
       const spokenChars = chunk.replace(/\s+/g, '').length;
       const wordCount = chunk.split(/\s+/).filter(Boolean).length;
       const endsMajorPause = /[.!?…]$/.test(chunk);
       const endsMinorPause = /[,;:]$/.test(chunk);
-      const pauseWeight = endsMajorPause ? 6.5 : endsMinorPause ? 3.0 : 0.8;
-      const weight = Math.max(4, spokenChars + wordCount * 1.15 + pauseWeight);
-      return { chunk, spokenChars, wordCount, weight };
+      const speechWeight = Math.max(3, spokenChars + wordCount * 1.15);
+      const pauseWeight = endsMajorPause ? 4.5 : endsMinorPause ? 1.8 : 0.35;
+      const weight = Math.max(4, speechWeight + pauseWeight);
+      return { chunk, spokenChars, wordCount, speechWeight, pauseWeight, weight };
     });
 
     const totalWeight = chunkStats.reduce((acc, s) => acc + s.weight, 0);
     const totalSpokenChars = chunkStats.reduce((acc, s) => acc + s.spokenChars, 0);
     const totalWords = chunkStats.reduce((acc, s) => acc + s.wordCount, 0);
-    const hasMeasuredVoice = measuredVoiceDurationSec > 0.3;
+
+    const activeProfile =
+      speechProfileOverride !== undefined ? speechProfileOverride : voiceSpeechProfile;
+    const hasMeasuredVoice = measuredVoiceDurationSec > 0.3 || Boolean(activeProfile);
+
+    if (activeProfile && activeProfile.cdf.length > 1) {
+      const aligned = alignChunksToVoiceProfile(
+        chunkStats.map((s) => ({
+          speechWeight: s.speechWeight,
+          pauseWeight: s.pauseWeight,
+        })),
+        activeProfile,
+        delaySec
+      );
+      if (aligned.length === chunkStats.length) {
+        const spokenSpan = Math.max(
+          0.5,
+          activeProfile.speechEndSec - activeProfile.speechStartSec
+        );
+        const charsPerSec = totalSpokenChars / spokenSpan;
+        const wordsPerSec = totalWords / spokenSpan;
+        return {
+          segments: chunkStats.map((stat, idx) => ({
+            start: aligned[idx].start,
+            end: aligned[idx].end,
+            text: formatSegmentText(stat.chunk, maxCharsPerLine),
+          })),
+          metrics: {
+            charsPerSec,
+            wordsPerSec,
+            wpm: Math.round(wordsPerSec * 60),
+            durationSec: activeProfile.durationSec,
+            source: 'voice',
+          },
+        };
+      }
+    }
 
     // Base natural reading rate ~13.8 non-space chars/sec (adjusted by user pace multiplier if no voice yet)
     const estimatedSpan = Math.max(
@@ -2156,7 +2243,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   };
 
   // Generate timed SRT segments from project text synchronized with generated voice reading speed
-  const handleGenerateSubtitlesFromScript = (overrideVoiceDur?: number, overrideDelay?: number) => {
+  const handleGenerateSubtitlesFromScript = async (overrideVoiceDur?: number, overrideDelay?: number) => {
     const cleanScript = cleanTextForSpeech(stripLibraryMetadataHeader(rawText));
     if (!cleanScript.trim()) {
       addToast('Saisissez ou sélectionnez un texte de projet pour générer le fichier .SRT.', 'info');
@@ -2172,10 +2259,24 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       }
     }
 
-    const effectiveDur = typeof overrideVoiceDur === 'number' ? overrideVoiceDur : voiceoverDuration;
+    let activeProfile = voiceSpeechProfile;
+    if (!activeProfile && voiceoverAudioBlob && voiceoverAudioBlob.size > 0) {
+      activeProfile = await analyzeVoiceSpeechEnvelope(voiceoverAudioBlob);
+      if (activeProfile) setVoiceSpeechProfile(activeProfile);
+    }
+
+    const effectiveDur =
+      typeof overrideVoiceDur === 'number'
+        ? overrideVoiceDur
+        : activeProfile?.durationSec || voiceoverDuration;
     const effectiveDelay =
       (typeof overrideDelay === 'number' ? overrideDelay : voiceDelaySeconds) + syncOffsetSec;
-    const { segments: generated, metrics } = buildVoiceSynchronizedSRT(rawText, effectiveDur, effectiveDelay);
+    const { segments: generated, metrics } = buildVoiceSynchronizedSRT(
+      rawText,
+      effectiveDur,
+      effectiveDelay,
+      activeProfile
+    );
 
     if (generated.length === 0) return;
 
@@ -2184,7 +2285,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
 
     if (metrics?.source === 'voice') {
       addToast(
-        `${generated.length} sous-titres .SRT synchronisés à la voix (${metrics.charsPerSec.toFixed(1)} car./s · ${metrics.wpm} mots/min sur ${metrics.durationSec.toFixed(1)}s) !`,
+        `${generated.length} sous-titres .SRT synchronisés sur la voix (${metrics.charsPerSec.toFixed(1)} car./s · ${metrics.wpm} mots/min sur ${metrics.durationSec.toFixed(1)}s) !`,
         'success'
       );
     } else {
@@ -2252,18 +2353,29 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
         mediaRef.current.volume = originalAudioVolume;
       }
 
-      const measuredDur = await measureAudioBlobDuration(blob);
+      const [measuredDur, speechProfile] = await Promise.all([
+        measureAudioBlobDuration(blob),
+        analyzeVoiceSpeechEnvelope(blob),
+      ]);
       if (measuredDur > 0) {
         setVoiceoverDuration(measuredDur);
       }
+      if (speechProfile) {
+        setVoiceSpeechProfile(speechProfile);
+      }
 
-      if (autoSyncSrtWithVoice && rawText.trim() && !looksLikeSRT(rawText) && measuredDur > 0) {
-        const { segments: synced, metrics } = buildVoiceSynchronizedSRT(rawText, measuredDur, voiceDelaySeconds);
+      if (autoSyncSrtWithVoice && rawText.trim() && !looksLikeSRT(rawText) && (measuredDur > 0 || speechProfile)) {
+        const { segments: synced, metrics } = buildVoiceSynchronizedSRT(
+          rawText,
+          speechProfile?.durationSec || measuredDur,
+          voiceDelaySeconds + syncOffsetSec,
+          speechProfile
+        );
         if (synced.length > 0) {
           setSegments(synced);
           setLastVoiceSyncMetrics(metrics);
           addToast(
-            `Voix off générée (${measuredDur.toFixed(1)}s) · ${synced.length} sous-titres .SRT synchronisés (${metrics?.charsPerSec.toFixed(1)} car./s) !`,
+            `Voix off générée (${(speechProfile?.durationSec || measuredDur).toFixed(1)}s) · ${synced.length} sous-titres .SRT synchronisés (${metrics?.charsPerSec.toFixed(1)} car./s) !`,
             'success'
           );
           return;
@@ -2418,14 +2530,25 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
           setVoiceoverAudioBlob(finalBlob);
           setVoiceoverAudioUrl(url);
           setVoiceoverLabel(`Voix Micro (${new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })})`);
-          if (decodedDuration > 0) {
-            setVoiceoverDuration(decodedDuration);
+          const speechProfile = await analyzeVoiceSpeechEnvelope(finalBlob);
+          if (speechProfile) {
+            setVoiceSpeechProfile(speechProfile);
+          }
+
+          if (decodedDuration > 0 || speechProfile) {
+            const resolvedDur = speechProfile?.durationSec || decodedDuration;
+            setVoiceoverDuration(resolvedDur);
             if (autoSyncSrtWithVoice && rawText.trim() && !looksLikeSRT(rawText)) {
-              const { segments: synced, metrics } = buildVoiceSynchronizedSRT(rawText, decodedDuration, voiceDelaySeconds);
+              const { segments: synced, metrics } = buildVoiceSynchronizedSRT(
+                rawText,
+                resolvedDur,
+                voiceDelaySeconds + syncOffsetSec,
+                speechProfile
+              );
               if (synced.length > 0) {
                 setSegments(synced);
                 setLastVoiceSyncMetrics(metrics);
-                addToast(`Voix micro enregistrée (${decodedDuration.toFixed(1)}s) et ${synced.length} sous-titres .SRT synchronisés !`, 'success');
+                addToast(`Voix micro enregistrée (${resolvedDur.toFixed(1)}s) et ${synced.length} sous-titres .SRT synchronisés !`, 'success');
                 return;
               }
             }
@@ -2478,28 +2601,35 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   };
 
   const handleUploadVoiceoverFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const uploaded = e.target.files?.[0];
-    if (!uploaded) return;
+    const rawUploaded = e.target.files?.[0];
+    e.target.value = '';
+    if (!rawUploaded) return;
+    const uploaded = await materializeFileSafely(rawUploaded);
     const url = URL.createObjectURL(uploaded);
     if (voiceoverAudioUrl) URL.revokeObjectURL(voiceoverAudioUrl);
     setVoiceoverAudioBlob(uploaded);
     setVoiceoverAudioUrl(url);
     setVoiceoverLabel(uploaded.name);
-    e.target.value = '';
 
-    const measuredDur = await measureAudioBlobDuration(uploaded);
-    if (measuredDur > 0) {
-      setVoiceoverDuration(measuredDur);
+    const [measuredDur, speechProfile] = await Promise.all([
+      measureAudioBlobDuration(uploaded),
+      analyzeVoiceSpeechEnvelope(uploaded),
+    ]);
+    if (speechProfile) setVoiceSpeechProfile(speechProfile);
+    if (measuredDur > 0 || speechProfile) {
+      const resolvedDur = speechProfile?.durationSec || measuredDur;
+      setVoiceoverDuration(resolvedDur);
       if (autoSyncSrtWithVoice && rawText.trim() && !looksLikeSRT(rawText)) {
         const { segments: synced, metrics } = buildVoiceSynchronizedSRT(
           rawText,
-          measuredDur,
-          voiceDelaySeconds + syncOffsetSec
+          resolvedDur,
+          voiceDelaySeconds + syncOffsetSec,
+          speechProfile
         );
         if (synced.length > 0) {
           setSegments(synced);
           setLastVoiceSyncMetrics(metrics);
-          addToast(`Voix "${uploaded.name}" (${measuredDur.toFixed(1)}s) chargée et ${synced.length} sous-titres .SRT synchronisés !`, 'success');
+          addToast(`Voix "${uploaded.name}" (${resolvedDur.toFixed(1)}s) chargée et ${synced.length} sous-titres .SRT synchronisés !`, 'success');
           return;
         }
       }
@@ -2757,16 +2887,17 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
     }
   };
 
-  const handleCustomMusicUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const musicF = e.target.files?.[0];
-    if (!musicF) return;
+  const handleCustomMusicUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const rawMusic = e.target.files?.[0];
+    e.target.value = '';
+    if (!rawMusic) return;
+    const musicF = await materializeFileSafely(rawMusic);
     const url = URL.createObjectURL(musicF);
     setMusicAudioBlob(musicF);
     setMusicAudioUrl(url);
     setSelectedMusicId('__CUSTOM__');
     setCustomMusicName(musicF.name);
     addToast(`Musique "${musicF.name}" chargée !`, 'success');
-    e.target.value = '';
   };
 
   const targetTrackDurationSec = duration > 1.5 ? duration : musicDuration;
@@ -2796,13 +2927,20 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       setVoiceoverAudioUrl(nextUrl);
       setVoiceoverDuration(res.durationSec);
 
+      const adaptedProfile = await analyzeVoiceSpeechEnvelope(res.blob);
+      if (adaptedProfile) setVoiceSpeechProfile(adaptedProfile);
+
       if (rawText.trim()) {
-        const { segments: synced } = buildVoiceSynchronizedSRT(
+        const { segments: synced, metrics } = buildVoiceSynchronizedSRT(
           rawText,
-          res.durationSec,
-          voiceDelaySeconds + syncOffsetSec
+          adaptedProfile?.durationSec || res.durationSec,
+          voiceDelaySeconds + syncOffsetSec,
+          adaptedProfile
         );
-        if (synced.length > 0) setSegments(synced);
+        if (synced.length > 0) {
+          setSegments(synced);
+          setLastVoiceSyncMetrics(metrics);
+        }
       } else if (prevDur > 0 && segments.length > 0) {
         const scale = res.durationSec / prevDur;
         setSegments((prev) =>
@@ -2845,17 +2983,30 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       return;
     }
 
-    // Ensure subtitles exist if user entered script text without generating SRT yet
+    // Ensure subtitles are freshly aligned to real voice audio if needed
     let exportSegments = segments;
-    if (exportSegments.length === 0 && rawText.trim()) {
-      const { segments: autoSegs } = buildVoiceSynchronizedSRT(
+    if (
+      rawText.trim() &&
+      !looksLikeSRT(rawText) &&
+      (exportSegments.length === 0 ||
+        (autoSyncSrtWithVoice && voiceoverAudioBlob && lastVoiceSyncMetrics?.source !== 'voice'))
+    ) {
+      const profile =
+        voiceSpeechProfile ||
+        (voiceoverAudioBlob ? await analyzeVoiceSpeechEnvelope(voiceoverAudioBlob) : null);
+      if (profile && !voiceSpeechProfile) {
+        setVoiceSpeechProfile(profile);
+      }
+      const { segments: autoSegs, metrics } = buildVoiceSynchronizedSRT(
         rawText,
-        voiceoverDuration || duration || 0,
-        voiceDelaySeconds
+        profile?.durationSec || voiceoverDuration || duration || 0,
+        voiceDelaySeconds + syncOffsetSec,
+        profile
       );
       if (autoSegs.length > 0) {
         exportSegments = autoSegs;
         setSegments(autoSegs);
+        setLastVoiceSyncMetrics(metrics);
       }
     }
 
@@ -2875,54 +3026,209 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
         .join('\n');
 
       if (file && isVideo) {
-        const formData = new FormData();
-        formData.append('video', file);
+        const safeVideoFile = await materializeFileSafely(file);
+        const baseName = safeVideoFile.name.replace(/\.[^/.]+$/, '');
+        let downloadName = `${baseName}_voxart_subtitled.mp4`;
 
-        if (voiceoverAudioBlob) {
-          const ext = voiceoverAudioBlob.type.includes('wav')
-            ? 'wav'
-            : voiceoverAudioBlob.type.includes('webm')
-              ? 'webm'
-              : voiceoverAudioBlob.type.includes('ogg')
-                ? 'ogg'
-                : 'mp3';
-          formData.append('voice', voiceoverAudioBlob, `voiceover.${ext}`);
-          formData.append('voiceDelaySeconds', voiceDelaySeconds.toString());
+        const compressedVoice = voiceoverAudioBlob
+          ? await compressAudioForVideoUpload(voiceoverAudioBlob).catch(() => voiceoverAudioBlob)
+          : null;
+        const compressedMusic =
+          hasCustomMusic && musicAudioBlob
+            ? await compressAudioForVideoUpload(musicAudioBlob).catch(() => musicAudioBlob)
+            : null;
+
+        const estimatedPayloadBytes =
+          safeVideoFile.size + (compressedVoice?.size || 0) + (compressedMusic?.size || 0);
+        const MAX_CLOUD_UPLOAD_BYTES = isAndroidApkEnvironment()
+          ? 10 * 1024 * 1024
+          : 24 * 1024 * 1024;
+
+        let blob: Blob | null = null;
+        let serverDownloadUrl: string | null = null;
+
+        if (estimatedPayloadBytes <= MAX_CLOUD_UPLOAD_BYTES) {
+          const uploadAbort = new AbortController();
+          const uploadTimeout = window.setTimeout(() => uploadAbort.abort(), 35_000);
+          try {
+            const formData = new FormData();
+            formData.append('video', safeVideoFile);
+
+            if (compressedVoice) {
+              const ext = compressedVoice.type.includes('wav')
+                ? 'wav'
+                : compressedVoice.type.includes('webm')
+                  ? 'webm'
+                  : compressedVoice.type.includes('ogg')
+                    ? 'ogg'
+                    : compressedVoice.type.includes('mp4') || compressedVoice.type.includes('m4a')
+                      ? 'm4a'
+                      : 'mp3';
+              formData.append('voice', compressedVoice, `voiceover.${ext}`);
+              formData.append('voiceDelaySeconds', voiceDelaySeconds.toString());
+            }
+
+            if (compressedMusic) {
+              const mExt =
+                compressedMusic.type.includes('mp3') || compressedMusic.type.includes('mpeg')
+                  ? 'mp3'
+                  : compressedMusic.type.includes('mp4') || compressedMusic.type.includes('m4a')
+                    ? 'm4a'
+                    : 'wav';
+              formData.append('music', compressedMusic, `music.${mExt}`);
+              formData.append('musicVolume', musicVolume.toString());
+            }
+
+            formData.append('outputFilename', downloadName);
+            formData.append('srtContent', srtString);
+            formData.append('burnSubtitles', burnSubtitlesInExport ? 'true' : 'false');
+            formData.append('originalAudioVolume', originalAudioVolume.toString());
+            formData.append('voiceVolume', voiceVolume.toString());
+            formData.append('subtitleStyle', subtitleStyle);
+            formData.append('subtitlePosition', subtitlePosition);
+            formData.append('subtitleFontSize', subtitleFontSize.toString());
+            formData.append('subtitleBgOpacity', subtitleBgOpacity.toString());
+            formData.append('subtitleBgTint', subtitleBgTint);
+            formData.append('subtitleOutline', subtitleOutline ? 'true' : 'false');
+            formData.append('subtitleUppercase', subtitleUppercase ? 'true' : 'false');
+
+            const response = await authFetch('/api/export-video', {
+              method: 'POST',
+              body: formData,
+              signal: uploadAbort.signal,
+            });
+
+            if (response.ok) {
+              const rawBuffer = await response.arrayBuffer();
+              if (rawBuffer.byteLength > 512) {
+                blob = new Blob([rawBuffer], { type: 'video/mp4' });
+                serverDownloadUrl = response.headers.get('X-Download-Url');
+              }
+            } else {
+              console.warn('Server video export returned non-OK, using local compiler fallback:', response.status);
+            }
+          } catch (srvErr) {
+            console.warn('Server video export fallback triggered (4G / size / timeout):', srvErr);
+          } finally {
+            window.clearTimeout(uploadTimeout);
+          }
+        } else {
+          addToast(
+            `Vidéo volumineuse (${(safeVideoFile.size / (1024 * 1024)).toFixed(1)} Mo) — encodage local sur l'appareil activé pour éviter la coupure réseau.`,
+            'info'
+          );
         }
 
-        if (hasCustomMusic && musicAudioBlob) {
-          const mExt = musicAudioBlob.type.includes('mp3') || musicAudioBlob.type.includes('mpeg') ? 'mp3' : 'wav';
-          formData.append('music', musicAudioBlob, `music.${mExt}`);
-          formData.append('musicVolume', musicVolume.toString());
+        if (!blob) {
+          setExportProgressMsg('Encodage vidéo local sur appareil (anti-coupure)...');
+          const vidEl = mediaRef.current as HTMLVideoElement | null;
+          const nativeW = vidEl?.videoWidth || 0;
+          const nativeH = vidEl?.videoHeight || 0;
+          let targetW = videoAspectFormat === '9:16' ? 1080 : videoAspectFormat === '1:1' ? 1080 : 1920;
+          let targetH = videoAspectFormat === '9:16' ? 1920 : videoAspectFormat === '1:1' ? 1080 : 1080;
+          if (nativeW > 0 && nativeH > 0) {
+            const maxDim = 1920;
+            const scale = Math.min(1, maxDim / Math.max(nativeW, nativeH));
+            targetW = Math.max(2, Math.round((nativeW * scale) / 2) * 2);
+            targetH = Math.max(2, Math.round((nativeH * scale) / 2) * 2);
+          }
+          const isVert = targetH > targetW;
+          const lastSegEnd = exportSegments.length > 0 ? exportSegments[exportSegments.length - 1].end : 0;
+          const totalDur = Math.max(
+            duration || vidEl?.duration || 0,
+            voiceoverDuration > 0 ? voiceDelaySeconds + voiceoverDuration : 0,
+            lastSegEnd,
+            3
+          );
+
+          // Mix available audio stems cleanly (ignore video stream if silent)
+          const fallbackStems: Array<{ blob: Blob; volume: number; delaySec?: number; loop?: boolean }> = [];
+          if (originalAudioVolume > 0) {
+            fallbackStems.push({ blob: safeVideoFile, volume: originalAudioVolume, delaySec: 0, loop: false });
+          }
+          if (voiceoverAudioBlob && voiceVolume > 0) {
+            fallbackStems.push({ blob: voiceoverAudioBlob, volume: voiceVolume, delaySec: voiceDelaySeconds, loop: false });
+          }
+          if (hasCustomMusic && musicAudioBlob && musicVolume > 0) {
+            fallbackStems.push({ blob: musicAudioBlob, volume: musicVolume, delaySec: 0, loop: true });
+          }
+
+          let mixedWav: Blob | null = null;
+          let mixedDur = totalDur;
+          if (fallbackStems.length > 0) {
+            try {
+              const res = await mixAudioStemsToWavBlob(fallbackStems, totalDur);
+              mixedWav = res.wavBlob;
+              mixedDur = res.durationSec;
+            } catch {
+              // If video has no audio stream, retry without video stem
+              const voiceAndMusicOnly = fallbackStems.filter((s) => s.blob !== safeVideoFile);
+              if (voiceAndMusicOnly.length > 0) {
+                try {
+                  const res = await mixAudioStemsToWavBlob(voiceAndMusicOnly, totalDur);
+                  mixedWav = res.wavBlob;
+                  mixedDur = res.durationSec;
+                } catch {
+                  mixedWav = null;
+                }
+              }
+            }
+          }
+          if (!mixedWav) {
+            // Generate silent WAV fallback so local compiler muxes video + burned subtitles cleanly
+            const silenceSampleRate = 22050;
+            const silenceFrames = Math.max(silenceSampleRate, Math.ceil(totalDur * silenceSampleRate));
+            const offlineCtx = new OfflineAudioContext(1, silenceFrames, silenceSampleRate);
+            const rendered = await offlineCtx.startRendering();
+            mixedWav = audioBufferToWavBlob(rendered);
+          }
+
+          const resScale = Math.max(0.65, Math.min(1.15, targetW / 1080));
+          const baseFontPx =
+            subtitleFontSize <= 15
+              ? isVert ? 44 : 46
+              : subtitleFontSize >= 22
+              ? isVert ? 62 : 66
+              : isVert ? 52 : 56;
+          const fontPx = Math.round(baseFontPx * resScale);
+          const measureCanvas = document.createElement('canvas');
+          const mCtx = measureCanvas.getContext('2d');
+          const maxTextW = targetW - (isVert ? Math.round(targetW * 0.13) : Math.round(targetW * 0.14));
+          if (mCtx) mCtx.font = `bold ${fontPx}px sans-serif`;
+
+          const wrappedSegs = burnSubtitlesInExport
+            ? exportSegments.map((seg) => {
+                const rawLine = subtitleUppercase ? seg.text.toUpperCase() : seg.text;
+                return {
+                  start: seg.start,
+                  end: seg.end,
+                  text: (mCtx ? wrapCanvasLines(mCtx, rawLine, maxTextW).join('\n') : rawLine) || rawLine,
+                };
+              })
+            : [];
+
+          const localRes = await compileSlamVideoInBrowser({
+            audioBlob: mixedWav,
+            bgVideoBlob: safeVideoFile,
+            width: targetW,
+            height: targetH,
+            durationSec: mixedDur,
+            subtitleStyle: subtitleStyle === 'classic' ? 'dark_white' : 'gold_slam',
+            subtitlePosition,
+            subtitleFontPx: fontPx,
+            subtitleBgOpacity,
+            subtitleBgTint,
+            subtitleOutline,
+            subtitleUppercase,
+            subtitleCornerStyle,
+            segments: wrappedSegs,
+            onProgress: (pct) => setExportProgressMsg(`Encodage vidéo local (${pct}%)...`),
+          });
+          blob = localRes.blob;
+          downloadName = `${baseName}_voxart_subtitled.${localRes.extension}`;
+          serverDownloadUrl = null;
         }
 
-        const baseName = file.name.replace(/\.[^/.]+$/, '');
-        const downloadName = `${baseName}_voxart_subtitled.mp4`;
-        formData.append('outputFilename', downloadName);
-        formData.append('srtContent', srtString);
-        formData.append('burnSubtitles', burnSubtitlesInExport ? 'true' : 'false');
-        formData.append('originalAudioVolume', originalAudioVolume.toString());
-        formData.append('voiceVolume', voiceVolume.toString());
-        formData.append('subtitleStyle', subtitleStyle);
-        formData.append('subtitlePosition', subtitlePosition);
-        formData.append('subtitleFontSize', subtitleFontSize.toString());
-        formData.append('subtitleBgOpacity', subtitleBgOpacity.toString());
-        formData.append('subtitleBgTint', subtitleBgTint);
-        formData.append('subtitleOutline', subtitleOutline ? 'true' : 'false');
-        formData.append('subtitleUppercase', subtitleUppercase ? 'true' : 'false');
-
-        const response = await authFetch('/api/export-video', {
-          method: 'POST',
-          body: formData
-        });
-
-        if (!response.ok) {
-          const errJson = await safeJsonResponse<any>(response, "de l'assemblage vidéo").catch((e) => ({ error: e?.message }));
-          throw new Error(errJson.error || "Erreur lors de l'assemblage de la vidéo");
-        }
-
-        const rawBuffer = await response.arrayBuffer();
-        const blob = new Blob([rawBuffer], { type: 'video/mp4' });
         if (exportedVideoUrl) URL.revokeObjectURL(exportedVideoUrl);
         const outputUrl = URL.createObjectURL(blob);
         setExportedVideoUrl(outputUrl);
@@ -2938,9 +3244,8 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
         };
         setHistory((prev) => [historyEntry, ...prev]);
 
-        const serverDownloadUrl = response.headers.get('X-Download-Url');
         await presentReadyDownload(blob, downloadName, serverDownloadUrl);
-        addToast('Vidéo MP4 (H.264/AAC) prête à enregistrer sur votre appareil !', 'success');
+        addToast('Vidéo prête à enregistrer sur votre appareil !', 'success');
         return;
       }
 
@@ -2982,8 +3287,8 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       setExportProgressMsg('Préparation du visuel & compression audio...');
       const uploadAudioBlob = await compressAudioForVideoUpload(mixedWavBlob);
 
-      const width = videoAspectFormat === '9:16' ? 720 : videoAspectFormat === '1:1' ? 1080 : 1280;
-      const height = videoAspectFormat === '9:16' ? 1280 : videoAspectFormat === '1:1' ? 1080 : 720;
+      const width = videoAspectFormat === '9:16' ? 1080 : videoAspectFormat === '1:1' ? 1080 : 1920;
+      const height = videoAspectFormat === '9:16' ? 1920 : videoAspectFormat === '1:1' ? 1080 : 1080;
       const isVertical = videoAspectFormat === '9:16';
 
       const activeImgSrc =
@@ -3000,6 +3305,8 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       canvas.height = height;
       const ctx = canvas.getContext('2d');
       if (!ctx) throw new Error('Canvas 2D indisponible.');
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
 
       // Charger toutes les images de la galerie dans l'ordre exact organisé par l'utilisateur
       const galleryImageUrls = visualGallery
@@ -3045,13 +3352,13 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
 
       const fontPx =
         subtitleFontSize <= 15
-          ? isVertical ? 30 : 32
+          ? isVertical ? 44 : 46
           : subtitleFontSize >= 22
-          ? isVertical ? 42 : 46
-          : isVertical ? 36 : 40;
+          ? isVertical ? 62 : 66
+          : isVertical ? 52 : 56;
 
       ctx.font = `bold ${fontPx}px sans-serif`;
-      const maxTextWidth = width - (isVertical ? 100 : 180);
+      const maxTextWidth = width - (isVertical ? 140 : 240);
       const wrappedSegments = burnSubtitlesInExport
         ? exportSegments.map((seg) => {
             const rawLine = subtitleUppercase ? seg.text.toUpperCase() : seg.text;
@@ -3357,38 +3664,38 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
         </div>
       </div>
 
-      {/* BARRE PROJET ACTIF : Charger ou créer un Projet cible */}
-      <div className="p-4 bg-[#181825] rounded-2xl border border-[#89b4fa]/35 space-y-3">
+      {/* BARRE PROJET ACTIF : Sélecteur épuré & accès rapide aux médias non-vides */}
+      <div className="p-3.5 bg-[#181825] rounded-2xl border border-[#89b4fa]/30 space-y-2.5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-xs font-bold text-[#89b4fa]">
             <Folder className="w-4 h-4 shrink-0" />
-            <span>Projet cible (Charger & Enregistrer)</span>
+            <span>Projet actif</span>
           </div>
 
-          <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex items-center gap-2">
             {projectNames.length > 0 && (
-              <select
-                value={activeProjectName}
-                onChange={(e) => setActiveProjectName(e.target.value)}
-                aria-label="Projet actif"
-                className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#11111b] border border-[#45475a] text-xs font-semibold text-[#cdd6f4] focus:outline-none focus:border-[#89b4fa] cursor-pointer"
+              <button
+                type="button"
+                onClick={() => {
+                  setProjectSearchQuery('');
+                  setShowProjectPickerModal(true);
+                }}
+                aria-label="Choisir le projet actif"
+                className="flex-1 sm:flex-initial min-w-0 max-w-[240px] min-h-[38px] px-3 py-1.5 rounded-xl bg-[#11111b] hover:bg-[#1e1e2e] border border-[#45475a] text-xs font-semibold text-[#cdd6f4] flex items-center justify-between gap-2 cursor-pointer transition-colors"
               >
-                {projectNames.map((p) => (
-                  <option key={p} value={p}>
-                    {p} ({(library?.[p]?.videos?.length || 0)} vid · {(library?.[p]?.audios?.length || 0)} aud · {(library?.[p]?.texts?.length || 0)} txt)
-                  </option>
-                ))}
-              </select>
+                <span className="truncate">{activeProjectName || 'Choisir un projet'}</span>
+                <ChevronDown className="w-3.5 h-3.5 text-[#89b4fa] shrink-0" />
+              </button>
             )}
 
             {onCreateProject && (
               <button
                 type="button"
                 onClick={() => setShowInlineNewProject((prev) => !prev)}
-                className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#313244] hover:bg-[#45475a] text-[#a6e3a1] text-xs font-bold flex items-center gap-1 cursor-pointer"
+                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#313244] hover:bg-[#45475a] text-[#a6e3a1] text-xs font-bold flex items-center gap-1 shrink-0 cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
-                <span>Nouveau projet</span>
+                <span>Nouveau</span>
               </button>
             )}
           </div>
@@ -3419,17 +3726,11 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
           </div>
         )}
 
-        {activeProjectData && (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-            {/* Vidéo ou Morceau du projet */}
-            <div className="bg-[#11111b] p-2.5 rounded-xl border border-[#313244] space-y-1">
-              <span className="text-[11px] font-semibold text-[#f38ba8] flex items-center gap-1.5">
-                <Film className="w-3.5 h-3.5" />
-                <span>Vidéo / Morceau du projet ({projectVideos.length + projectAudios.length})</span>
-              </span>
+        {activeProjectData && (projectVideos.length + projectAudios.length + projectTexts.length > 0) && (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-0.5">
+            {projectVideos.length + projectAudios.length > 0 && (
               <select
                 value=""
-                disabled={projectVideos.length === 0 && projectAudios.length === 0}
                 onChange={(e) => {
                   const val = e.target.value;
                   if (val.startsWith('vid:')) {
@@ -3440,61 +3741,45 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
                     if (a) handleLoadProjectAudioAsSource(a);
                   }
                 }}
-                className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#181825] border border-[#313244] text-xs text-[#cdd6f4] disabled:opacity-50 cursor-pointer"
+                aria-label="Charger vidéo ou morceau du projet"
+                className="w-full min-h-[36px] px-2.5 py-1.5 rounded-xl bg-[#11111b] border border-[#313244] text-xs text-[#cdd6f4] cursor-pointer focus:outline-none focus:border-[#f38ba8]"
               >
-                <option value="">
-                  {projectVideos.length + projectAudios.length > 0
-                    ? 'Choisir une vidéo ou un morceau...'
-                    : 'Aucun média dans ce projet'}
-                </option>
+                <option value="">Vidéo / Morceau ({projectVideos.length + projectAudios.length})</option>
                 {projectVideos.map((v) => (
                   <option key={`vid-${v.id}`} value={`vid:${v.id}`}>
-                    🎬 {v.name}
+                    {v.name}
                   </option>
                 ))}
                 {projectAudios.map((a) => (
                   <option key={`aud-${a.id}`} value={`aud:${a.id}`}>
-                    🎵 {a.name}
+                    {a.name}
                   </option>
                 ))}
               </select>
-            </div>
+            )}
 
-            {/* Script / SRT du projet */}
-            <div className="bg-[#11111b] p-2.5 rounded-xl border border-[#313244] space-y-1">
-              <span className="text-[11px] font-semibold text-[#cba6f7] flex items-center gap-1.5">
-                <FileText className="w-3.5 h-3.5" />
-                <span>Script / Sous-titres ({projectTexts.length})</span>
-              </span>
+            {projectTexts.length > 0 && (
               <select
                 value=""
-                disabled={projectTexts.length === 0}
                 onChange={(e) => {
                   const t = projectTexts.find((item) => String(item.id) === e.target.value);
                   if (t) handleLoadProjectScript(t);
                 }}
-                className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#181825] border border-[#313244] text-xs text-[#cdd6f4] disabled:opacity-50 cursor-pointer"
+                aria-label="Charger un script du projet"
+                className="w-full min-h-[36px] px-2.5 py-1.5 rounded-xl bg-[#11111b] border border-[#313244] text-xs text-[#cdd6f4] cursor-pointer focus:outline-none focus:border-[#cba6f7]"
               >
-                <option value="">
-                  {projectTexts.length > 0 ? 'Charger un script ou SRT...' : 'Aucun script dans ce projet'}
-                </option>
+                <option value="">Script / SRT ({projectTexts.length})</option>
                 {projectTexts.map((t) => (
                   <option key={t.id} value={t.id}>
                     {t.name}
                   </option>
                 ))}
               </select>
-            </div>
+            )}
 
-            {/* Audio du projet (Voix off) */}
-            <div className="bg-[#11111b] p-2.5 rounded-xl border border-[#313244] space-y-1">
-              <span className="text-[11px] font-semibold text-[#a6e3a1] flex items-center gap-1.5">
-                <Music className="w-3.5 h-3.5" />
-                <span>Voix off du projet ({projectAudios.length})</span>
-              </span>
+            {projectAudios.length > 0 && (
               <select
                 value=""
-                disabled={projectAudios.length === 0}
                 onChange={(e) => {
                   const a = projectAudios.find((item) => String(item.id) === e.target.value);
                   if (a) {
@@ -3502,18 +3787,17 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
                     setVoiceoverSourceTab('library');
                   }
                 }}
-                className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#181825] border border-[#313244] text-xs text-[#cdd6f4] disabled:opacity-50 cursor-pointer"
+                aria-label="Charger une voix off du projet"
+                className="w-full min-h-[36px] px-2.5 py-1.5 rounded-xl bg-[#11111b] border border-[#313244] text-xs text-[#cdd6f4] cursor-pointer focus:outline-none focus:border-[#a6e3a1]"
               >
-                <option value="">
-                  {projectAudios.length > 0 ? 'Poser un audio en voix off...' : 'Aucun audio dans ce projet'}
-                </option>
+                <option value="">Voix off ({projectAudios.length})</option>
                 {projectAudios.map((a) => (
                   <option key={a.id} value={a.id}>
                     {a.name}
                   </option>
                 ))}
               </select>
-            </div>
+            )}
           </div>
         )}
       </div>
@@ -4214,13 +4498,24 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
               <video
                 ref={mediaRef as React.RefObject<HTMLVideoElement>}
                 src={fileUrl}
+                preload="auto"
+                poster="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 9'%3E%3Crect width='16' height='9' fill='%230b0b12'/%3E%3C/svg%3E"
                 onTimeUpdate={handleMediaTimeUpdate}
                 onLoadedMetadata={() => {
                   if (mediaRef.current) setDuration(mediaRef.current.duration);
                 }}
                 onPlay={handleMediaPlay}
                 onPause={handleMediaPause}
-                className="w-full h-auto max-h-[440px] object-contain rounded-xl"
+                onError={() => {
+                  if (savedSourceBlobRef.current) {
+                    const freshUrl = URL.createObjectURL(savedSourceBlobRef.current);
+                    setFileUrl((prev) => {
+                      if (prev) URL.revokeObjectURL(prev);
+                      return freshUrl;
+                    });
+                  }
+                }}
+                className="w-full h-auto max-h-[440px] object-contain rounded-xl bg-black"
                 playsInline
                 onClick={togglePlay}
               />
@@ -4482,6 +4777,34 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
         onChangeEffect={updateEffectStyle}
         onChangeEffectIntensity={updateEffectIntensity}
         previewThumbUrl={visualGallery.find((g) => g.type === 'image')?.url || coverImageUrl || null}
+      />
+
+      <AudioTransductionPanel
+        audioSource={voiceoverAudioBlob || voiceoverAudioUrl || file || fileUrl || musicAudioUrl || null}
+        slidesCount={visualGallery.filter((g) => g.type === 'image').length}
+        addToast={addToast}
+        onApplyTransduction={(payload) => {
+          setTransitionStyle(payload.transitionStyle);
+          setAnimationStyle(payload.animationStyle);
+          setEffectStyle(payload.effectStyle);
+          setEffectIntensity(payload.effectIntensity);
+          setSlideDurationSec(payload.slideDurationSec);
+          if (payload.perSlideStartTimes) {
+            setPerSlideStartTimes(payload.perSlideStartTimes);
+          }
+          saveSubtitleAndVisualSettings({
+            transitionStyle: payload.transitionStyle,
+            animationStyle: payload.animationStyle,
+            effectStyle: payload.effectStyle,
+            effectIntensity: payload.effectIntensity,
+            slideDurationSec: payload.slideDurationSec,
+            ...(payload.perSlideStartTimes ? { perSlideStartTimes: payload.perSlideStartTimes } : {}),
+          });
+          addToast(
+            `Transduction "${payload.analysis.plasticDecision.rule.label}" appliquée (~${payload.analysis.estimatedBpm} BPM) !`,
+            'success'
+          );
+        }}
       />
 
       {/* 2. Studio Voix Off (Micro en direct · Synthèse IA · Bibliothèque) & Mixage Audio */}
@@ -5021,13 +5344,13 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
 
         {/* Mixeur 3 Canaux : Vidéo Originale · Voix Off · Fond Sonore */}
         <div className="p-3.5 bg-[#11111b] rounded-xl border border-[#313244] space-y-2.5">
-          <div className="flex items-center justify-between text-xs font-bold text-[#cdd6f4]">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-0.5 text-xs font-bold text-[#cdd6f4]">
             <span className="flex items-center gap-1.5">
-              <Sliders className="w-3.5 h-3.5 text-[#89b4fa]" />
+              <Sliders className="w-3.5 h-3.5 text-[#89b4fa] shrink-0" />
               <span>Mixeur Audio 3 Canaux</span>
             </span>
             <span className="text-[11px] text-[#a6adc8] font-normal">
-              Équilibrez le son vidéo, votre voix off et la musique
+              Vidéo, voix off et musique
             </span>
           </div>
 
@@ -5784,6 +6107,89 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
         onChangeEffect={updateEffectStyle}
         onChangeEffectIntensity={updateEffectIntensity}
       />
+
+      {showProjectPickerModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+          onClick={() => setShowProjectPickerModal(false)}
+        >
+          <div
+            className="w-full sm:max-w-md bg-[#181825] border border-[#313244] rounded-t-2xl sm:rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[75vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-[#313244] flex items-center justify-between">
+              <div className="flex items-center gap-2 text-sm font-bold text-white">
+                <Folder className="w-4 h-4 text-[#89b4fa]" />
+                <span>Choisir un projet</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowProjectPickerModal(false)}
+                className="p-1.5 rounded-lg text-[#a6adc8] hover:text-white hover:bg-[#313244] cursor-pointer"
+                aria-label="Fermer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {projectNames.length > 5 && (
+              <div className="px-4 pt-3">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-[#a6adc8] absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={projectSearchQuery}
+                    onChange={(e) => setProjectSearchQuery(e.target.value)}
+                    placeholder="Filtrer..."
+                    className="w-full pl-8 pr-3 py-2 rounded-xl bg-[#11111b] border border-[#313244] text-xs text-white focus:outline-none focus:border-[#89b4fa]"
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="p-3 overflow-y-auto space-y-1.5">
+              {projectNames
+                .filter((p) =>
+                  !projectSearchQuery.trim()
+                    ? true
+                    : p.toLowerCase().includes(projectSearchQuery.trim().toLowerCase())
+                )
+                .map((p) => {
+                  const totalAssets =
+                    (library?.[p]?.videos?.length || 0) +
+                    (library?.[p]?.audios?.length || 0) +
+                    (library?.[p]?.texts?.length || 0);
+                  const isCurrent = p === activeProjectName;
+                  return (
+                    <button
+                      key={p}
+                      type="button"
+                      onClick={() => {
+                        setActiveProjectName(p);
+                        setShowProjectPickerModal(false);
+                      }}
+                      className={`w-full px-3.5 py-2.5 rounded-xl text-left flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                        isCurrent
+                          ? 'bg-[#89b4fa]/15 border border-[#89b4fa]/50 text-white'
+                          : 'bg-[#11111b] hover:bg-[#313244]/60 border border-transparent text-[#cdd6f4]'
+                      }`}
+                    >
+                      <span className="text-xs font-semibold truncate">{p}</span>
+                      <span className="flex items-center gap-2 shrink-0">
+                        {totalAssets > 0 && (
+                          <span className="text-[11px] text-[#a6adc8] font-mono">
+                            {totalAssets}
+                          </span>
+                        )}
+                        {isCurrent && <Check className="w-3.5 h-3.5 text-[#89b4fa]" />}
+                      </span>
+                    </button>
+                  );
+                })}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

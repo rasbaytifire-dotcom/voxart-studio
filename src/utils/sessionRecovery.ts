@@ -117,6 +117,7 @@ export interface TranscriptionDraftSnapshot {
 export interface SessionRecoverySnapshot {
   version: 1;
   updatedAt: number;
+  workUpdatedAt?: number;
   crashedOrInterrupted: boolean;
   lastErrorSummary?: string;
   dismissedAt?: number;
@@ -233,11 +234,25 @@ export function saveSessionRecoverySnapshot(
   options?: { syncIdb?: boolean }
 ): SessionRecoverySnapshot {
   const existing = loadSessionRecoverySnapshot() || { ...DEFAULT_SNAPSHOT };
+  const now = Date.now();
+  const hasRealWorkPatch =
+    (typeof patch.text === 'string' && patch.text !== existing.text) ||
+    patch.hasAudioDraftBlob !== undefined ||
+    patch.slamDraft !== undefined ||
+    patch.transcriptionDraft !== undefined ||
+    patch.crashedOrInterrupted === true;
+
   const next: SessionRecoverySnapshot = {
     ...existing,
     ...patch,
     version: 1,
-    updatedAt: Date.now(),
+    updatedAt: now,
+    workUpdatedAt:
+      patch.workUpdatedAt !== undefined
+        ? patch.workUpdatedAt
+        : hasRealWorkPatch
+        ? now
+        : existing.workUpdatedAt,
   };
 
   safeLocalStorageSet(SESSION_RECOVERY_STORAGE_KEY, JSON.stringify(next));
@@ -327,11 +342,12 @@ export function markSessionCrashIncident(reason: string): SessionRecoverySnapsho
 export function clearCrashFlagOnRecovery(): void {
   const existing = loadSessionRecoverySnapshot();
   if (!existing) return;
+  const now = Date.now();
   saveSessionRecoverySnapshot(
     {
       crashedOrInterrupted: false,
       lastErrorSummary: undefined,
-      dismissedAt: Date.now(),
+      dismissedAt: now,
     },
     { syncIdb: true }
   );
@@ -340,11 +356,22 @@ export function clearCrashFlagOnRecovery(): void {
 export function dismissRecoveryBanner(): void {
   const existing = loadSessionRecoverySnapshot();
   if (!existing) return;
+  const now = Date.now();
+  if (typeof window !== 'undefined') {
+    try {
+      localStorage.removeItem(TRANSCRIPTION_DRAFT_STORAGE_KEY);
+    } catch {}
+  }
   saveSessionRecoverySnapshot(
     {
       crashedOrInterrupted: false,
       lastErrorSummary: undefined,
-      dismissedAt: Date.now(),
+      dismissedAt: now,
+      workUpdatedAt: 0,
+      text: '',
+      hasAudioDraftBlob: false,
+      slamDraft: undefined,
+      transcriptionDraft: undefined,
     },
     { syncIdb: true }
   );
@@ -448,26 +475,56 @@ export async function deleteRecoveryMediaBlob(keyOrUri: string): Promise<void> {
 
 export function hasRecoverableWork(snapshot: SessionRecoverySnapshot | null): boolean {
   if (!snapshot) return false;
-  if (snapshot.dismissedAt && snapshot.updatedAt <= snapshot.dismissedAt && !snapshot.crashedOrInterrupted) {
-    return false;
-  }
-  const hasMainText = Boolean(snapshot.text && snapshot.text.trim().length > 0);
+  const dismissedAt = snapshot.dismissedAt || 0;
+  const isCrashed = Boolean(snapshot.crashedOrInterrupted);
+
+  // If not an active crash, ignore stale drafts older than 12 hours or already dismissed
+  const MAX_IDLE_DRAFT_AGE_MS = 12 * 60 * 60 * 1000;
+  const now = Date.now();
+
+  const mainWorkTimestamp = snapshot.workUpdatedAt ?? snapshot.updatedAt ?? 0;
+  const mainNotDismissed =
+    isCrashed ||
+    ((!dismissedAt || mainWorkTimestamp > dismissedAt) &&
+      now - mainWorkTimestamp < MAX_IDLE_DRAFT_AGE_MS);
+
+  const hasMainText = Boolean(mainNotDismissed && snapshot.text && snapshot.text.trim().length > 0);
+  const hasAudio = Boolean(mainNotDismissed && snapshot.hasAudioDraftBlob);
+
   const slam = snapshot.slamDraft;
+  const slamTimestamp = slam?.updatedAt || 0;
+  const slamNotDismissed =
+    Boolean(slam) &&
+    (isCrashed ||
+      ((!dismissedAt || slamTimestamp > dismissedAt) &&
+        now - slamTimestamp < MAX_IDLE_DRAFT_AGE_MS));
+
   const hasSlamText = Boolean(
-    slam?.poemText &&
+    slamNotDismissed &&
+      slam?.poemText &&
       slam.poemText.trim().length > 0 &&
       !slam.poemText.includes("Dans l'écho des ruelles où le temps suspend son vol")
   );
   const hasSlamProgress = Boolean(
-    slam &&
+    slamNotDismissed &&
+      slam &&
       ((slam.selectedProject && slam.selectedProject !== 'Projet_Slam') ||
         (slam.poemTitle && slam.poemTitle !== 'Écho de l’Âme') ||
         (slam.visualMediaList && slam.visualMediaList.length > 0) ||
         Boolean(slam.activeVisualUrl))
   );
+
   const trans = snapshot.transcriptionDraft;
+  const transTimestamp = trans?.updatedAt || 0;
+  const transNotDismissed =
+    Boolean(trans) &&
+    (isCrashed ||
+      ((!dismissedAt || transTimestamp > dismissedAt) &&
+        now - transTimestamp < MAX_IDLE_DRAFT_AGE_MS));
+
   const hasTranscriptionWork = Boolean(
-    trans &&
+    transNotDismissed &&
+      trans &&
       (Boolean(trans.rawText?.trim()) ||
         (trans.segments && trans.segments.length > 0) ||
         Boolean(trans.hasSourceMediaBlob) ||
@@ -475,10 +532,10 @@ export function hasRecoverableWork(snapshot: SessionRecoverySnapshot | null): bo
         Boolean(trans.hasMusicBlob) ||
         (trans.visualGalleryItems && trans.visualGalleryItems.length > 0))
   );
-  const hasAudio = Boolean(snapshot.hasAudioDraftBlob);
+
   if (
-    snapshot.crashedOrInterrupted &&
-    (hasMainText || hasSlamText || hasSlamProgress || hasTranscriptionWork || hasAudio || snapshot.hashRoute !== 'home')
+    isCrashed &&
+    (hasMainText || hasSlamText || hasSlamProgress || hasTranscriptionWork || hasAudio)
   ) {
     return true;
   }

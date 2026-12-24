@@ -1,14 +1,18 @@
-import React, { useState, useEffect } from 'react';
-import { RefreshCw, CheckCircle2, ArrowDownCircle, AlertCircle, Sparkles, Smartphone, Trash2 } from 'lucide-react';
+import React, { useState, useEffect, useRef } from 'react';
+import { RefreshCw, CheckCircle2, ArrowDownCircle, Sparkles, Smartphone, RotateCcw } from 'lucide-react';
 import { safeJsonResponse } from '../services/apiAuth';
 
 export const APP_VERSION = "3.0.0";
+
+const VERSION_STORAGE_KEY = 'voxart_client_version';
+const BUILD_ID_STORAGE_KEY = 'voxart_client_build_id';
 
 interface UpdateStatus {
   isChecking: boolean;
   hasUpdate: boolean;
   lastChecked: Date | null;
   serverVersion: string | null;
+  serverBuildId: string | null;
   message: string | null;
 }
 
@@ -18,31 +22,26 @@ export function useAppUpdate(showToast?: (msg: string, type?: 'info' | 'success'
     hasUpdate: false,
     lastChecked: null,
     serverVersion: null,
+    serverBuildId: null,
     message: null,
   });
-
-  // Listen for waiting service worker on load
-  useEffect(() => {
-    if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-      navigator.serviceWorker.getRegistration().then((reg) => {
-        if (reg?.waiting) {
-          setStatus(prev => ({
-            ...prev,
-            hasUpdate: true,
-            message: "Une nouvelle version de VoxArt est prête à être activée.",
-          }));
-        }
-      }).catch(() => {});
-    }
-  }, []);
+  const latestServerMetaRef = useRef<{ version: string; buildId: string | null }>({
+    version: APP_VERSION,
+    buildId: null,
+  });
 
   const checkForUpdate = async (manual = true) => {
-    setStatus(prev => ({ ...prev, isChecking: true, message: null }));
+    setStatus(prev => ({
+      ...prev,
+      isChecking: true,
+      message: manual ? null : prev.message,
+    }));
     let detectedNewVersion = false;
     let remoteVersion = APP_VERSION;
+    let remoteBuildId: string | null = null;
 
     try {
-      // 1. Check server API version endpoint with cache busting
+      // 1. Check server API version & buildId endpoint with cache busting
       try {
         const response = await fetch(`/api/version?t=${Date.now()}`, {
           cache: 'no-store',
@@ -51,14 +50,30 @@ export function useAppUpdate(showToast?: (msg: string, type?: 'info' | 'success'
         if (response.ok) {
           const data = await safeJsonResponse<any>(response, 'de version');
           remoteVersion = data.version || APP_VERSION;
-          // Compare versions or check if server version is higher/different
-          const localStoredVer = localStorage.getItem('voxart_client_version');
-          if (localStoredVer && localStoredVer !== remoteVersion) {
+          remoteBuildId = data.buildId ? String(data.buildId) : null;
+          latestServerMetaRef.current = { version: remoteVersion, buildId: remoteBuildId };
+
+          const localStoredVer = localStorage.getItem(VERSION_STORAGE_KEY);
+          const localStoredBuildId = localStorage.getItem(BUILD_ID_STORAGE_KEY);
+
+          if (!localStoredVer) {
+            localStorage.setItem(VERSION_STORAGE_KEY, remoteVersion);
+          } else if (localStoredVer !== remoteVersion) {
             detectedNewVersion = true;
+          }
+
+          if (remoteBuildId) {
+            if (!localStoredBuildId) {
+              localStorage.setItem(BUILD_ID_STORAGE_KEY, remoteBuildId);
+            } else if (localStoredBuildId !== remoteBuildId) {
+              detectedNewVersion = true;
+            }
           }
         }
       } catch (err) {
-        console.warn("Could not query /api/version:", err);
+        if (manual) {
+          console.warn("Could not query /api/version:", err);
+        }
       }
 
       // 2. Query Service Worker registration for waiting updates
@@ -77,16 +92,17 @@ export function useAppUpdate(showToast?: (msg: string, type?: 'info' | 'success'
         hasUpdate: detectedNewVersion,
         lastChecked: new Date(),
         serverVersion: remoteVersion,
+        serverBuildId: remoteBuildId,
         message: detectedNewVersion
-          ? "🎉 Nouvelle mise à jour disponible !"
-          : "✅ Votre application est déjà à jour avec la dernière version.",
+          ? "Une nouvelle version de VoxArt est prête à être installée."
+          : (manual ? "Votre application est déjà à jour." : null),
       });
 
       if (manual && showToast) {
         if (detectedNewVersion) {
-          showToast("🎉 Nouvelle version détectée ! Cliquez sur 'Installer la mise à jour'.", "success");
+          showToast("Nouvelle mise à jour prête ! Touchez « Installer la mise à jour ».", "success");
         } else {
-          showToast(`✅ Votre application est à jour (v${APP_VERSION}).`, "info");
+          showToast(`Votre application est à jour (v${remoteVersion}).`, "info");
         }
       }
     } catch (err: any) {
@@ -94,7 +110,9 @@ export function useAppUpdate(showToast?: (msg: string, type?: 'info' | 'success'
       setStatus(prev => ({
         ...prev,
         isChecking: false,
-        message: "Impossible de vérifier les mises à jour (vérifiez votre connexion).",
+        message: manual
+          ? "Impossible de vérifier les mises à jour (vérifiez votre connexion)."
+          : prev.message,
       }));
       if (manual && showToast) {
         showToast("Impossible de vérifier les mises à jour en ligne.", "error");
@@ -102,10 +120,39 @@ export function useAppUpdate(showToast?: (msg: string, type?: 'info' | 'success'
     }
   };
 
+  // Silent check on startup and when returning to the app on mobile
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let cancelled = false;
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.getRegistration().then((reg) => {
+        if (!cancelled && reg?.waiting) {
+          setStatus(prev => ({
+            ...prev,
+            hasUpdate: true,
+            message: "Une nouvelle version de VoxArt est prête à être activée.",
+          }));
+        }
+      }).catch(() => {});
+    }
+
+    const timer = window.setTimeout(() => {
+      if (!cancelled) {
+        void checkForUpdate(false);
+      }
+    }, 1500);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, []);
+
   const applyUpdate = async () => {
     try {
       if (showToast) {
-        showToast("🔄 Application des mises à jour en cours...", "info");
+        showToast("Mise à jour et rafraîchissement en cours...", "info");
       }
 
       // 1. Purge all cached assets in caches API
@@ -122,13 +169,18 @@ export function useAppUpdate(showToast?: (msg: string, type?: 'info' | 'success'
         }
       }
 
-      // 3. Store new version tag
-      localStorage.setItem('voxart_client_version', status.serverVersion || APP_VERSION);
+      // 3. Store latest known server version and buildId
+      const targetVersion = status.serverVersion || latestServerMetaRef.current.version || APP_VERSION;
+      const targetBuildId = status.serverBuildId || latestServerMetaRef.current.buildId;
+      localStorage.setItem(VERSION_STORAGE_KEY, targetVersion);
+      if (targetBuildId) {
+        localStorage.setItem(BUILD_ID_STORAGE_KEY, targetBuildId);
+      }
 
       // 4. Force reload without cache
       setTimeout(() => {
         window.location.reload();
-      }, 500);
+      }, 400);
     } catch (e) {
       console.error("Failed to apply update:", e);
       window.location.reload();
@@ -143,44 +195,33 @@ export function useAppUpdate(showToast?: (msg: string, type?: 'info' | 'success'
 }
 
 /**
- * Compact Button for the Top Navigation Bar
+ * Compact Header Badge: visible ONLY when a real update is ready to install.
  */
 export const TopBarUpdateButton: React.FC<{
   onCheck: () => void;
   isChecking: boolean;
   hasUpdate: boolean;
   onApplyUpdate: () => void;
-}> = ({ onCheck, isChecking, hasUpdate, onApplyUpdate }) => {
-  if (hasUpdate) {
-    return (
-      <button
-        type="button"
-        onClick={onApplyUpdate}
-        className="px-2.5 py-1 rounded-lg text-xs font-bold border transition-all flex items-center gap-1.5 bg-gradient-to-r from-emerald-500 to-teal-500 text-white border-emerald-400 shadow-md animate-pulse cursor-pointer"
-        title="Nouvelle version disponible ! Cliquez pour recharger."
-      >
-        <ArrowDownCircle className="w-3.5 h-3.5" />
-        <span className="hidden xs:inline">Mettre à jour</span>
-      </button>
-    );
+}> = ({ hasUpdate, onApplyUpdate }) => {
+  if (!hasUpdate) {
+    return null;
   }
 
   return (
     <button
       type="button"
-      onClick={onCheck}
-      disabled={isChecking}
-      className="px-2 py-1 rounded-lg text-xs font-medium border border-[#45475a] bg-[#1e1e2e]/90 hover:bg-[#313244] text-[#a6adc8] hover:text-[#cdd6f4] transition-all flex items-center gap-1 cursor-pointer disabled:opacity-50"
-      title="Rechercher une mise à jour de l'application"
+      onClick={onApplyUpdate}
+      className="min-h-[38px] px-2.5 py-1 rounded-lg text-xs font-bold border transition-all flex items-center gap-1.5 bg-gradient-to-r from-emerald-500 to-teal-500 text-white border-emerald-400 shadow-md animate-pulse cursor-pointer"
+      title="Nouvelle version disponible ! Cliquez pour installer et recharger."
     >
-      <RefreshCw className={`w-3 h-3 ${isChecking ? 'animate-spin text-[#89b4fa]' : ''}`} />
-      <span className="hidden sm:inline">{isChecking ? 'Recherche...' : 'MAJ'}</span>
+      <ArrowDownCircle className="w-3.5 h-3.5" />
+      <span>Mettre à jour</span>
     </button>
   );
 };
 
 /**
- * Full Settings Card Section for Update Management
+ * Single Unified Settings Card for App Version & Update Management
  */
 export const UpdateSettingsSection: React.FC<{
   isChecking: boolean;
@@ -191,25 +232,27 @@ export const UpdateSettingsSection: React.FC<{
   onCheck: () => void;
   onApply: () => void;
 }> = ({ isChecking, hasUpdate, lastChecked, serverVersion, message, onCheck, onApply }) => {
+  const displayVersion = serverVersion || APP_VERSION;
+
   return (
     <div className="p-4 bg-[#1e1e2e] rounded-xl border border-[#313244] space-y-3">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <div className="p-1.5 rounded-lg bg-[#89b4fa]/10 text-[#89b4fa]">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5">
+          <div className="p-1.5 rounded-lg bg-[#89b4fa]/10 text-[#89b4fa] shrink-0">
             <Smartphone className="w-4 h-4" />
           </div>
           <div>
-            <h3 className="text-xs font-bold text-[#cdd6f4]">Mises à jour & Version de l'application</h3>
-            <p className="text-[11px] text-[#a6adc8]">Gestion de la version PWA et rafraîchissement du cache</p>
+            <h3 className="text-xs font-bold text-[#cdd6f4]">Version & Mise à jour</h3>
+            <p className="text-[11px] text-[#a6adc8]">Synchronisation de l'application et du cache hors ligne</p>
           </div>
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 shrink-0">
           <span className="text-[10px] bg-[#313244] text-[#89b4fa] font-mono px-2 py-0.5 rounded-full border border-[#45475a]">
-            v{APP_VERSION}
+            v{displayVersion}
           </span>
           {hasUpdate && (
             <span className="text-[10px] bg-emerald-500/20 text-emerald-400 font-semibold px-2 py-0.5 rounded-full border border-emerald-500/40 animate-pulse">
-              Nouvelle MAJ dispo !
+              Disponible
             </span>
           )}
         </div>
@@ -217,27 +260,25 @@ export const UpdateSettingsSection: React.FC<{
 
       {message && (
         <div className={`p-2.5 rounded-lg text-xs flex items-center gap-2 ${
-          hasUpdate 
-            ? 'bg-emerald-500/10 border border-emerald-500/30 text-emerald-300' 
+          hasUpdate
+            ? 'bg-emerald-500/10 border border-emerald-500/30 text-emerald-300'
             : 'bg-[#181825] border border-[#313244] text-[#a6adc8]'
         }`}>
-          {hasUpdate ? <Sparkles className="w-4 h-4 text-emerald-400 shrink-0" /> : <CheckCircle2 className="w-4 h-4 text-[#89b4fa] shrink-0" />}
+          {hasUpdate ? (
+            <Sparkles className="w-4 h-4 text-emerald-400 shrink-0" />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 text-[#89b4fa] shrink-0" />
+          )}
           <span>{message}</span>
         </div>
       )}
 
-      {lastChecked && (
-        <div className="text-[10px] text-[#6c7086]">
-          Dernière vérification : {lastChecked.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
-        </div>
-      )}
-
-      <div className="flex flex-wrap gap-2 pt-1">
+      <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-0.5">
         {hasUpdate ? (
           <button
             type="button"
             onClick={onApply}
-            className="flex-1 py-2 px-3 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-600 hover:to-teal-600 text-white font-bold text-xs shadow-md flex items-center justify-center gap-1.5 cursor-pointer transition-all"
+            className="flex-1 min-h-[40px] py-2 px-3 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-600 hover:to-teal-600 text-white font-bold text-xs shadow-md flex items-center justify-center gap-1.5 cursor-pointer transition-all"
           >
             <ArrowDownCircle className="w-4 h-4" />
             <span>Installer la mise à jour (Redémarrer)</span>
@@ -247,21 +288,28 @@ export const UpdateSettingsSection: React.FC<{
             type="button"
             onClick={onCheck}
             disabled={isChecking}
-            className="flex-1 py-2 px-3 rounded-xl bg-[#89b4fa] hover:bg-[#b4befe] text-[#11111b] font-bold text-xs shadow transition-all flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+            className="flex-1 min-h-[40px] py-2 px-3 rounded-xl bg-[#89b4fa] hover:bg-[#b4befe] text-[#11111b] font-bold text-xs shadow transition-all flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isChecking ? 'animate-spin' : ''}`} />
-            <span>{isChecking ? 'Vérification en cours...' : '🔍 Rechercher une mise à jour'}</span>
+            <span>{isChecking ? 'Vérification en cours...' : 'Vérifier les mises à jour'}</span>
           </button>
         )}
+      </div>
 
+      <div className="flex items-center justify-between gap-2 text-[10px] text-[#6c7086] pt-0.5">
+        <span>
+          {lastChecked
+            ? `Dernière vérification : ${lastChecked.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+            : 'Vérification automatique active au démarrage'}
+        </span>
         <button
           type="button"
           onClick={onApply}
-          className="py-2 px-3 rounded-xl bg-[#313244] hover:bg-[#45475a] text-[#cdd6f4] font-medium text-xs border border-[#45475a] transition-all flex items-center gap-1.5 cursor-pointer"
-          title="Vide tous les fichiers en cache local et force le rechargement immédiat de la toute dernière version déployée"
+          className="inline-flex items-center gap-1 text-[#a6adc8] hover:text-[#f38ba8] underline underline-offset-2 transition-colors cursor-pointer"
+          title="Réinitialise le cache local en cas de problème d'affichage"
         >
-          <Trash2 className="w-3.5 h-3.5 text-[#f38ba8]" />
-          <span>Vider le cache & Recharger</span>
+          <RotateCcw className="w-3 h-3" />
+          <span>Réparer le cache</span>
         </button>
       </div>
     </div>

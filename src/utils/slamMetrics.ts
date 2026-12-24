@@ -4,6 +4,10 @@
  */
 
 import { stripProsodyMarkersForSubtitles } from './textCleaner';
+import {
+  alignChunksToVoiceProfile,
+  type VoiceSpeechProfile,
+} from './voiceSubtitleAligner';
 
 export interface SlamCadencePreset {
   id: 'meditatif' | 'moyen' | 'soutenu' | 'rapide';
@@ -364,7 +368,8 @@ export function buildSlamSubtitles(
   rawPoemText: string,
   totalDurationSeconds: number,
   maxCharsPerCue: number = 44,
-  offsetSec: number = 0
+  offsetSec: number = 0,
+  voiceProfile: VoiceSpeechProfile | null = null
 ): SlamSubtitleSegment[] {
   const rawLines = (rawPoemText || '')
     .replace(/\r\n/g, '\n')
@@ -397,6 +402,31 @@ export function buildSlamSubtitles(
 
   if (cueEntries.length === 0) return [];
 
+  const safeOffset = Number.isFinite(offsetSec) ? offsetSec : 0;
+
+  if (voiceProfile && voiceProfile.cdf.length > 1) {
+    const aligned = alignChunksToVoiceProfile(
+      cueEntries.map((entry) => {
+        const spokenChars = entry.text.replace(/\s+/g, '').length;
+        const wordCount = entry.text.split(/\s+/).filter(Boolean).length;
+        const punctBonus = (entry.text.match(/[,.;:!?—]/g) || []).length * 2.5;
+        return {
+          speechWeight: Math.max(4, spokenChars + wordCount * 1.15),
+          pauseWeight: Math.max(0.25, entry.extraPauseWeight * 0.45 + punctBonus),
+        };
+      }),
+      voiceProfile,
+      safeOffset
+    );
+    if (aligned.length === cueEntries.length) {
+      return cueEntries.map((entry, idx) => ({
+        start: aligned[idx].start,
+        end: aligned[idx].end,
+        text: entry.text,
+      }));
+    }
+  }
+
   const safeTotal = Math.max(2, totalDurationSeconds || cueEntries.length * 2.2);
   const weights = cueEntries.map((entry) => {
     const spokenChars = entry.text.replace(/\s+/g, '').length;
@@ -406,7 +436,6 @@ export function buildSlamSubtitles(
   });
   const totalWeight = weights.reduce((acc, w) => acc + w, 0) || 1;
 
-  const safeOffset = Number.isFinite(offsetSec) ? offsetSec : 0;
   let cursor = 0;
   return cueEntries.map((entry, idx) => {
     const slice = (weights[idx] / totalWeight) * safeTotal;

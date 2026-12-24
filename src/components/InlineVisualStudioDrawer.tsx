@@ -220,15 +220,15 @@ export const InlineVisualStudioDrawer: React.FC<InlineVisualStudioDrawerProps> =
           aria-expanded={isOpen}
           className="w-full min-h-[44px] px-3 py-2 bg-[#181825] hover:bg-[#242538] text-xs font-bold text-[#cdd6f4] flex items-center justify-between gap-2 cursor-pointer transition-colors"
         >
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
             <span className="w-7 h-7 rounded-lg bg-[#f59e0b]/15 text-[#f59e0b] flex items-center justify-center shrink-0">
               <Wand2 className="w-3.5 h-3.5" />
             </span>
-            <div className="flex flex-col items-start min-w-0 text-left">
-              <span className="text-xs font-extrabold text-white truncate">
+            <div className="flex flex-col items-start min-w-0 flex-1 overflow-hidden text-left">
+              <span className="block w-full text-xs font-extrabold text-white truncate">
                 Tiroir Pro : Transitions ({TRANSITION_OPTIONS.length - 1}), Animations ({ANIMATION_OPTIONS.length - 1}) &amp; Effets ({EFFECT_OPTIONS.length - 1})
               </span>
-              <span className="text-[10px] font-medium text-[#a6adc8] truncate">
+              <span className="block w-full text-[10px] font-medium text-[#a6adc8] truncate">
                 {getTransitionLabel(activeTransitionForPair, true)} ·{' '}
                 {getAnimationLabel(animationStyle, true)} ·{' '}
                 {getEffectLabel(effectStyle, true)} ({safeIntensity}%)

@@ -69,6 +69,10 @@ import {
   formatMinutesSeconds,
 } from '../utils/slamMetrics';
 import {
+  analyzeVoiceSpeechEnvelope,
+  type VoiceSpeechProfile,
+} from '../utils/voiceSubtitleAligner';
+import {
   DEFAULT_SOUNDSCAPES,
   TRADITIONAL_RHYTHM_PRESETS,
   playContinuousSoundscape,
@@ -82,6 +86,7 @@ import {
   exportAudioBlobAsMp3,
   exportAudioBlobAsWav,
   exportAudioDataAsWav,
+  materializeFileSafely,
   presentReadyDownload,
   readSourceUrlToArrayBuffer,
   saveImageToPhoneGallery,
@@ -148,6 +153,7 @@ import {
 import { InlineVisualStudioDrawer } from './InlineVisualStudioDrawer';
 import { SlideDurationEditorBar } from './SlideDurationEditorBar';
 import { VoiceoverWaveformTimeline } from './VoiceoverWaveformTimeline';
+import { AudioTransductionPanel } from './AudioTransductionPanel';
 
 interface SlamPoetryStudioProps {
   apiKey: string;
@@ -680,8 +686,9 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   const [compiledVideoBlob, setCompiledVideoBlob] = useState<Blob | null>(null);
   const [compiledVideoUrl, setCompiledVideoUrl] = useState<string | null>(null);
 
-  // Subtitles State
+  // Subtitles & Acoustic Voice Profile State
   const [segments, setSegments] = useState<Segment[]>([]);
+  const [voiceSpeechProfile, setVoiceSpeechProfile] = useState<VoiceSpeechProfile | null>(null);
 
   // Playback State
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
@@ -1008,8 +1015,18 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     };
   }, [voiceAudioUrl, bgMusicUrl, bgVideoUrl, mixedAudioUrl, compiledVideoUrl]);
 
+  // Track whether user actually modified anything in Slam during this mount
+  const didMountSlamAutosaveRef = useRef(false);
+  const hasDirtySlamEditsRef = useRef(false);
+
   // Continuous auto-save of Slam Poetry draft & project draft so work is never lost on crash or reload
   useEffect(() => {
+    if (!didMountSlamAutosaveRef.current) {
+      didMountSlamAutosaveRef.current = true;
+      return;
+    }
+    hasDirtySlamEditsRef.current = true;
+
     const timer = window.setTimeout(() => {
       const activeUrl = bgVideoUrl || imageUrl;
       const activeType = bgVideoUrl ? ('video' as const) : imageUrl ? ('image' as const) : null;
@@ -1152,6 +1169,7 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
 
   useEffect(() => {
     const flushSlamNow = () => {
+      if (!hasDirtySlamEditsRef.current) return;
       const payload = latestSlamPayloadRef.current;
       if (!payload) return;
       saveSlamDraftSnapshot(payload);
@@ -1254,12 +1272,35 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     };
   }, [resolvedBgMusicUrl]);
 
-  // Auto-generate smartphone-friendly SRT segments stripped of raw prosody tags, synchronized with pauses & offset
+  // Analyse acoustique de la voix (détection réelle début/fin de parole & pauses) pour synchroniser les sous-titres
+  useEffect(() => {
+    if (!voiceBlob || voiceBlob.size === 0) {
+      setVoiceSpeechProfile(null);
+      return;
+    }
+    let cancelled = false;
+    void analyzeVoiceSpeechEnvelope(voiceBlob).then((profile) => {
+      if (!cancelled) {
+        setVoiceSpeechProfile(profile);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [voiceBlob]);
+
+  // Auto-generate smartphone-friendly SRT segments stripped of raw prosody tags, synchronized with real voice & pauses
   useEffect(() => {
     const maxChars = videoFormat === '9:16' ? 38 : videoFormat === '1:1' ? 46 : 58;
-    const generated = buildSlamSubtitles(poemText, effectiveDuration, maxChars, syncOffsetSec);
+    const generated = buildSlamSubtitles(
+      poemText,
+      effectiveDuration,
+      maxChars,
+      syncOffsetSec,
+      voiceSpeechProfile
+    );
     setSegments(generated);
-  }, [poemText, effectiveDuration, videoFormat, syncOffsetSec]);
+  }, [poemText, effectiveDuration, videoFormat, syncOffsetSec, voiceSpeechProfile]);
 
   // Invalidate previous mix when voice or backing track changes
   const clearPreviousMix = () => {
@@ -1369,13 +1410,14 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   };
 
   const handleUploadVoiceFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const rawFile = e.target.files?.[0];
     e.target.value = '';
-    if (!file) return;
-    if (!file.type.startsWith('audio/') && !/\.(mp3|wav|m4a|ogg|aac|webm)$/i.test(file.name)) {
+    if (!rawFile) return;
+    if (!rawFile.type.startsWith('audio/') && !/\.(mp3|wav|m4a|ogg|aac|webm)$/i.test(rawFile.name)) {
       addToast('Veuillez sélectionner un fichier audio valide (.mp3, .wav, .m4a, .ogg).', 'error');
       return;
     }
+    const file = await materializeFileSafely(rawFile);
     const cleanName = file.name.replace(/\.[^/.]+$/, '');
     await applyVoiceBlob(file, `Import : ${cleanName}`);
     addToast(`Voix off « ${cleanName} » importée et synchronisée !`, 'success');
@@ -1568,14 +1610,15 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   };
 
   // Import local background music file (MP3, WAV, M4A, OGG...)
-  const handleUploadBgMusicFile = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (!file.type.startsWith('audio/')) {
+  const handleUploadBgMusicFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const rawFile = e.target.files?.[0];
+    e.target.value = '';
+    if (!rawFile) return;
+    if (!rawFile.type.startsWith('audio/') && !/\.(mp3|wav|m4a|ogg|aac|webm)$/i.test(rawFile.name)) {
       addToast('Veuillez sélectionner un fichier audio valide (.mp3, .wav, .m4a, .ogg).', 'error');
-      e.target.value = '';
       return;
     }
+    const file = await materializeFileSafely(rawFile);
     const nextUrl = URL.createObjectURL(file);
     const cleanName = file.name.replace(/\.[^/.]+$/, '');
     if (bgMusicUrl?.startsWith('blob:')) URL.revokeObjectURL(bgMusicUrl);
@@ -1584,7 +1627,6 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     setIsPreviewingBgOnly(false);
     clearPreviousMix();
     addToast(`Musique "${cleanName}" importée comme fond !`, 'success');
-    e.target.value = '';
   };
 
   // Load backing music from Library
@@ -1916,7 +1958,7 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     const newItems: VisualMediaItem[] = [];
 
     for (let i = 0; i < validImages.length; i++) {
-      const file = validImages[i];
+      const file = await materializeFileSafely(validImages[i]);
       try {
         const cleanName = file.name.replace(/\.[^/.]+$/, '');
         const idbUri = await saveMediaBlob(`slam_img_${Date.now()}_${i}`, file);
@@ -1976,7 +2018,8 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     const newItems: VisualMediaItem[] = [];
 
     for (let i = 0; i < validVideos.length; i++) {
-      const file = validVideos[i];
+      const file = await materializeFileSafely(validVideos[i]);
+      validVideos[i] = file;
       const cleanName = file.name.replace(/\.[^/.]+$/, '');
       const idbUri = await saveMediaBlob(`slam_vid_${Date.now()}_${i}`, file);
       const item: VisualMediaItem = {
@@ -2026,11 +2069,12 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     let firstVideoFile: File | null = null;
 
     for (let i = 0; i < files.length; i++) {
-      const file = files[i];
-      const isImg = file.type.startsWith('image/');
-      const isVid = file.type.startsWith('video/') || /\.(mp4|webm|mov|mkv)$/i.test(file.name);
+      const rawFile = files[i];
+      const isImg = rawFile.type.startsWith('image/');
+      const isVid = rawFile.type.startsWith('video/') || /\.(mp4|webm|mov|mkv)$/i.test(rawFile.name);
       if (!isImg && !isVid) continue;
 
+      const file = await materializeFileSafely(rawFile);
       const cleanName = file.name.replace(/\.[^/.]+$/, '');
       if (isImg) {
         imageCount++;
@@ -2365,8 +2409,8 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
         // Fallback to effectiveDuration probed server-side by ffprobe
       }
 
-      const width = videoFormat === '9:16' ? 720 : videoFormat === '1:1' ? 1080 : 1280;
-      const height = videoFormat === '9:16' ? 1280 : videoFormat === '1:1' ? 1080 : 720;
+      const width = videoFormat === '9:16' ? 1080 : videoFormat === '1:1' ? 1080 : 1920;
+      const height = videoFormat === '9:16' ? 1920 : videoFormat === '1:1' ? 1080 : 1080;
       const isVertical = videoFormat === '9:16';
 
       const canvas = document.createElement('canvas');
@@ -2374,6 +2418,8 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       canvas.height = height;
       const ctx = canvas.getContext('2d');
       if (!ctx) throw new Error('Canvas 2D indisponible.');
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
 
       let activeBgVideoBlob = bgVideoBlob;
       if (!activeBgVideoBlob && bgVideoUrl && isIdbMediaUri(bgVideoUrl)) {
@@ -2426,10 +2472,10 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillStyle = '#f59e0b';
-      ctx.font = `bold ${isVertical ? 26 : 28}px sans-serif`;
+      ctx.font = `bold ${isVertical ? 38 : 40}px sans-serif`;
       ctx.shadowColor = 'rgba(0,0,0,0.8)';
-      ctx.shadowBlur = 8;
-      ctx.fillText(poemTitle.toUpperCase(), width / 2, isVertical ? 96 : 68, width - 80);
+      ctx.shadowBlur = 10;
+      ctx.fillText(poemTitle.toUpperCase(), width / 2, isVertical ? 136 : 96, width - 120);
       ctx.shadowBlur = 0;
 
       const kemanSealImg = showKemanSeal ? await loadKemanSealImage() : null;
@@ -2439,14 +2485,14 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
 
       const fontPx =
         subtitleSize === 'sm'
-          ? isVertical ? 30 : 32
+          ? isVertical ? 44 : 46
           : subtitleSize === 'lg'
-          ? isVertical ? 42 : 46
-          : isVertical ? 36 : 40;
+          ? isVertical ? 62 : 66
+          : isVertical ? 52 : 56;
 
       // Pre-wrap subtitle cues to fit exact canvas bounds
       ctx.font = `bold ${fontPx}px sans-serif`;
-      const maxTextWidth = width - (isVertical ? 110 : 190);
+      const maxTextWidth = width - (isVertical ? 140 : 240);
       const wrappedSegments = segments.map((seg) => ({
         start: seg.start,
         end: seg.end,
@@ -4376,6 +4422,34 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
             onChangeEffect={updateEffectStyle}
             onChangeEffectIntensity={updateEffectIntensity}
             previewThumbUrl={resolvedSlideItems[0]?.src || resolvedImageUrl || null}
+          />
+
+          <AudioTransductionPanel
+            audioSource={voiceBlob || resolvedVoiceUrl || resolvedBgMusicUrl || null}
+            slidesCount={rawImageItems.length}
+            addToast={addToast}
+            onApplyTransduction={(payload) => {
+              setTransitionStyle(payload.transitionStyle);
+              setAnimationStyle(payload.animationStyle);
+              setEffectStyle(payload.effectStyle);
+              setEffectIntensity(payload.effectIntensity);
+              setSlideDurationSec(payload.slideDurationSec);
+              if (payload.perSlideStartTimes) {
+                setPerSlideStartTimes(payload.perSlideStartTimes);
+              }
+              saveSubtitleAndVisualSettings({
+                transitionStyle: payload.transitionStyle,
+                animationStyle: payload.animationStyle,
+                effectStyle: payload.effectStyle,
+                effectIntensity: payload.effectIntensity,
+                slideDurationSec: payload.slideDurationSec,
+                ...(payload.perSlideStartTimes ? { perSlideStartTimes: payload.perSlideStartTimes } : {}),
+              });
+              addToast(
+                `Transduction "${payload.analysis.plasticDecision.rule.label}" appliquée (~${payload.analysis.estimatedBpm} BPM) !`,
+                'success'
+              );
+            }}
           />
 
           {/* Export Audio, SRT & Video Bar */}

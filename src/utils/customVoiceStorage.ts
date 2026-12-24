@@ -1,4 +1,4 @@
-import { db, ensureAuth, isCloudOnline } from '../firebase';
+import { auth, db, ensureAuth, isAdminUser, isCloudOnline } from '../firebase';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { BaseGeminiVoiceId, CustomVoiceProfile, VoicePace } from '../types/voiceProfile';
 
@@ -160,9 +160,8 @@ export async function syncCustomVoicesFromCloud(): Promise<CustomVoiceProfile[] 
 }
 
 export async function syncCustomVoicesToCloud(profiles: CustomVoiceProfile[]): Promise<void> {
-  if (!isCloudOnline()) return;
+  if (!isCloudOnline() || !isAdminUser(auth.currentUser)) return;
   try {
-    await ensureAuth();
     const ref = doc(db, 'vox_library', FIRESTORE_DOC_ID);
     await setDoc(ref, {
       profiles,

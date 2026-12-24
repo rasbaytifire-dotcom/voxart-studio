@@ -1011,13 +1011,23 @@ async function findSupportedH264Codec(
   if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
     return null;
   }
-  const candidates = [
-    'avc1.42001f',
-    'avc1.42E01E',
-    'avc1.4d001f',
-    'avc1.4d0028',
-    'avc1.640028',
-  ];
+  const isFullHd = width * height > 1280 * 720;
+  const candidates = isFullHd
+    ? [
+        'avc1.64002a',
+        'avc1.640028',
+        'avc1.4d002a',
+        'avc1.4d0028',
+        'avc1.42E028',
+        'avc1.420028',
+      ]
+    : [
+        'avc1.640028',
+        'avc1.4d0028',
+        'avc1.4d001f',
+        'avc1.42001f',
+        'avc1.42E01E',
+      ];
   for (const codec of candidates) {
     try {
       const support = await VideoEncoder.isConfigSupported({
@@ -1088,7 +1098,9 @@ async function compileWithWebCodecsMp4(
   } = options;
 
   const actualDuration = Math.max(1.5, audioBuffer.duration || options.durationSec || 2);
-  const fps = actualDuration > 120 ? 18 : 24;
+  const fps = actualDuration > 120 ? 24 : 30;
+  const targetBitrate =
+    width * height >= 1920 * 1080 ? 5_500_000 : width >= 1080 ? 4_200_000 : 2_800_000;
   const channels = Math.min(2, Math.max(1, audioBuffer.numberOfChannels));
   const sampleRate = audioBuffer.sampleRate;
 
@@ -1128,7 +1140,7 @@ async function compileWithWebCodecsMp4(
     codec: h264Codec,
     width,
     height,
-    bitrate: width >= 1080 ? 2_800_000 : 1_800_000,
+    bitrate: targetBitrate,
     framerate: fps,
   });
 
@@ -1136,7 +1148,7 @@ async function compileWithWebCodecsMp4(
     codec: 'mp4a.40.2',
     numberOfChannels: channels,
     sampleRate,
-    bitrate: 128_000,
+    bitrate: 160_000,
   });
 
   onProgress?.(45);
@@ -1195,6 +1207,8 @@ async function compileWithWebCodecsMp4(
   workCanvas.height = height;
   const ctx = workCanvas.getContext('2d');
   if (!ctx) throw new Error('Canvas 2D indisponible pour encodage MP4.');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
 
   const totalFrames = Math.max(1, Math.ceil(actualDuration * fps));
   const frameDurationUs = Math.round(1_000_000 / fps);
@@ -1350,6 +1364,8 @@ async function compileWithMediaRecorder(
   workCanvas.height = height;
   const ctx = workCanvas.getContext('2d');
   if (!ctx) throw new Error('Canvas 2D indisponible.');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
 
   let bgVideoEl: HTMLVideoElement | null = null;
   let bgVideoObjectUrl: string | null = null;
@@ -1368,6 +1384,7 @@ async function compileWithMediaRecorder(
       bgVideoEl.onerror = done;
       setTimeout(done, 2500);
     });
+    bgVideoEl.currentTime = 0;
     await bgVideoEl.play().catch(() => {});
   }
 
@@ -1387,7 +1404,7 @@ async function compileWithMediaRecorder(
   }
 
   const actualDuration = Math.max(1.5, audioBuffer.duration || options.durationSec || 2);
-  const canvasStream = workCanvas.captureStream(24);
+  const canvasStream = workCanvas.captureStream(30);
   const combinedStream = new MediaStream([
     ...canvasStream.getVideoTracks(),
     ...dest.stream.getAudioTracks(),
@@ -1396,8 +1413,9 @@ async function compileWithMediaRecorder(
   const chunks: BlobPart[] = [];
   const recorder = new MediaRecorder(combinedStream, {
     mimeType: picked.mimeType,
-    videoBitsPerSecond: width >= 1080 ? 2_500_000 : 1_600_000,
-    audioBitsPerSecond: 128_000,
+    videoBitsPerSecond:
+      width * height >= 1920 * 1080 ? 5_500_000 : width >= 1080 ? 4_500_000 : 2_800_000,
+    audioBitsPerSecond: 160_000,
   });
 
   const cleanType = picked.ext === 'mp4' ? 'video/mp4' : 'video/webm';
@@ -1520,14 +1538,31 @@ async function compileWithMediaRecorder(
       }
     };
 
+    if (bgVideoEl) {
+      try {
+        bgVideoEl.currentTime = 0;
+      } catch {}
+    }
     drawFrame(0);
     recorder.start(250);
     const startWallMs = performance.now();
+    const audioOriginCtxTime = audioCtx.currentTime;
     source.start(0);
 
     drawTimer = window.setInterval(() => {
       if (finished) return;
-      const elapsedSec = (performance.now() - startWallMs) / 1000;
+      const ctxElapsed = audioCtx.currentTime - audioOriginCtxTime;
+      const wallElapsed = (performance.now() - startWallMs) / 1000;
+      // Lock subtitle & visual clock strictly to AudioContext hardware audio clock
+      const elapsedSec = ctxElapsed > 0.01 ? ctxElapsed : wallElapsed;
+      if (bgVideoEl && !bgVideoEl.seeking && bgVideoEl.duration > 0.5) {
+        const expectedVidTime = elapsedSec % bgVideoEl.duration;
+        if (Math.abs(expectedVidTime - bgVideoEl.currentTime) > 0.28) {
+          try {
+            bgVideoEl.currentTime = expectedVidTime;
+          } catch {}
+        }
+      }
       drawFrame(Math.min(actualDuration, elapsedSec));
       const ratio = Math.min(1, elapsedSec / actualDuration);
       const pct = 45 + Math.round(ratio * 51);
@@ -1552,7 +1587,7 @@ async function compileWithMediaRecorder(
           }, 1200);
         }
       }
-    }, 41);
+    }, 33);
 
     hardTimeout = window.setTimeout(() => {
       if (!finished) {
@@ -1584,13 +1619,10 @@ export async function compileSlamVideoInBrowser(
 
   // Fast offline H.264+AAC MP4 via WebCodecs when no background video stream needs live playback
   if (!options.bgVideoBlob) {
-    const fps = (audioBuffer.duration || options.durationSec) > 120 ? 18 : 24;
-    const h264Codec = await findSupportedH264Codec(
-      width,
-      height,
-      fps,
-      width >= 1080 ? 2_800_000 : 1_800_000
-    );
+    const fps = (audioBuffer.duration || options.durationSec) > 120 ? 24 : 30;
+    const targetBitrate =
+      width * height >= 1920 * 1080 ? 5_500_000 : width >= 1080 ? 4_200_000 : 2_800_000;
+    const h264Codec = await findSupportedH264Codec(width, height, fps, targetBitrate);
     const channels = Math.min(2, Math.max(1, audioBuffer.numberOfChannels));
     const aacOk = h264Codec ? await isAacEncoderSupported(channels, 44100) : false;
 

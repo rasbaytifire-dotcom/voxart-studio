@@ -202,10 +202,23 @@ async function startServer() {
   // App version and live update verification endpoint
   const APP_VERSION = "3.0.0";
   const APP_RELEASE_TIME = Date.now();
+  let resolvedBuildId = String(APP_RELEASE_TIME);
+  try {
+    const fsModule = await import("fs");
+    const distHtmlPath = path.join(__dirname, "dist", "index.html");
+    if (fsModule.default.existsSync(distHtmlPath)) {
+      const stat = fsModule.default.statSync(distHtmlPath);
+      resolvedBuildId = String(Math.floor(stat.mtimeMs));
+    }
+  } catch {
+    // Fallback to server boot time
+  }
+
   app.get("/api/version", (_req, res) => {
     res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
     res.json({
       version: APP_VERSION,
+      buildId: resolvedBuildId,
       releaseTime: APP_RELEASE_TIME,
       name: "VoxArt Studio",
       timestamp: Date.now()
@@ -672,10 +685,255 @@ N'invente aucun détail absent de l'image.`;
     }
   });
 
-  // AI Agent Chat Endpoint powered by Gemini with multi-model fallback chain, literary expert mode & media support
+  // Analyze a knowledge submission (Phase 1 Airlock pre-analysis: metadata extraction + conflict detection)
+  app.post("/api/analyze-submission", async (req, res) => {
+    const { title, content, category, instrument, etape_protocole, existingSummaries } = req.body || {};
+    const safeTitle = typeof title === "string" ? title.trim().slice(0, 200) : "";
+    const safeContent = typeof content === "string" ? content.trim().slice(0, 8000) : "";
+
+    const fallbackHeuristic = () => {
+      const lower = `${safeTitle} ${safeContent}`.toLowerCase();
+      let detInstrument = typeof instrument === "string" && instrument !== "aucun" ? instrument : "aucun";
+      if (detInstrument === "aucun") {
+        if (lower.includes("kora")) detInstrument = "kora";
+        else if (lower.includes("sabar")) detInstrument = "sabar";
+        else if (lower.includes("tama")) detInstrument = "tama";
+        else if (lower.includes("xalam") || lower.includes("khalam")) detInstrument = "xalam";
+        else if (lower.includes("riti") || lower.includes("nyanyeru")) detInstrument = "riti";
+        else if (lower.includes("balafon")) detInstrument = "balafon";
+        else if (lower.includes("flûte") || lower.includes("flute") || lower.includes("tambin")) detInstrument = "flute";
+        else if (lower.includes("griot") || lower.includes("taasu")) detInstrument = "voix_griot";
+      }
+      let detEtape = typeof etape_protocole === "string" && etape_protocole !== "transversal" ? etape_protocole : "transversal";
+      if (detEtape === "transversal") {
+        if (/étape\s*1|observation|patrimoine|organolog|posture/.test(lower)) detEtape = "1_observation";
+        else if (/étape\s*2|esquisse|déconstruction|abstrait/.test(lower)) detEtape = "2_esquisse";
+        else if (/étape\s*3|synesthésie|polyrythmie|palette/.test(lower)) detEtape = "3_synesthesie";
+        else if (/étape\s*4|transposition|montage|sous-titre|9:16|16:9/.test(lower)) detEtape = "4_transposition";
+      }
+      const detCategory = typeof category === "string" && category ? category : "organologie";
+      return {
+        instrument: detInstrument,
+        etape_protocole: detEtape,
+        category: detCategory,
+        summary: `Fiche orientée « ${detInstrument} » (${detEtape}) prête pour vérification humaine.`,
+        conflictWarning: "",
+        improvementSuggestions: [
+          "Vérifier la précision terminologique (wolof/pulaar/mandingue) et les matériaux exacts.",
+          "Préciser le lien avec le protocole RidiaLArt en 4 étapes si applicable."
+        ],
+      };
+    };
+
+    if (!safeTitle || !safeContent) {
+      return res.status(400).json({ error: "Titre et contenu requis pour l'analyse préliminaire." });
+    }
+
+    const effectiveKey = extractEffectiveApiKey(req);
+    if (!effectiveKey) {
+      return res.json(fallbackHeuristic());
+    }
+
+    try {
+      const effectiveAi = getEffectiveAi(effectiveKey);
+      const validInstruments = ["kora", "sabar", "xalam", "riti", "tama", "balafon", "flute", "voix_griot", "multi", "aucun"];
+      const validEtapes = ["1_observation", "2_esquisse", "3_synesthesie", "4_transposition", "transversal"];
+      const validCategories = ["axes", "organologie", "vestimentaire", "bogolan", "attaya", "contes", "prompt_templates"];
+
+      const prompt = `Tu es l'assistant d'audit du Sas de Validation Human-in-the-Loop de Studio RidiaLArt-Vision.
+Analyse cette proposition avant soumission/validation administrateur.
+
+Titre : ${safeTitle}
+Catégorie déclarée : ${category || "non précisée"}
+Instrument déclaré : ${instrument || "non précisé"}
+Étape protocole déclarée : ${etape_protocole || "transversal"}
+Contenu :
+"""
+${safeContent.slice(0, 4000)}
+"""
+${Array.isArray(existingSummaries) && existingSummaries.length > 0 ? `\nExtraits existants similaires dans la base :\n${existingSummaries.slice(0, 5).map((s: any, i: number) => `- [${i + 1}] ${String(s).slice(0, 260)}`).join("\n")}` : ""}
+
+Retourne un JSON strict avec :
+- instrument : une des valeurs exactes (${validInstruments.join(", ")})
+- etape_protocole : une des valeurs exactes (${validEtapes.join(", ")})
+- category : une des valeurs exactes (${validCategories.join(", ")})
+- summary : synthèse claire en français (1-2 phrases max)
+- conflictWarning : éventuel conflit doctrinal, doublon exact ou cliché détecté ("" si aucun)
+- improvementSuggestions : tableau de 2 pistes concrètes pour améliorer la fiche.`;
+
+      const modelsToTry = ["gemini-3.1-flash-lite", "gemini-flash-latest"];
+      for (const m of modelsToTry) {
+        try {
+          const response = await effectiveAi.models.generateContent({
+            model: m,
+            contents: prompt,
+            config: {
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  instrument: { type: Type.STRING },
+                  etape_protocole: { type: Type.STRING },
+                  category: { type: Type.STRING },
+                  summary: { type: Type.STRING },
+                  conflictWarning: { type: Type.STRING },
+                  improvementSuggestions: { type: Type.ARRAY, items: { type: Type.STRING } }
+                },
+                required: ["instrument", "etape_protocole", "category", "summary", "conflictWarning", "improvementSuggestions"]
+              }
+            }
+          });
+          if (response?.text) {
+            const parsed = JSON.parse(response.text);
+            return res.json({
+              instrument: validInstruments.includes(parsed.instrument) ? parsed.instrument : fallbackHeuristic().instrument,
+              etape_protocole: validEtapes.includes(parsed.etape_protocole) ? parsed.etape_protocole : fallbackHeuristic().etape_protocole,
+              category: validCategories.includes(parsed.category) ? parsed.category : fallbackHeuristic().category,
+              summary: typeof parsed.summary === "string" ? parsed.summary.trim().slice(0, 600) : fallbackHeuristic().summary,
+              conflictWarning: typeof parsed.conflictWarning === "string" ? parsed.conflictWarning.trim().slice(0, 450) : "",
+              improvementSuggestions: Array.isArray(parsed.improvementSuggestions) ? parsed.improvementSuggestions.slice(0, 3).map(String) : fallbackHeuristic().improvementSuggestions,
+            });
+          }
+        } catch {
+          // try fallback
+        }
+      }
+      return res.json(fallbackHeuristic());
+    } catch {
+      return res.json(fallbackHeuristic());
+    }
+  });
+
+  // Phase 3: Cultural Judge Evaluator against RidiaLArt Doctrine & 4-Step Protocol
+  app.post("/api/judge-knowledge", async (req, res) => {
+    const { title, content, category, instrument, etape_protocole } = req.body || {};
+    const safeTitle = typeof title === "string" ? title.trim().slice(0, 200) : "";
+    const safeContent = typeof content === "string" ? content.trim().slice(0, 8000) : "";
+
+    if (!safeTitle || !safeContent) {
+      return res.status(400).json({ error: "Titre et contenu requis pour l'évaluation culturelle." });
+    }
+
+    const computeHeuristicJudge = () => {
+      const lower = `${safeTitle} ${safeContent}`.toLowerCase();
+      let score = 68;
+      const strengths: string[] = [];
+      const culturalIssues: string[] = [];
+
+      if (safeContent.length >= 180) { score += 10; strengths.push("Contenu substantiel et exploitable en contexte RAG."); }
+      else { culturalIssues.push("Contenu encore court : ajouter des détails organologiques, historiques ou plastiques."); }
+
+      if (/(kora|sabar|xalam|riti|tama|balafon|flûte|flute|wolof|sérère|pulaar|mandingue|dakar|casamance|sénégal|senegal)/.test(lower)) {
+        score += 12;
+        strengths.push("Ancrage culturel sénégalais / ouest-africain explicite.");
+      } else {
+        culturalIssues.push("Ancrage géographique ou culturel sénégalais/africain peu explicite.");
+      }
+
+      if (/(observation|esquisse|synesthésie|synesthesie|polyrythmie|transposition|protocole|posture|césure)/.test(lower)) {
+        score += 8;
+        strengths.push("Vocabulaire aligné avec le protocole de création en 4 étapes.");
+      }
+
+      if (/(wakanda|panther|safari générique|tribu sauvage|sorcier vaudou)/.test(lower)) {
+        score -= 30;
+        culturalIssues.push("Présence possible de clichés génériques à proscrire selon la charte RidiaLArt.");
+      }
+
+      score = Math.max(0, Math.min(100, score));
+      const verdict = score >= 78 ? "conforme" : score >= 50 ? "a_enrichir" : "hors_doctrine";
+      return {
+        score,
+        verdict,
+        summary: `Score estimé ${score}/100 (${verdict === "conforme" ? "Conforme à la doctrine" : verdict === "a_enrichir" ? "À enrichir" : "Hors doctrine"}).`,
+        strengths,
+        culturalIssues,
+        suggestedFix: culturalIssues.length > 0
+          ? "Préciser l'instrument ou la posture exacte, l'origine géographique au Sénégal et le lien avec l'une des 4 étapes du protocole."
+          : "Prêt pour examen et validation administrateur.",
+      };
+    };
+
+    const effectiveKey = extractEffectiveApiKey(req);
+    if (!effectiveKey) {
+      return res.json(computeHeuristicJudge());
+    }
+
+    try {
+      const effectiveAi = getEffectiveAi(effectiveKey);
+      const judgePrompt = `Tu es le Modèle-Juge Culturel de Studio RidiaLArt-Vision (Ngaparou / Dakar, Sénégal).
+Évalue rigoureusement la conformité doctrinale de cette fiche avant validation administrateur :
+- Critère 1 : Fidélité culturelle au patrimoine sénégalais & africain (zéro cliché hollywoodien, zéro confusion d'instruments).
+- Critère 2 : Alignement avec le protocole RidiaLArt en 4 étapes (1. Observation/Patrimoine -> 2. Esquisse/Déconstruction abstraite -> 3. Synesthésie/Polyrythmie plastique -> 4. Transposition numérique).
+- Critère 3 : Clarté actionnable pour le montage, la voix off ou la direction artistique.
+
+Titre : ${safeTitle}
+Catégorie : ${category || "general"} | Instrument : ${instrument || "aucun"} | Étape : ${etape_protocole || "transversal"}
+Contenu :
+"""
+${safeContent.slice(0, 4500)}
+"""
+
+Retourne un JSON strict :
+- score : entier 0 à 100
+- verdict : "conforme" | "a_enrichir" | "hors_doctrine"
+- summary : verdict court en français (1-2 phrases)
+- strengths : 1 à 3 points forts
+- culturalIssues : liste des imprécisions ou clichés détectés (vide si RAS)
+- suggestedFix : conseil concret de correction avant approbation.`;
+
+      const modelsToTry = ["gemini-3.1-flash-lite", "gemini-flash-latest"];
+      for (const m of modelsToTry) {
+        try {
+          const response = await effectiveAi.models.generateContent({
+            model: m,
+            contents: judgePrompt,
+            config: {
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  score: { type: Type.NUMBER },
+                  verdict: { type: Type.STRING },
+                  summary: { type: Type.STRING },
+                  strengths: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  culturalIssues: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  suggestedFix: { type: Type.STRING }
+                },
+                required: ["score", "verdict", "summary", "strengths", "culturalIssues", "suggestedFix"]
+              }
+            }
+          });
+          if (response?.text) {
+            const parsed = JSON.parse(response.text);
+            const rawScore = Number(parsed.score);
+            const score = Number.isFinite(rawScore) ? Math.max(0, Math.min(100, Math.round(rawScore))) : 75;
+            const verdict = parsed.verdict === "conforme" || parsed.verdict === "a_enrichir" || parsed.verdict === "hors_doctrine"
+              ? parsed.verdict
+              : score >= 78 ? "conforme" : score >= 50 ? "a_enrichir" : "hors_doctrine";
+            return res.json({
+              score,
+              verdict,
+              summary: typeof parsed.summary === "string" ? parsed.summary.trim().slice(0, 500) : "Évaluation terminée.",
+              strengths: Array.isArray(parsed.strengths) ? parsed.strengths.slice(0, 4).map(String) : [],
+              culturalIssues: Array.isArray(parsed.culturalIssues) ? parsed.culturalIssues.slice(0, 4).map(String) : [],
+              suggestedFix: typeof parsed.suggestedFix === "string" ? parsed.suggestedFix.trim().slice(0, 600) : "",
+            });
+          }
+        } catch {
+          // continue fallback chain
+        }
+      }
+      return res.json(computeHeuristicJudge());
+    } catch {
+      return res.json(computeHeuristicJudge());
+    }
+  });
+
+  // AI Agent Chat Endpoint powered by Gemini with RAG priority, Web Search grounding, 4-Step Protocol & Traceability
   app.post("/api/chat", async (req, res) => {
     try {
-      const { messages, currentText, mode, literaryContext, knowledgeContext } = req.body;
+      const { messages, currentText, mode, literaryContext, knowledgeContext, enableWebSearch, protocolStep } = req.body;
       const effectiveKey = extractEffectiveApiKey(req);
 
       if (!effectiveKey) {
@@ -725,6 +983,16 @@ Règles de réponse :
 ${ctxDetails ? `\nParamètres souhaités par l'auteur :\n${ctxDetails}` : ''}`;
 
       const matchedReferenceImages: Array<{ title: string; category: string; mimeType: string; data: string }> = [];
+      const ragSources: Array<{
+        id?: string;
+        title: string;
+        category: string;
+        instrument?: string;
+        etape_protocole?: string;
+        source?: string;
+        score?: number;
+      }> = [];
+
       const safeKnowledgeItems = Array.isArray(knowledgeContext)
         ? knowledgeContext
             .filter((item: any) => item && typeof item.content === 'string' && item.content.trim())
@@ -732,6 +1000,10 @@ ${ctxDetails ? `\nParamètres souhaités par l'auteur :\n${ctxDetails}` : ''}`;
             .map((item: any, idx: number) => {
               const title = typeof item.title === 'string' && item.title.trim() ? item.title.trim().slice(0, 140) : `Document ${idx + 1}`;
               const category = typeof item.category === 'string' && item.category.trim() ? item.category.trim().slice(0, 50) : 'general';
+              const instrument = typeof item.instrument === 'string' && item.instrument.trim() ? item.instrument.trim() : undefined;
+              const etape = typeof item.etape_protocole === 'string' && item.etape_protocole.trim() ? item.etape_protocole.trim() : undefined;
+              const source = typeof item.source === 'string' && item.source.trim() ? item.source.trim() : 'doctrine_ridialart';
+              const score = typeof item.score === 'number' ? item.score : undefined;
               const content = item.content.trim().slice(0, 2000);
               let hasRefImg = false;
               if (
@@ -750,13 +1022,139 @@ ${ctxDetails ? `\nParamètres souhaités par l'auteur :\n${ctxDetails}` : ''}`;
                   });
                 }
               }
-              return `[Extrait ${idx + 1} — ${title} (${category})${hasRefImg ? ' · Image de référence jointe' : ''}]\n${content}`;
+              ragSources.push({
+                ...(typeof item.id === 'string' ? { id: item.id } : {}),
+                title,
+                category,
+                ...(instrument ? { instrument } : {}),
+                ...(etape ? { etape_protocole: etape } : {}),
+                source,
+                ...(score !== undefined ? { score } : {}),
+              });
+              const metaLabel = [category, instrument && instrument !== 'aucun' ? instrument : '', etape && etape !== 'transversal' ? etape : ''].filter(Boolean).join(' · ');
+              return `[Base interne validée #${idx + 1} — ${title} (${metaLabel})${hasRefImg ? ' · Image de référence jointe' : ''}]\n${content}`;
             })
         : [];
 
       const knowledgeSection = safeKnowledgeItems.length > 0
-        ? `\n\n=== BASE DE CONNAISSANCE PERSONNALISÉE DE L'AUTEUR (PRIORITAIRE) ===\nAppuie-toi fidèlement sur ces extraits issus de la base documentaire personnelle de l'utilisateur dès qu'ils concernent sa demande :\n\n${safeKnowledgeItems.join('\n\n')}`
+        ? `\n\n=== BASE INTERNE VALIDÉE (STUDIO RIDIALART-VISION · PRIORITÉ #1) ===\nCes extraits proviennent de la base documentaire validée par l'administrateur. Appuie-toi d'abord sur eux :\n\n${safeKnowledgeItems.join('\n\n')}`
+        : '\n\n=== BASE INTERNE VALIDÉE ===\nAucune fiche interne validée directement trouvée pour cette requête précise.';
+
+      const activeProtocolStep = typeof protocolStep === 'string' && protocolStep.trim() ? protocolStep.trim() : 'auto';
+      const protocolStepDirective = activeProtocolStep !== 'auto'
+        ? `\n\n=== FOCUS PROTOCOLE EN 4 ÉTAPES : ${activeProtocolStep} ===\nOrdonne explicitement ton accompagnement autour de cette étape fondatrice tout en respectant la progression Observation -> Esquisse -> Synesthésie -> Transposition.`
         : '';
+
+      // Agentic Web Search Grounding (executed only after RAG check, when web is enabled and useful)
+      const lastMessageObj = messages[messages.length - 1];
+      const userQueryText = String(lastMessageObj?.content || '').trim();
+      const topRagScore = ragSources.reduce((mx, r) => Math.max(mx, r.score ?? 0.6), 0);
+      const needsExternalWeb =
+        !isLiteraryExpert &&
+        enableWebSearch !== false &&
+        Boolean(userQueryText) &&
+        !lastMessageObj?.attachment &&
+        (ragSources.length === 0 ||
+          topRagScore < 0.52 ||
+          /\b(web|internet|actualit|cherche|recherche|qui est|cite|citer|cité|nomme|biograph|maitre|maître|histoire|palmarès|senegalais|sénégalais)\b/i.test(userQueryText));
+
+      const webSources: Array<{ url: string; title?: string }> = [];
+      let webBriefingText = '';
+      const toolsInvoked: string[] = [];
+      if (Array.isArray(knowledgeContext)) {
+        toolsInvoked.push('rag_search');
+      }
+
+      if (needsExternalWeb) {
+        toolsInvoked.push('web_search');
+        try {
+          const searchPrompt = `Recherche factuelle concise en français pour compléter une réponse Studio RidiaLArt-Vision (sans inventer de faits) : "${userQueryText.slice(0, 600)}". Donne des noms vérifiés, repères historiques ou organologiques sourcés.`;
+          let gotSearchResult = false;
+          try {
+            const interaction = await effectiveAi.interactions.create({
+              model: "gemini-helium",
+              input: searchPrompt,
+              tools: [{ type: "google_search" }],
+              store: false,
+            });
+            if (interaction?.output_text) {
+              webBriefingText = String(interaction.output_text).trim().slice(0, 2200);
+              gotSearchResult = true;
+            }
+            for (const step of interaction.steps ?? []) {
+              if (step.type === "model_output") {
+                for (const block of step.content ?? []) {
+                  if (block.type === "text") {
+                    for (const ann of block.annotations ?? []) {
+                      if (ann.type === "url_citation" && ann.url && /^https:\/\//i.test(ann.url)) {
+                        if (!webSources.some((s) => s.url === ann.url)) {
+                          webSources.push({ url: ann.url, title: ann.title || undefined });
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          } catch {
+            // Fallback to generateContent googleSearch grounding if Interactions API tier is unavailable
+          }
+
+          if (!gotSearchResult) {
+            try {
+              const gRes = await effectiveAi.models.generateContent({
+                model: "gemini-3.1-flash-lite",
+                contents: searchPrompt,
+                config: {
+                  tools: [{ googleSearch: {} }],
+                },
+              });
+              if (gRes?.text) {
+                webBriefingText = String(gRes.text).trim().slice(0, 2200);
+              }
+              const chunks = (gRes as any)?.candidates?.[0]?.groundingMetadata?.groundingChunks;
+              if (Array.isArray(chunks)) {
+                for (const ch of chunks) {
+                  const uri = ch?.web?.uri;
+                  if (typeof uri === 'string' && /^https:\/\//i.test(uri)) {
+                    if (!webSources.some((s) => s.url === uri)) {
+                      webSources.push({ url: uri, title: ch?.web?.title || undefined });
+                    }
+                  }
+                }
+              }
+            } catch {
+              // Silent fallback if grounding tool is restricted on key tier
+            }
+          }
+        } catch {
+          // Proceed cleanly without blocking main reply
+        }
+      }
+
+      const webSection = webBriefingText
+        ? `\n\n=== SOURCES WEB EXTERNES (VEILLE COMPLÉMENTAIRE NON DOCTRINALE) ===\nUtilise ces informations factuelles externes UNIQUEMENT pour compléter ce qui manque dans la base interne validée, et indique explicitement qu'elles proviennent d'une source web externe :\n\n${webBriefingText}\n${webSources.slice(0, 5).map((s, i) => `[Web #${i + 1}] ${s.title || s.url} — ${s.url}`).join('\n')}`
+        : '';
+
+      const traceabilityAndCriticDirective = !isLiteraryExpert
+        ? `\n\n=== RÈGLES AGENTIQUES OBLIGATOIRES (CAHIER DES CHARGES KEMAN AI) ===
+1. **Priorité & Traçabilité** : Distingue clairement dans ta réponse ce qui vient de la **Base interne validée** de Studio RidiaLArt-Vision (mentionne les titres de fiches s'il y en a) et ce qui vient d'une **Source web externe** (ou indique qu'aucune fiche interne ne couvre ce point précis).
+2. **Rôle critique proactif** : Termine systématiquement (sauf simple salutation triviale) par une courte section \`### Pistes d'amélioration\` évaluant :
+   - la cohérence culturelle (ancrage sénégalais/africain authentique, zéro cliché),
+   - la justesse du vocabulaire des 4 étapes (Observation, Esquisse, Synesthésie, Transposition numérique),
+   - la lisibilité du montage (rythme, 9:16 ou 16:9, sous-titres).`
+        : '';
+
+      if (!isLiteraryExpert) {
+        toolsInvoked.push('suggest_improvements');
+      }
+
+      const agentTrace = {
+        ragSources,
+        webSources: webSources.slice(0, 6),
+        toolsInvoked,
+        protocolStep: activeProtocolStep,
+      };
 
       const systemInstruction = isLiteraryExpert
         ? `${LITERARY_POETRY_EXPERT_PROMPT}${knowledgeSection}
@@ -765,14 +1163,13 @@ Texte actuellement dans l'éditeur de l'auteur :
 ---
 ${currentText || "(Éditeur vide pour l'instant)"}
 ---`
-        : `${RIDIALART_DOCTRINE_PROMPT}${knowledgeSection}
+        : `${RIDIALART_DOCTRINE_PROMPT}${protocolStepDirective}${knowledgeSection}${webSection}${traceabilityAndCriticDirective}
 
 Contexte actuel de l'éditeur :
 ---
 ${currentText || "(Aucun texte dans l'éditeur pour l'instant)"}
 ---`;
 
-      const lastMessageObj = messages[messages.length - 1];
       const chatHistory = (messages || []).slice(0, -1).map((m: any) => {
         const parts: any[] = [{ text: m.content || "" }];
         if (m.attachment) {
@@ -820,10 +1217,8 @@ ${currentText || "(Aucun texte dans l'éditeur pour l'instant)"}
         });
       }
 
-      // Check if client requested streaming
       const wantsStream = Boolean(req.body?.stream || req.query?.stream === 'true' || req.headers.accept?.includes('text/event-stream'));
 
-      // Use gemini-4-hydrogen for literary expert (with fallback models)
       const chatModelsChain = isLiteraryExpert
         ? ["gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-flash-latest"]
         : ["gemini-3.1-flash-lite", "gemini-flash-latest", "gemini-4-hydrogen"];
@@ -841,6 +1236,7 @@ ${currentText || "(Aucun texte dans l'éditeur pour l'instant)"}
         res.setHeader('Content-Type', 'text/event-stream');
         res.setHeader('Cache-Control', 'no-cache');
         res.setHeader('Connection', 'keep-alive');
+        res.write(`data: ${JSON.stringify({ meta: agentTrace })}\n\n`);
 
         for (const m of chatModelsChain) {
           try {
@@ -876,7 +1272,7 @@ ${currentText || "(Aucun texte dans l'éditeur pour l'instant)"}
           });
 
           result = await chat.sendMessage({ message: lastParts });
-          if (result && result.text) break; // Success!
+          if (result && result.text) break;
         } catch (e: any) {
           lastChatError = e;
           const eMsg = e?.message || "";
@@ -892,7 +1288,7 @@ ${currentText || "(Aucun texte dans l'éditeur pour l'instant)"}
         throw lastChatError || new Error("Tous les modèles Gemini ont épuisé leur quota disponible.");
       }
 
-      res.json({ reply: result.text });
+      res.json({ reply: result.text, agentTrace });
     } catch (err: any) {
       console.warn("AI Chat Warning:", err?.message || err);
       const errMsg = err.message || "";
@@ -1574,17 +1970,17 @@ RÈGLES SRT STRICTES :
 
         const outOpts = [
           `-map ${videoMap}`,
-          ...(audioMap ? [`-map ${audioMap}`, '-c:a aac', '-b:a 160k', '-ar 44100', '-ac 2'] : ['-an']),
+          ...(audioMap ? [`-map ${audioMap}`, '-c:a aac', '-b:a 192k', '-ar 44100', '-ac 2'] : ['-an']),
           '-c:v libx264',
-          '-profile:v baseline',
-          '-level 4.0',
+          '-profile:v high',
+          '-level 4.1',
           '-pix_fmt yuv420p',
           '-color_primaries bt709',
           '-color_trc bt709',
           '-colorspace bt709',
           '-vsync cfr',
-          '-preset veryfast',
-          '-crf 23',
+          '-preset faster',
+          '-crf 18',
           ...(videoDuration > 0 ? [`-t ${videoDuration.toFixed(3)}`] : []),
           '-movflags +faststart',
           '-max_muxing_queue_size 1024'
@@ -1652,14 +2048,14 @@ RÈGLES SRT STRICTES :
       return res.status(400).json({ error: "Fichier audio manquant pour la compilation vidéo." });
     }
 
-    const rawW = parseInt(req.body?.width || '720', 10) || 720;
-    const rawH = parseInt(req.body?.height || '1280', 10) || 1280;
+    const rawW = parseInt(req.body?.width || '1080', 10) || 1080;
+    const rawH = parseInt(req.body?.height || '1920', 10) || 1920;
     const width = Math.max(320, Math.min(1920, rawW % 2 === 0 ? rawW : rawW - 1));
     const height = Math.max(320, Math.min(1920, rawH % 2 === 0 ? rawH : rawH - 1));
     const fallbackDur = Math.max(2, Math.min(1800, parseFloat(req.body?.durationSec || '10') || 10));
     const subtitleStyle = String(req.body?.subtitleStyle || 'gold_slam');
     const subtitlePosition = String(req.body?.subtitlePosition || 'bottom');
-    const subtitleFontPx = Math.max(22, Math.min(64, parseInt(req.body?.subtitleFontPx || '36', 10) || 36));
+    const subtitleFontPx = Math.max(22, Math.min(96, parseInt(req.body?.subtitleFontPx || '48', 10) || 48));
     const parsedSlamOp = Number(req.body?.subtitleBgOpacity ?? 80);
     const slamBgOpacityPct = Math.max(0, Math.min(100, Number.isFinite(parsedSlamOp) ? parsedSlamOp : 80));
     const slamBgTint = String(req.body?.subtitleBgTint || 'auto');
@@ -1826,9 +2222,9 @@ RÈGLES SRT STRICTES :
           if (tempVideoPath) {
             cmd = cmd.input(tempVideoPath).inputOptions(['-stream_loop -1']);
           } else if (tempImagePath) {
-            cmd = cmd.input(tempImagePath).inputOptions(['-loop 1', '-framerate 24']);
+            cmd = cmd.input(tempImagePath).inputOptions(['-loop 1', '-framerate 30']);
           } else if (tempFallbackImgPath) {
-            cmd = cmd.input(tempFallbackImgPath).inputOptions(['-loop 1', '-framerate 24']);
+            cmd = cmd.input(tempFallbackImgPath).inputOptions(['-loop 1', '-framerate 30']);
           }
           cmd = cmd.input(tempAudioPath);
 
@@ -1840,7 +2236,7 @@ RÈGLES SRT STRICTES :
             ? `ass='${escapedAss}':fontsdir='${escapedFontsDir}'`
             : `ass='${escapedAss}'`;
           const vfChain = [
-            `scale=${width}:${height}:force_original_aspect_ratio=increase`,
+            `scale=${width}:${height}:force_original_aspect_ratio=increase:flags=lanczos`,
             `crop=${width}:${height}`,
             'setsar=1',
             ...(useSubtitles ? [assFilter] : []),
@@ -1850,20 +2246,20 @@ RÈGLES SRT STRICTES :
             '-map [vout]',
             '-map 1:a',
             '-c:v libx264',
-            '-profile:v baseline',
-            '-level 3.1',
+            '-profile:v high',
+            '-level 4.1',
             '-pix_fmt yuv420p',
             '-color_primaries bt709',
             '-color_trc bt709',
             '-colorspace bt709',
-            '-r 24',
-            '-g 48',
+            '-r 30',
+            '-g 60',
             '-vsync cfr',
-            '-preset veryfast',
+            '-preset faster',
             ...(tempVideoPath ? [] : ['-tune stillimage']),
-            '-crf 24',
+            '-crf 18',
             '-c:a aac',
-            '-b:a 160k',
+            '-b:a 192k',
             '-ar 44100',
             '-ac 2',
             `-t ${totalDur.toFixed(3)}`,

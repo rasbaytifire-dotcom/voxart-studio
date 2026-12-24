@@ -7,7 +7,8 @@ import React, { useState, useRef, useEffect } from 'react';
 import { 
   Bot, Send, Sparkles, Image as ImageIcon, Film, Music, Volume2, 
   Save, Copy, Check, RefreshCw, Paperclip, X, Mic, RotateCcw,
-  Square, Settings, FolderPlus, BookOpen, ThumbsUp, ThumbsDown, MessageSquarePlus, LogIn, LogOut
+  Square, Settings, FolderPlus, BookOpen, ThumbsUp, ThumbsDown, MessageSquarePlus, LogIn, LogOut,
+  Globe, ExternalLink
 } from 'lucide-react';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { authFetch, apiAuthStore, safeJsonResponse } from '../services/apiAuth';
@@ -18,16 +19,37 @@ import { KEMAN_SEAL_IMAGE_URL, KEMAN_SEAL_ANIMATED_GIF_URL } from '../utils/kema
 import { KemanSealIntroModal } from './KemanSealIntroModal';
 import { compressReferenceImageFile } from '../utils/referenceImage';
 import {
+  getEtapeLabel,
+  getInstrumentLabel,
+  PROTOCOLE_ETAPE_OPTIONS,
+  type ProtocoleEtapeTag,
+} from '../types/knowledge';
+import {
   getDefaultAttachmentPrompt,
   inferSuggestedTitleFromAnalysis,
   readChatMediaAttachment,
   type KemanMediaAttachment,
 } from '../utils/mediaAttachment';
 
+export interface AgentTraceInfo {
+  ragSources?: Array<{
+    title: string;
+    category: string;
+    instrument?: string;
+    etape_protocole?: string;
+    source?: string;
+    score?: number;
+  }>;
+  webSources?: Array<{ url: string; title?: string }>;
+  toolsInvoked?: string[];
+  protocolStep?: string;
+}
+
 interface ChatMessage {
   role: 'user' | 'model';
   content: string;
   attachment?: KemanMediaAttachment;
+  agentTrace?: AgentTraceInfo;
 }
 
 interface UnifiedStudioWorkspaceProps {
@@ -77,6 +99,14 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
       return true;
     }
   });
+  const [enableWebSearch, setEnableWebSearch] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('voxart_enable_web_search') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const [protocolStep, setProtocolStep] = useState<'auto' | ProtocoleEtapeTag>('auto');
 
   const { isVerified, isAdmin, displayName, signInWithGoogle, signOutUser } = useFirebaseAuth();
   const [feedbackRatings, setFeedbackRatings] = useState<Record<number, 'up' | 'down'>>({});
@@ -95,6 +125,20 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
       } catch {}
       addToast(
         next ? 'Base de Connaissance activée pour la discussion.' : 'Base de Connaissance désactivée pour la discussion.',
+        'info'
+      );
+      return next;
+    });
+  };
+
+  const toggleWebSearch = () => {
+    setEnableWebSearch(prev => {
+      const next = !prev;
+      try {
+        localStorage.setItem('voxart_enable_web_search', String(next));
+      } catch {}
+      addToast(
+        next ? 'Veille web en temps réel activée.' : 'Veille web coupée (base interne prioritaire uniquement).',
         'info'
       );
       return next;
@@ -147,6 +191,7 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
         rating: 'up',
         userPrompt: getPrecedingUserPrompt(idx),
         modelReply,
+        ...(protocolStep !== 'auto' ? { etape_protocole: protocolStep } : {}),
       });
       setFeedbackRatings(prev => ({ ...prev, [idx]: 'up' }));
       addToast('Merci ! Avis positif enregistré pour Keman AI.', 'success');
@@ -171,6 +216,7 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
         userPrompt,
         modelReply,
         correctionNote: correctionNote.trim(),
+        ...(protocolStep !== 'auto' ? { etape_protocole: protocolStep } : {}),
       });
 
       let referenceImage: string | undefined;
@@ -194,6 +240,7 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
         await submitKnowledgeProposal({
           title: correctionTitle.trim() || `Correction : ${userPrompt.slice(0, 50)}`,
           category: correctionCategory,
+          ...(protocolStep !== 'auto' ? { etape_protocole: protocolStep } : {}),
           content: correctionNote.trim(),
           sourceType: 'correction',
           ...(referenceImage ? { referenceImage } : {}),
@@ -330,10 +377,24 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
     const effectiveKey = (apiKey && apiKey.trim()) || apiAuthStore.getKey();
 
     try {
-      let knowledgeContext: Array<{ title: string; category: string; content: string; referenceImage?: string }> = [];
+      let knowledgeContext: Array<{
+        title: string;
+        category: string;
+        instrument?: string;
+        etape_protocole?: string;
+        source?: string;
+        score?: number;
+        content: string;
+        referenceImage?: string;
+      }> = [];
       if (useKnowledgeBase && query) {
         try {
-          knowledgeContext = await retrieveKnowledgeContext(query, effectiveKey, 3);
+          knowledgeContext = await retrieveKnowledgeContext(
+            query,
+            effectiveKey,
+            3,
+            protocolStep !== 'auto' ? { etape_protocole: protocolStep } : undefined
+          );
         } catch {
           knowledgeContext = [];
         }
@@ -341,13 +402,15 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
 
       const res = await authFetch('/api/chat', {
         method: 'POST',
-        headers: { 
+        headers: {
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({
           messages: newMessages,
           currentText: currentText,
           knowledgeContext,
+          enableWebSearch,
+          protocolStep,
           apiKey: effectiveKey
         })
       }, effectiveKey);
@@ -357,7 +420,14 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
         throw new Error(data.error || "Erreur de communication avec l'agent.");
       }
 
-      setMessages([...newMessages, { role: 'model', content: data.reply }]);
+      setMessages([
+        ...newMessages,
+        {
+          role: 'model',
+          content: data.reply,
+          agentTrace: data.agentTrace,
+        }
+      ]);
     } catch (err: any) {
       console.error("Chat error:", err);
       const rawMsg = err.message || "Impossible de joindre l'agent IA.";
@@ -519,6 +589,19 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
             <BookOpen className="w-3.5 h-3.5" />
             <span>{useKnowledgeBase ? 'Base ON' : 'Base OFF'}</span>
           </button>
+          <button
+            type="button"
+            onClick={toggleWebSearch}
+            className={`px-2 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 transition-all border ${
+              enableWebSearch
+                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/25'
+                : 'bg-transparent text-[#6c7086] border-[#313244] hover:bg-[#313244] hover:text-[#a6adc8]'
+            }`}
+            title={enableWebSearch ? 'Veille Web activée (après priorité RAG interne)' : 'Veille Web coupée (corpus interne uniquement)'}
+          >
+            <Globe className="w-3.5 h-3.5" />
+            <span>{enableWebSearch ? 'Web ON' : 'Web OFF'}</span>
+          </button>
           {onSwitchToStudio && (
              <button
                 onClick={onSwitchToStudio}
@@ -553,6 +636,27 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
             </button>
           )}
         </div>
+      </div>
+
+      {/* Barre Protocole RidiaLArt 4 Étapes & Traçabilité */}
+      <div className="px-4 py-1.5 bg-[#11111b] border-b border-[#313244] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        <div className="flex items-center gap-2">
+          <span className="text-[#a6adc8] font-semibold">Protocole de création :</span>
+          <select
+            value={protocolStep}
+            onChange={(e) => setProtocolStep(e.target.value as 'auto' | ProtocoleEtapeTag)}
+            aria-label="Étape du protocole RidiaLArt"
+            className="px-2.5 py-1 rounded-lg bg-[#1e1e2e] border border-[#313244] text-[#cdd6f4] text-[11px] font-medium focus:outline-none focus:border-[#89b4fa]"
+          >
+            <option value="auto">Auto (4 étapes orchestrées par Keman AI)</option>
+            {PROTOCOLE_ETAPE_OPTIONS.map((opt) => (
+              <option key={opt.id} value={opt.id}>{opt.label}</option>
+            ))}
+          </select>
+        </div>
+        <span className="text-[10px] text-[#6c7086] font-mono hidden sm:inline">
+          Priorité : Corpus validé → Veille Web → Pistes d&apos;amélioration
+        </span>
       </div>
 
       {/* Discussion Messages Flow */}
@@ -707,6 +811,65 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
                       </button>
                     )}
                   </div>
+
+                  {/* Traçabilité obligatoire : Base interne validée vs Sources Web externes */}
+                  {msg.role === 'model' && msg.agentTrace && (
+                    (msg.agentTrace.ragSources?.length || 0) > 0 ||
+                    (msg.agentTrace.webSources?.length || 0) > 0 ||
+                    (msg.agentTrace.toolsInvoked?.length || 0) > 0
+                  ) && (
+                    <div className="p-2.5 rounded-xl bg-[#181825] border border-[#313244] space-y-1.5 text-[11px]">
+                      {(msg.agentTrace.ragSources?.length || 0) > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[#89b4fa] font-bold">Corpus RidiaLArt Validé :</span>
+                          {msg.agentTrace.ragSources!.map((s, sIdx) => (
+                            <span
+                              key={sIdx}
+                              className="px-2 py-0.5 rounded-lg bg-[#89b4fa]/15 text-[#cdd6f4] border border-[#89b4fa]/30 text-[10px]"
+                              title={`${s.title} (${getInstrumentLabel(s.instrument)} · ${getEtapeLabel(s.etape_protocole)})`}
+                            >
+                              {s.title}
+                              {s.instrument && s.instrument !== 'aucun' ? ` · ${getInstrumentLabel(s.instrument)}` : ''}
+                              {s.etape_protocole && s.etape_protocole !== 'transversal' ? ` · ${getEtapeLabel(s.etape_protocole)}` : ''}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {(() => {
+                        const safeWeb = (msg.agentTrace.webSources || []).filter(
+                          (w) => typeof w.url === 'string' && /^https:\/\//i.test(w.url)
+                        );
+                        if (safeWeb.length === 0) return null;
+                        return (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-emerald-300 font-bold">Sources Web Externes :</span>
+                            {safeWeb.map((w, wIdx) => (
+                              <a
+                                key={wIdx}
+                                href={w.url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-500/15 text-emerald-200 border border-emerald-500/30 hover:bg-emerald-500/25 text-[10px] max-w-[240px]"
+                              >
+                                <ExternalLink className="w-3 h-3 shrink-0" />
+                                <span className="truncate">{w.title || w.url}</span>
+                              </a>
+                            ))}
+                          </div>
+                        );
+                      })()}
+                      {(msg.agentTrace.toolsInvoked?.length || 0) > 0 && (
+                        <div className="flex flex-wrap items-center gap-1 text-[10px] text-[#6c7086] font-mono">
+                          <span>Outils agentiques :</span>
+                          {msg.agentTrace.toolsInvoked!.map((tool, tIdx) => (
+                            <span key={tIdx} className="px-1.5 py-0.5 rounded bg-[#11111b] border border-[#313244] text-[#a6adc8]">
+                              {tool}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* Discrete Action Buttons Row (Gemini Style) */}
                   {msg.role === 'model' && (

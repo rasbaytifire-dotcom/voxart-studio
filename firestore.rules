@@ -35,8 +35,16 @@ service cloud.firestore {
       );
     }
 
-    function isValidCategory(cat) {
-      return cat is string && cat.size() >= 1 && cat.size() <= 50 && cat.matches('^[a-zA-Z0-9_\\-]+$');
+    function isValidSlug(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen && val.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEtapeProtocole(val) {
+      return val in ['1_observation', '2_esquisse', '3_synesthesie', '4_transposition', 'transversal'];
+    }
+
+    function isValidMediaType(val) {
+      return val in ['text', 'image', 'audio', 'video'];
     }
 
     function isValidReferenceImage(img) {
@@ -50,47 +58,103 @@ service cloud.firestore {
         );
     }
 
+    function isValidReferenceAudio(aud) {
+      return aud is string &&
+        aud.size() >= 10 &&
+        aud.size() <= 180000 &&
+        (
+          aud.matches('^data:audio/(mpeg|mp3|ogg|wav|mp4|webm|aac);base64,[A-Za-z0-9+/=]+$') ||
+          aud.matches('^https://.+')
+        );
+    }
+
+    function isValidReferenceVideoUrl(vid) {
+      return vid is string &&
+        vid.size() >= 8 &&
+        vid.size() <= 500 &&
+        (
+          vid.matches('^https://.+') ||
+          vid.matches('^/assets/.+')
+        );
+    }
+
     // 3. Entity Validation Helpers (Anti-Update-Gap)
     function isValidKnowledgeChunk(data) {
       return data.keys().hasAll(['title', 'category', 'content', 'embedding', 'status', 'createdAt']) &&
-        data.keys().hasOnly(['title', 'category', 'content', 'embedding', 'status', 'createdAt', 'referenceImage', 'authorUid', 'sourceSubmissionId']) &&
+        data.keys().hasOnly([
+          'title', 'category', 'instrument', 'etape_protocole', 'statut_validation', 'source', 'mediaType',
+          'content', 'originalContent', 'reviewNote', 'embedding', 'status', 'createdAt',
+          'referenceImage', 'referenceAudio', 'referenceVideoUrl', 'authorUid', 'sourceSubmissionId'
+        ]) &&
         data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
-        isValidCategory(data.category) &&
+        isValidSlug(data.category, 50) &&
+        (!('instrument' in data) || isValidSlug(data.instrument, 30)) &&
+        (!('etape_protocole' in data) || isValidEtapeProtocole(data.etape_protocole)) &&
+        (!('statut_validation' in data) || data.statut_validation in ['valide', 'archive']) &&
+        (!('source' in data) || isValidSlug(data.source, 50)) &&
+        (!('mediaType' in data) || isValidMediaType(data.mediaType)) &&
         data.content is string && data.content.size() >= 1 && data.content.size() <= 20000 &&
+        (!('originalContent' in data) || (data.originalContent is string && data.originalContent.size() <= 20000)) &&
+        (!('reviewNote' in data) || (data.reviewNote is string && data.reviewNote.size() <= 500)) &&
         data.embedding is list && data.embedding.size() <= 3072 &&
         (data.embedding.size() == 0 || data.embedding[0] is number) &&
         data.status in ['indexed', 'archived'] &&
         (data.createdAt is timestamp || (data.createdAt is string && data.createdAt.size() >= 1 && data.createdAt.size() <= 64)) &&
         (!('referenceImage' in data) || isValidReferenceImage(data.referenceImage)) &&
+        (!('referenceAudio' in data) || isValidReferenceAudio(data.referenceAudio)) &&
+        (!('referenceVideoUrl' in data) || isValidReferenceVideoUrl(data.referenceVideoUrl)) &&
         (!('authorUid' in data) || isValidId(data.authorUid)) &&
         (!('sourceSubmissionId' in data) || isValidId(data.sourceSubmissionId));
     }
 
     function isValidKnowledgeSubmission(data) {
       return data.keys().hasAll(['title', 'category', 'content', 'sourceType', 'authorUid', 'authorName', 'status', 'createdAt']) &&
-        data.keys().hasOnly(['title', 'category', 'content', 'sourceType', 'referenceImage', 'originalQuestion', 'aiReply', 'authorUid', 'authorName', 'status', 'reviewNote', 'createdAt', 'reviewedAt']) &&
+        data.keys().hasOnly([
+          'title', 'category', 'instrument', 'etape_protocole', 'source', 'mediaType',
+          'content', 'originalContent', 'sourceType',
+          'referenceImage', 'referenceAudio', 'referenceVideoUrl',
+          'originalQuestion', 'aiReply', 'preliminaryAnalysis', 'duplicateWarning', 'judgeScore',
+          'authorUid', 'authorName', 'status', 'reviewNote', 'createdAt', 'reviewedAt'
+        ]) &&
         data.title is string && data.title.size() >= 2 && data.title.size() <= 200 &&
-        isValidCategory(data.category) &&
+        isValidSlug(data.category, 50) &&
+        (!('instrument' in data) || isValidSlug(data.instrument, 30)) &&
+        (!('etape_protocole' in data) || isValidEtapeProtocole(data.etape_protocole)) &&
+        (!('source' in data) || isValidSlug(data.source, 50)) &&
+        (!('mediaType' in data) || isValidMediaType(data.mediaType)) &&
         data.content is string && data.content.size() >= 10 && data.content.size() <= 12000 &&
+        (!('originalContent' in data) || (data.originalContent is string && data.originalContent.size() <= 12000)) &&
         data.sourceType in ['proposal', 'correction'] &&
         (!('referenceImage' in data) || isValidReferenceImage(data.referenceImage)) &&
+        (!('referenceAudio' in data) || isValidReferenceAudio(data.referenceAudio)) &&
+        (!('referenceVideoUrl' in data) || isValidReferenceVideoUrl(data.referenceVideoUrl)) &&
         (!('originalQuestion' in data) || (data.originalQuestion is string && data.originalQuestion.size() <= 1500)) &&
         (!('aiReply' in data) || (data.aiReply is string && data.aiReply.size() <= 5000)) &&
+        (!('preliminaryAnalysis' in data) || (data.preliminaryAnalysis is string && data.preliminaryAnalysis.size() <= 3000)) &&
+        (!('duplicateWarning' in data) || (data.duplicateWarning is string && data.duplicateWarning.size() <= 500)) &&
+        (!('judgeScore' in data) || (data.judgeScore is number && data.judgeScore >= 0 && data.judgeScore <= 100)) &&
         isValidId(data.authorUid) &&
         data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 100 &&
-        data.status in ['pending', 'approved', 'rejected'] &&
+        data.status in ['en_attente', 'en_analyse', 'valide', 'rejete', 'pending', 'approved', 'rejected'] &&
         (!('reviewNote' in data) || (data.reviewNote is string && data.reviewNote.size() <= 500)) &&
+        (!(data.status in ['rejete', 'rejected']) || ('reviewNote' in data && data.reviewNote is string && data.reviewNote.size() >= 3 && data.reviewNote.size() <= 500)) &&
         data.createdAt is timestamp &&
         (!('reviewedAt' in data) || data.reviewedAt is timestamp);
     }
 
     function isValidKemanFeedback(data) {
       return data.keys().hasAll(['rating', 'userPrompt', 'modelReply', 'authorUid', 'authorName', 'status', 'createdAt']) &&
-        data.keys().hasOnly(['rating', 'userPrompt', 'modelReply', 'correctionNote', 'authorUid', 'authorName', 'status', 'createdAt', 'reviewedAt']) &&
+        data.keys().hasOnly([
+          'rating', 'userPrompt', 'modelReply', 'correctionNote', 'reviewNote',
+          'instrument', 'etape_protocole', 'authorUid', 'authorName', 'status', 'createdAt', 'reviewedAt'
+        ]) &&
         data.rating in ['up', 'down'] &&
         data.userPrompt is string && data.userPrompt.size() >= 1 && data.userPrompt.size() <= 2000 &&
         data.modelReply is string && data.modelReply.size() >= 1 && data.modelReply.size() <= 6000 &&
         (!('correctionNote' in data) || (data.correctionNote is string && data.correctionNote.size() <= 3000)) &&
+        (!('reviewNote' in data) || (data.reviewNote is string && data.reviewNote.size() <= 500)) &&
+        (!('instrument' in data) || isValidSlug(data.instrument, 30)) &&
+        (!('etape_protocole' in data) || isValidEtapeProtocole(data.etape_protocole)) &&
         isValidId(data.authorUid) &&
         data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 100 &&
         data.status in ['new', 'reviewed', 'promoted'] &&
@@ -114,7 +178,10 @@ service cloud.firestore {
     }
 
     match /vox_library/{docId} {
-      allow get: if isValidId(docId);
+      allow get: if isValidId(docId) && (
+        docId in ['__connection__', 'ridialart_portfolio_v1', 'custom_voice_profiles_v1'] ||
+        isAdmin()
+      );
       allow list: if isAdmin();
       allow create, update: if isAdmin() && isValidId(docId) && isValidVoxLibraryDoc(incoming());
       allow delete: if isAdmin() && isValidId(docId);
@@ -131,7 +198,11 @@ service cloud.firestore {
         isValidId(chunkId) &&
         isValidKnowledgeChunk(incoming()) &&
         incoming().createdAt == existing().createdAt &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'content', 'embedding', 'status', 'referenceImage']);
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'category', 'instrument', 'etape_protocole', 'statut_validation', 'source', 'mediaType',
+          'content', 'originalContent', 'reviewNote', 'embedding', 'status',
+          'referenceImage', 'referenceAudio', 'referenceVideoUrl'
+        ]);
       allow delete: if isAdmin() && isValidId(chunkId);
     }
 
@@ -146,7 +217,7 @@ service cloud.firestore {
         isValidId(submissionId) &&
         isValidKnowledgeSubmission(incoming()) &&
         incoming().authorUid == request.auth.uid &&
-        incoming().status == 'pending' &&
+        incoming().status in ['en_attente', 'pending'] &&
         incoming().createdAt == request.time &&
         !('reviewedAt' in incoming()) &&
         !('reviewNote' in incoming());
@@ -155,12 +226,16 @@ service cloud.firestore {
         isValidKnowledgeSubmission(incoming()) &&
         incoming().authorUid == existing().authorUid &&
         incoming().createdAt == existing().createdAt &&
-        incoming().status in ['approved', 'rejected'] &&
+        incoming().status in ['en_analyse', 'valide', 'rejete', 'approved', 'rejected'] &&
         incoming().reviewedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedAt', 'reviewNote']);
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'reviewedAt', 'reviewNote', 'content', 'originalContent', 'title', 'category',
+          'instrument', 'etape_protocole', 'source', 'mediaType',
+          'preliminaryAnalysis', 'duplicateWarning', 'judgeScore'
+        ]);
       allow delete: if isValidId(submissionId) && (
         isAdmin() ||
-        (isVerifiedUser() && existing().authorUid == request.auth.uid && existing().status == 'pending')
+        (isVerifiedUser() && existing().authorUid == request.auth.uid && existing().status in ['en_attente', 'pending'])
       );
     }
 
@@ -185,7 +260,7 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().status in ['reviewed', 'promoted'] &&
         incoming().reviewedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedAt']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedAt', 'reviewNote']);
       allow delete: if isAdmin() && isValidId(feedbackId);
     }
   }

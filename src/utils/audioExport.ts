@@ -1308,3 +1308,39 @@ export async function adaptAudioDurationToTarget(
     clamped,
   };
 }
+
+/**
+ * Copies a File (e.g. picked on Android WebView/Chrome via content:// URI)
+ * immediately into an in-memory ArrayBuffer-backed File so Android cannot
+ * revoke read permissions later (NotReadableError).
+ */
+export async function materializeFileSafely(
+  file: File,
+  maxBytes = 180 * 1024 * 1024
+): Promise<File> {
+  if (!file) return file;
+  if (file.size > maxBytes) {
+    return file;
+  }
+  try {
+    const buf = await file.arrayBuffer();
+    const resolvedType =
+      file.type && file.type !== 'application/octet-stream'
+        ? file.type
+        : inferMimeFromFilename(file.name, file.type);
+    return new File([buf], file.name, {
+      type: resolvedType,
+      lastModified: file.lastModified || Date.now(),
+    });
+  } catch {
+    return file;
+  }
+}
+
+export async function materializeFilesSafely(
+  files: File[],
+  maxBytesPerFile = 180 * 1024 * 1024
+): Promise<File[]> {
+  return Promise.all(files.map((f) => materializeFileSafely(f, maxBytesPerFile)));
+}
+

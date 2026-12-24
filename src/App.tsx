@@ -79,7 +79,7 @@ import { PolyrhythmicEngine } from './components/PolyrhythmicEngine';
 import { AIAgentChat } from './components/AIAgentChat';
 import { RhythmComposition } from './types/rhythm';
 import studioLogo from './assets/images/voxart_logo_1791875178885.jpg';
-import { db, ensureAuth, isCloudOnline } from './firebase';
+import { auth, db, isAdminUser, isCloudOnline, useFirebaseAuth } from './firebase';
 import { doc, setDoc, getDoc } from 'firebase/firestore';
 import {
   LibraryExportAudioFormat,
@@ -91,6 +91,7 @@ import {
   exportAudioDataAsWav,
   getCleanAudioFilename,
   getLibraryExportFormatPreference,
+  materializeFilesSafely,
   readSourceUrlToArrayBuffer,
   saveImageToPhoneGallery,
   transcodeAudioBlobToMp3,
@@ -305,6 +306,7 @@ function formatSRTTime(seconds: number): string {
 }
 
 export default function App() {
+  const { authReady: firebaseAuthReady, isAdmin: isFirebaseAdmin } = useFirebaseAuth();
   const { route: hashRoute, navigate: navigateHash } = useHashRouter('home');
   const [interfaceMode, setInterfaceModeState] = useState<InterfaceMode>(() => {
     const saved = safeLocalStorageGet('voxart_interface_mode', 'hub');
@@ -1570,15 +1572,16 @@ export default function App() {
     phonePickerInputRef.current?.click();
   };
 
-  const handlePhonePickerChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handlePhonePickerChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const selectedFiles = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
     if (selectedFiles.length > 0) {
+      const safeFiles = await materializeFilesSafely(selectedFiles);
       setIncomingPayload({
         source: 'file_picker',
-        files: selectedFiles,
+        files: safeFiles,
       });
     }
-    e.target.value = '';
   };
 
   // Listen to Web Share Target (?shared=1 / SW messages) & File Handlers (window.launchQueue)
@@ -1612,9 +1615,12 @@ export default function App() {
 
     const unregisterLaunchQueue = registerLaunchQueueConsumer((files) => {
       if (!active || files.length === 0) return;
-      setIncomingPayload({
-        source: 'open_with',
-        files,
+      void materializeFilesSafely(files).then((safeFiles) => {
+        if (!active || safeFiles.length === 0) return;
+        setIncomingPayload({
+          source: 'open_with',
+          files: safeFiles,
+        });
       });
     });
 
@@ -2184,74 +2190,82 @@ export default function App() {
         }
       }).catch(() => {});
     }
-
-    // 2. Sync from Firebase Cloud Firestore only when online
-    if (isCloudOnline()) {
-      ensureAuth().then(async () => {
-        try {
-          const docRef = doc(db, 'vox_library', 'main_library');
-          const docSnap = await getDoc(docRef);
-          if (docSnap.exists()) {
-            const cloudData = docSnap.data().library as Record<string, ProjectData>;
-            if (cloudData && Object.keys(cloudData).length > 0) {
-              setLibrary((prevLocal) => {
-                const merged: Record<string, ProjectData> = { ...cloudData };
-                Object.entries(prevLocal).forEach(([projName, localProj]) => {
-                  const cloudProj = merged[projName];
-                  if (!cloudProj) {
-                    merged[projName] = localProj;
-                    return;
-                  }
-                  const localAudioById = new Map(
-                    (localProj.audios || []).map((a) => [a.id, a])
-                  );
-                  const localVideoById = new Map(
-                    (localProj.videos || []).map((v) => [v.id, v])
-                  );
-                  const localImageById = new Map(
-                    (localProj.images || []).map((img) => [img.id, img])
-                  );
-                  merged[projName] = {
-                    ...cloudProj,
-                    audios: (cloudProj.audios || []).map((a) => {
-                      const localMatch = localAudioById.get(a.id);
-                      if ((!a.data || a.data === '__LOCAL_ONLY__') && localMatch?.data) {
-                        return localMatch;
-                      }
-                      return a;
-                    }),
-                    videos: (cloudProj.videos || []).map((v) => {
-                      const localMatch = localVideoById.get(v.id);
-                      if ((!v.data || v.data === '__LOCAL_ONLY__') && localMatch?.data) {
-                        return localMatch;
-                      }
-                      return v;
-                    }),
-                    images: (cloudProj.images || []).map((img) => {
-                      const localMatch = localImageById.get(img.id);
-                      if ((!img.data || img.data === '__LOCAL_ONLY__') && localMatch?.data) {
-                        return localMatch;
-                      }
-                      return img;
-                    }),
-                  };
-                });
-                try {
-                  localStorage.setItem('voxart_library', JSON.stringify(merged));
-                } catch {
-                  // ignore quota error
-                }
-                saveProjectOffline({ id: 'main_library', library: merged }).catch(() => {});
-                return merged;
-              });
-            }
-          }
-        } catch (e) {
-          console.warn("Cloud sync load error (offline fallback active):", e);
-        }
-      }).catch(() => {});
-    }
   }, []);
+
+  // 2. Sync main_library from Firestore exclusively for verified admin sessions
+  useEffect(() => {
+    if (!firebaseAuthReady || !isFirebaseAdmin || !isCloudOnline()) return;
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const docRef = doc(db, 'vox_library', 'main_library');
+        const docSnap = await getDoc(docRef);
+        if (cancelled) return;
+        if (docSnap.exists()) {
+          const cloudData = docSnap.data().library as Record<string, ProjectData>;
+          if (cloudData && Object.keys(cloudData).length > 0) {
+            setLibrary((prevLocal) => {
+              const merged: Record<string, ProjectData> = { ...cloudData };
+              Object.entries(prevLocal).forEach(([projName, localProj]) => {
+                const cloudProj = merged[projName];
+                if (!cloudProj) {
+                  merged[projName] = localProj;
+                  return;
+                }
+                const localAudioById = new Map(
+                  (localProj.audios || []).map((a) => [a.id, a])
+                );
+                const localVideoById = new Map(
+                  (localProj.videos || []).map((v) => [v.id, v])
+                );
+                const localImageById = new Map(
+                  (localProj.images || []).map((img) => [img.id, img])
+                );
+                merged[projName] = {
+                  ...cloudProj,
+                  audios: (cloudProj.audios || []).map((a) => {
+                    const localMatch = localAudioById.get(a.id);
+                    if ((!a.data || a.data === '__LOCAL_ONLY__') && localMatch?.data) {
+                      return localMatch;
+                    }
+                    return a;
+                  }),
+                  videos: (cloudProj.videos || []).map((v) => {
+                    const localMatch = localVideoById.get(v.id);
+                    if ((!v.data || v.data === '__LOCAL_ONLY__') && localMatch?.data) {
+                      return localMatch;
+                    }
+                    return v;
+                  }),
+                  images: (cloudProj.images || []).map((img) => {
+                    const localMatch = localImageById.get(img.id);
+                    if ((!img.data || img.data === '__LOCAL_ONLY__') && localMatch?.data) {
+                      return localMatch;
+                    }
+                    return img;
+                  }),
+                };
+              });
+              try {
+                localStorage.setItem('voxart_library', JSON.stringify(merged));
+              } catch {
+                // ignore quota error
+              }
+              saveProjectOffline({ id: 'main_library', library: merged }).catch(() => {});
+              return merged;
+            });
+          }
+        }
+      } catch (e) {
+        console.warn("Cloud sync load error (offline fallback active):", e);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [firebaseAuthReady, isFirebaseAdmin]);
 
   useEffect(() => {
     if (retryCountdown > 0) {
@@ -2397,10 +2411,9 @@ export default function App() {
 
     await saveProjectOffline({ id: 'main_library', library: normalizedLib }).catch(() => {});
 
-    // 2. Sync to Firebase Cloud Firestore only if online, keeping doc well under 1MB limit
-    if (isCloudOnline()) {
+    // 2. Sync to Firebase Cloud Firestore only for verified admin, keeping doc well under 1MB limit
+    if (isCloudOnline() && isAdminUser(auth.currentUser)) {
       try {
-        await ensureAuth();
         const docRef = doc(db, 'vox_library', 'main_library');
         const cloudSafeLib = compactLibraryForCloudSync(normalizedLib);
         await setDoc(docRef, { library: cloudSafeLib, updatedAt: new Date().toISOString() });
@@ -8248,17 +8261,6 @@ ${item.text}`;
                 </button>
               </div>
             </div>
-
-            {/* Mises à jour PWA & Statut Version */}
-            <UpdateSettingsSection
-              isChecking={appUpdate.isChecking}
-              hasUpdate={appUpdate.hasUpdate}
-              lastChecked={appUpdate.lastChecked}
-              serverVersion={appUpdate.serverVersion}
-              message={appUpdate.message}
-              onCheck={() => appUpdate.checkForUpdate(true)}
-              onApply={appUpdate.applyUpdate}
-            />
 
             {/* Thématique & Mode du Studio */}
             <div className="space-y-2 pt-2">

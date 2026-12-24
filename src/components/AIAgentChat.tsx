@@ -4,10 +4,10 @@
  */
 
 import React, { useState, useRef, useEffect } from 'react';
-import { 
-  Sparkles, Send, X, RefreshCw, Paperclip, Film, 
+import {
+  Sparkles, Send, X, RefreshCw, Paperclip, Film,
   Image as ImageIcon, Music, Settings, Volume2, Copy, Check, Square, Mic, Key, ShieldCheck, AlertCircle, BookOpen,
-  ThumbsUp, ThumbsDown, MessageSquarePlus
+  ThumbsUp, ThumbsDown, MessageSquarePlus, Globe, ExternalLink
 } from 'lucide-react';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { useApiAuth, authFetch, apiAuthStore, safeJsonResponse } from '../services/apiAuth';
@@ -17,15 +17,36 @@ import { submitKemanFeedback, submitKnowledgeProposal } from '../services/kemanM
 import { KEMAN_SEAL_IMAGE_URL, KEMAN_SEAL_ANIMATED_GIF_URL } from '../utils/kemanSeal';
 import { KemanSealIntroModal } from './KemanSealIntroModal';
 import {
+  getEtapeLabel,
+  getInstrumentLabel,
+  PROTOCOLE_ETAPE_OPTIONS,
+  type ProtocoleEtapeTag,
+} from '../types/knowledge';
+import {
   getDefaultAttachmentPrompt,
   readChatMediaAttachment,
   type KemanMediaAttachment,
 } from '../utils/mediaAttachment';
 
+export interface AgentTraceInfo {
+  ragSources?: Array<{
+    title: string;
+    category: string;
+    instrument?: string;
+    etape_protocole?: string;
+    source?: string;
+    score?: number;
+  }>;
+  webSources?: Array<{ url: string; title?: string }>;
+  toolsInvoked?: string[];
+  protocolStep?: string;
+}
+
 interface ChatMessage {
   role: 'user' | 'model';
   content: string;
   attachment?: KemanMediaAttachment;
+  agentTrace?: AgentTraceInfo;
 }
 
 interface AIAgentChatProps {
@@ -62,6 +83,14 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
       return true;
     }
   });
+  const [enableWebSearch, setEnableWebSearch] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('voxart_enable_web_search') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const [protocolStep, setProtocolStep] = useState<'auto' | ProtocoleEtapeTag>('auto');
 
   const { isVerified, signInWithGoogle } = useFirebaseAuth();
   const [feedbackRatings, setFeedbackRatings] = useState<Record<number, 'up' | 'down'>>({});
@@ -77,6 +106,20 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
       } catch {}
       addToast(
         next ? 'Base de Connaissance activée pour le chat.' : 'Base de Connaissance désactivée pour le chat.',
+        'info'
+      );
+      return next;
+    });
+  };
+
+  const toggleWebSearch = () => {
+    setEnableWebSearch(prev => {
+      const next = !prev;
+      try {
+        localStorage.setItem('voxart_enable_web_search', String(next));
+      } catch {}
+      addToast(
+        next ? 'Veille web en temps réel activée.' : 'Veille web désactivée (corpus interne seul).',
         'info'
       );
       return next;
@@ -117,6 +160,7 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
         rating: 'up',
         userPrompt: getPrecedingUserPrompt(idx),
         modelReply,
+        ...(protocolStep !== 'auto' ? { etape_protocole: protocolStep } : {}),
       });
       setFeedbackRatings(prev => ({ ...prev, [idx]: 'up' }));
       addToast('Merci ! Avis positif enregistré.', 'success');
@@ -140,11 +184,13 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
         userPrompt,
         modelReply,
         correctionNote: correctionNote.trim(),
+        ...(protocolStep !== 'auto' ? { etape_protocole: protocolStep } : {}),
       });
       if (correctionNote.trim().length >= 10) {
         await submitKnowledgeProposal({
           title: `Correction : ${userPrompt.slice(0, 60)}`,
           category: 'axes',
+          ...(protocolStep !== 'auto' ? { etape_protocole: protocolStep } : {}),
           content: correctionNote.trim(),
           sourceType: 'correction',
           originalQuestion: userPrompt,
@@ -259,10 +305,24 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
     const effectiveKey = (centralizedKey && centralizedKey.trim()) || (apiKey && apiKey.trim()) || apiAuthStore.getKey();
 
     try {
-      let knowledgeContext: Array<{ title: string; category: string; content: string; referenceImage?: string }> = [];
+      let knowledgeContext: Array<{
+        title: string;
+        category: string;
+        instrument?: string;
+        etape_protocole?: string;
+        source?: string;
+        score?: number;
+        content: string;
+        referenceImage?: string;
+      }> = [];
       if (useKnowledgeBase && query) {
         try {
-          knowledgeContext = await retrieveKnowledgeContext(query, effectiveKey, 3);
+          knowledgeContext = await retrieveKnowledgeContext(
+            query,
+            effectiveKey,
+            3,
+            protocolStep !== 'auto' ? { etape_protocole: protocolStep } : undefined
+          );
         } catch {
           knowledgeContext = [];
         }
@@ -270,13 +330,15 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
 
       const res = await authFetch('/api/chat', {
         method: 'POST',
-        headers: { 
+        headers: {
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({
           messages: newMessages,
           currentText: currentText,
           knowledgeContext,
+          enableWebSearch,
+          protocolStep,
           apiKey: effectiveKey
         })
       }, effectiveKey);
@@ -286,7 +348,14 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
         throw new Error(data.error || 'Erreur lors de la communication avec l\'agent IA.');
       }
 
-      setMessages([...newMessages, { role: 'model', content: data.reply }]);
+      setMessages([
+        ...newMessages,
+        {
+          role: 'model',
+          content: data.reply,
+          agentTrace: data.agentTrace,
+        }
+      ]);
     } catch (err: any) {
       console.error("Chat error:", err);
       const rawMsg = err.message || "Impossible de joindre l'agent IA.";
@@ -419,6 +488,19 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
                 <span>{useKnowledgeBase ? 'Base ON' : 'Base OFF'}</span>
               </button>
               <button
+                type="button"
+                onClick={toggleWebSearch}
+                className={`px-2 py-1 rounded-lg text-[10px] font-semibold flex items-center gap-1 transition-all border ${
+                  enableWebSearch
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/25'
+                    : 'bg-transparent text-[#6c7086] border-transparent hover:bg-white/10 hover:text-[#a6adc8]'
+                }`}
+                title={enableWebSearch ? 'Veille Web activée (après priorité RAG interne)' : 'Veille Web coupée (corpus interne uniquement)'}
+              >
+                <Globe className="w-3 h-3" />
+                <span>{enableWebSearch ? 'Web ON' : 'Web OFF'}</span>
+              </button>
+              <button
                 onClick={() => setShowKeyConfig(prev => !prev)}
                 className={`p-1.5 rounded-lg transition-all ${
                   showKeyConfig ? 'bg-[#89b4fa]/20 text-[#89b4fa]' : 'hover:bg-white/10 text-[#a6adc8] hover:text-white'
@@ -444,6 +526,22 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
+          </div>
+
+          {/* Barre compacte Protocole RidiaLArt en 4 étapes */}
+          <div className="px-3 py-1.5 bg-[#11111b] border-b border-[#313244] flex items-center justify-between gap-2 text-[10px]">
+            <span className="text-[#a6adc8] font-semibold whitespace-nowrap">Protocole 4 étapes :</span>
+            <select
+              value={protocolStep}
+              onChange={(e) => setProtocolStep(e.target.value as 'auto' | ProtocoleEtapeTag)}
+              aria-label="Étape du protocole RidiaLArt"
+              className="flex-1 max-w-[235px] px-2 py-1 rounded-lg bg-[#1e1e2e] border border-[#313244] text-[#cdd6f4] text-[10px] font-medium focus:outline-none focus:border-[#89b4fa]"
+            >
+              <option value="auto">Auto (Keman orchestre l&apos;étape)</option>
+              {PROTOCOLE_ETAPE_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>{opt.shortLabel}</option>
+              ))}
+            </select>
           </div>
 
           {/* Inline Centralized Key Configuration Panel */}
@@ -625,6 +723,64 @@ export const AIAgentChat: React.FC<AIAgentChatProps> = ({
                           </div>
                         )}
                       </div>
+
+                      {/* Traçabilité obligatoire : Base interne validée vs Sources Web externes */}
+                      {msg.role === 'model' && msg.agentTrace && (
+                        (msg.agentTrace.ragSources?.length || 0) > 0 ||
+                        (msg.agentTrace.webSources?.length || 0) > 0 ||
+                        (msg.agentTrace.toolsInvoked?.length || 0) > 0
+                      ) && (
+                        <div className="p-2 rounded-xl bg-[#181825] border border-[#313244] space-y-1.5 text-[10px]">
+                          {(msg.agentTrace.ragSources?.length || 0) > 0 && (
+                            <div className="flex flex-wrap items-center gap-1">
+                              <span className="text-[#89b4fa] font-bold">Corpus RidiaLArt :</span>
+                              {msg.agentTrace.ragSources!.map((s, sIdx) => (
+                                <span
+                                  key={sIdx}
+                                  className="px-1.5 py-0.5 rounded bg-[#89b4fa]/15 text-[#cdd6f4] border border-[#89b4fa]/30 truncate max-w-[200px]"
+                                  title={`${s.title} (${getInstrumentLabel(s.instrument)} · ${getEtapeLabel(s.etape_protocole)})`}
+                                >
+                                  {s.title}
+                                  {s.instrument && s.instrument !== 'aucun' ? ` · ${getInstrumentLabel(s.instrument)}` : ''}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                          {(() => {
+                            const safeWeb = (msg.agentTrace.webSources || []).filter(
+                              (w) => typeof w.url === 'string' && /^https:\/\//i.test(w.url)
+                            );
+                            if (safeWeb.length === 0) return null;
+                            return (
+                              <div className="flex flex-wrap items-center gap-1">
+                                <span className="text-emerald-300 font-bold">Sources Web externes :</span>
+                                {safeWeb.map((w, wIdx) => (
+                                  <a
+                                    key={wIdx}
+                                    href={w.url}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-200 border border-emerald-500/30 hover:bg-emerald-500/25 truncate max-w-[190px]"
+                                  >
+                                    <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                                    <span className="truncate">{w.title || w.url}</span>
+                                  </a>
+                                ))}
+                              </div>
+                            );
+                          })()}
+                          {(msg.agentTrace.toolsInvoked?.length || 0) > 0 && (
+                            <div className="flex flex-wrap items-center gap-1 text-[9px] text-[#6c7086] font-mono">
+                              <span>Outils :</span>
+                              {msg.agentTrace.toolsInvoked!.map((tool, tIdx) => (
+                                <span key={tIdx} className="px-1.5 py-0.5 rounded bg-[#11111b] border border-[#313244] text-[#a6adc8]">
+                                  {tool}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                       {/* Discrete Buttons Row */}
                       {msg.role === 'model' && (

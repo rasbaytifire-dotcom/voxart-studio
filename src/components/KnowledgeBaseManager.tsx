@@ -8,7 +8,7 @@ import {
   BookOpen, Upload, Download, Trash2, RefreshCw, Sparkles, FileText, 
   CheckCircle2, AlertCircle, Search, Database, Cpu, Layers,
   ShieldCheck, LogIn, LogOut, Check, X, ThumbsUp, ThumbsDown, Clock, Image as ImageIcon,
-  Eye, Copy, Edit3, Save
+  Eye, Copy, Edit3, Save, Music, Film, Scale, FileJson
 } from 'lucide-react';
 import { db, ensureAuth, isCloudOnline, useFirebaseAuth } from '../firebase';
 import { collection, addDoc, getDocs, deleteDoc, doc, limit, query, serverTimestamp, updateDoc, where } from 'firebase/firestore';
@@ -16,6 +16,7 @@ import { apiAuthStore, authFetch, safeJsonResponse } from '../services/apiAuth';
 import { copyTextToClipboard } from '../utils/clipboard';
 import {
   extractQueryTokens,
+  findPotentialKnowledgeDuplicates,
   invalidateKnowledgeCache,
   isFallbackUniformVector,
   rankKnowledgeChunks,
@@ -24,18 +25,41 @@ import { KEMAN_SEAL_ANIMATED_GIF_URL } from '../utils/kemanSeal';
 import { KemanSealIntroModal } from './KemanSealIntroModal';
 import { compressReferenceImageFile, isValidReferenceImageUri } from '../utils/referenceImage';
 import {
+  compressReferenceAudioFile,
+  isValidReferenceAudioUri,
+  isValidReferenceVideoUri,
+} from '../utils/referenceMedia';
+import {
   approveSubmissionAdmin,
+  buildAdminDatasetJsonl,
   deleteSubmissionItem,
   fetchFeedbackAdmin,
   fetchSubmissions,
   formatFirestoreTimestamp,
   promoteFeedbackToKnowledgeAdmin,
   rejectSubmissionAdmin,
+  setSubmissionAnalyzingAdmin,
   submitKnowledgeProposal,
   updateFeedbackStatusAdmin,
   type KemanFeedbackItem,
   type KnowledgeSubmissionItem,
 } from '../services/kemanModeration';
+import {
+  getEtapeLabel,
+  getInstrumentLabel,
+  getSourceLabel,
+  inferKnowledgeMetadataHeuristic,
+  INSTRUMENT_OPTIONS,
+  normalizeEtapeProtocole,
+  normalizeInstrumentTag,
+  normalizeMediaType,
+  PROTOCOLE_ETAPE_OPTIONS,
+  SUBMISSION_STATUS_LABELS,
+  type KemanInstrumentTag,
+  type KnowledgeMediaType,
+  type ProtocoleEtapeTag,
+  type SubmissionStatusTag,
+} from '../types/knowledge';
 import { KEMAN_STARTER_KNOWLEDGE_PACK } from '../data/kemanStarterPack.ts';
 import { AXES_FONDATEURS_COMPREHENSIVE } from '../data/knowledge/axesFondateurs.ts';
 import { ORGANOLOGIE_APPROFONDIE } from '../data/knowledge/organologieApprofondie.ts';
@@ -48,8 +72,17 @@ interface KnowledgeChunkItem {
   id: string;
   title: string;
   category: string;
+  instrument: KemanInstrumentTag;
+  etape_protocole: ProtocoleEtapeTag;
+  statut_validation?: 'valide' | 'archive';
+  source?: string;
+  mediaType?: KnowledgeMediaType;
   content: string;
+  originalContent?: string;
+  reviewNote?: string;
   referenceImage?: string;
+  referenceAudio?: string;
+  referenceVideoUrl?: string;
   embedding: number[];
   createdAt?: string;
   status: 'indexed' | 'pending' | 'error';
@@ -77,17 +110,35 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
   const [isUploading, setIsUploading] = useState<boolean>(false);
   const [docTitle, setDocTitle] = useState<string>('');
   const [docCategory, setDocCategory] = useState<string>('organologie');
+  const [docInstrument, setDocInstrument] = useState<KemanInstrumentTag>('aucun');
+  const [docEtape, setDocEtape] = useState<ProtocoleEtapeTag>('transversal');
   const [docContent, setDocContent] = useState<string>('');
   const [docReferenceImage, setDocReferenceImage] = useState<string | null>(null);
+  const [docReferenceAudio, setDocReferenceAudio] = useState<string | null>(null);
+  const [docReferenceVideoUrl, setDocReferenceVideoUrl] = useState<string>('');
   const [isAnalyzingImage, setIsAnalyzingImage] = useState<boolean>(false);
+  const [isCompressingAudio, setIsCompressingAudio] = useState<boolean>(false);
+  const [isPreAnalyzing, setIsPreAnalyzing] = useState<boolean>(false);
+  const [preAnalysisResult, setPreAnalysisResult] = useState<{
+    summary: string;
+    conflictWarning: string;
+    duplicateWarning: string;
+    judgeScore?: number;
+    judgeVerdict?: string;
+    suggestions: string[];
+  } | null>(null);
   const [lightboxImage, setLightboxImage] = useState<{ src: string; title: string } | null>(null);
   const [readingChunk, setReadingChunk] = useState<KnowledgeChunkItem | null>(null);
   const [isEditingChunk, setIsEditingChunk] = useState<boolean>(false);
   const [editTitle, setEditTitle] = useState<string>('');
   const [editCategory, setEditCategory] = useState<string>('organologie');
+  const [editInstrument, setEditInstrument] = useState<KemanInstrumentTag>('aucun');
+  const [editEtape, setEditEtape] = useState<ProtocoleEtapeTag>('transversal');
   const [editContent, setEditContent] = useState<string>('');
   const [isSavingChunkEdit, setIsSavingChunkEdit] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [filterInstrument, setFilterInstrument] = useState<string>('all');
+  const [filterEtape, setFilterEtape] = useState<string>('all');
   const [testResult, setTestResult] = useState<string | null>(null);
   const [isTestingRag, setIsTestingRag] = useState<boolean>(false);
   const { authReady, isVerified, isAdmin, displayName, signInWithGoogle, signOutUser } = useFirebaseAuth();
@@ -97,6 +148,18 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
   const [submissions, setSubmissions] = useState<KnowledgeSubmissionItem[]>([]);
   const [feedbackItems, setFeedbackItems] = useState<KemanFeedbackItem[]>([]);
   const [moderationTab, setModerationTab] = useState<'submissions' | 'feedback'>('submissions');
+  const [submissionStatusFilter, setSubmissionStatusFilter] = useState<'all' | SubmissionStatusTag>('all');
+  const [editingSubId, setEditingSubId] = useState<string | null>(null);
+  const [subEditDraft, setSubEditDraft] = useState<{
+    title: string;
+    category: string;
+    instrument: KemanInstrumentTag;
+    etape_protocole: ProtocoleEtapeTag;
+    content: string;
+    reviewNote: string;
+  } | null>(null);
+  const [rejectingSubId, setRejectingSubId] = useState<string | null>(null);
+  const [rejectMotif, setRejectMotif] = useState<string>('');
   const [isLoadingModeration, setIsLoadingModeration] = useState<boolean>(false);
   const [busyModerationId, setBusyModerationId] = useState<string | null>(null);
   const fetchChunksSeqRef = useRef<number>(0);
@@ -114,21 +177,42 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
       }
       await ensureAuth();
       const q = isAdmin
-        ? query(collection(db, 'knowledge_chunks'), limit(100))
-        : query(collection(db, 'knowledge_chunks'), where('status', '==', 'indexed'), limit(100));
+        ? query(collection(db, 'knowledge_chunks'), limit(200))
+        : query(collection(db, 'knowledge_chunks'), where('status', '==', 'indexed'), limit(200));
       const snapshot = await getDocs(q);
       if (seq !== fetchChunksSeqRef.current) return;
       const items: KnowledgeChunkItem[] = [];
       snapshot.forEach((docSnap) => {
         const data = docSnap.data();
+        const title = data.title || 'Sans titre';
+        const content = data.content || '';
+        const category = data.category || 'general';
+        const refImg = typeof data.referenceImage === 'string' && data.referenceImage.trim() ? data.referenceImage.trim() : undefined;
+        const refAud = typeof data.referenceAudio === 'string' && data.referenceAudio.trim() ? data.referenceAudio.trim() : undefined;
+        const refVid = typeof data.referenceVideoUrl === 'string' && data.referenceVideoUrl.trim() ? data.referenceVideoUrl.trim() : undefined;
+        const inferred = inferKnowledgeMetadataHeuristic({
+          title,
+          content,
+          category,
+          hasImage: Boolean(refImg),
+          hasAudio: Boolean(refAud),
+          hasVideo: Boolean(refVid),
+        });
         items.push({
           id: docSnap.id,
-          title: data.title || 'Sans titre',
-          category: data.category || 'general',
-          content: data.content || '',
-          ...(typeof data.referenceImage === 'string' && data.referenceImage.trim()
-            ? { referenceImage: data.referenceImage.trim() }
-            : {}),
+          title,
+          category,
+          instrument: normalizeInstrumentTag(data.instrument || inferred.instrument),
+          etape_protocole: normalizeEtapeProtocole(data.etape_protocole || inferred.etape_protocole),
+          statut_validation: data.statut_validation === 'archive' ? 'archive' : 'valide',
+          source: typeof data.source === 'string' ? data.source : 'doctrine_ridialart',
+          mediaType: normalizeMediaType(data.mediaType || inferred.mediaType),
+          content,
+          ...(typeof data.originalContent === 'string' ? { originalContent: data.originalContent } : {}),
+          ...(typeof data.reviewNote === 'string' ? { reviewNote: data.reviewNote } : {}),
+          ...(refImg ? { referenceImage: refImg } : {}),
+          ...(refAud ? { referenceAudio: refAud } : {}),
+          ...(refVid ? { referenceVideoUrl: refVid } : {}),
           embedding: data.embedding || [],
           createdAt: formatFirestoreTimestamp(data.createdAt),
           status: data.status || 'indexed'
@@ -138,12 +222,16 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
     } catch (e: any) {
       if (seq !== fetchChunksSeqRef.current) return;
       console.warn("Error fetching knowledge chunks from Firestore:", e);
-      // Fallback local mock items if offline or rules block
       setChunks([
         {
           id: 'chunk-default-1',
           title: 'Kora Holographique - Organologie',
           category: 'organologie',
+          instrument: 'kora',
+          etape_protocole: '1_observation',
+          statut_validation: 'valide',
+          source: 'doctrine_ridialart',
+          mediaType: 'text',
           content: 'Calebasse évidée, peau de vache, clous bronze (tanka), manche ébène (falos), 21 cordes holographiques. Traitement : circuits intégrés cyan lumineux gravés.',
           embedding: [],
           createdAt: new Date().toISOString(),
@@ -153,6 +241,11 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
           id: 'chunk-default-2',
           title: 'Polyrythmie Plastique - Axes Fondateurs',
           category: 'axes',
+          instrument: 'multi',
+          etape_protocole: '3_synesthesie',
+          statut_validation: 'valide',
+          source: 'doctrine_ridialart',
+          mediaType: 'text',
           content: 'Transposition plastique des musiques sénégalaises (Sabar, Kora, Tama, Riti). Juxtaposition de motifs (Rabal, Bogolan) et de circuits imprimés.',
           embedding: [],
           createdAt: new Date().toISOString(),
@@ -311,6 +404,101 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
     }
   };
 
+  const handleReferenceAudioUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setIsCompressingAudio(true);
+    try {
+      const compressed = await compressReferenceAudioFile(file);
+      setDocReferenceAudio(compressed.dataUrl);
+      const rawTitle = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim();
+      if (rawTitle && !docTitle.trim()) {
+        setDocTitle(rawTitle.slice(0, 120));
+        autoFilledTitleRef.current = rawTitle.slice(0, 120);
+      }
+      addToast(
+        compressed.clipped
+          ? `Extrait audio compressé (${compressed.durationSec}s sur 18s max pour Firestore) !`
+          : `Audio de référence prêt (${compressed.durationSec}s).`,
+        'success'
+      );
+    } catch (err: any) {
+      addToast(err?.message || "Impossible de traiter cet extrait audio.", "error");
+    } finally {
+      setIsCompressingAudio(false);
+    }
+  };
+
+  const handleRunPreliminaryAnalysis = async () => {
+    if (!docTitle.trim() || !docContent.trim()) {
+      addToast("Renseignez d'abord un titre et un contenu pour lancer l'analyse.", "info");
+      return;
+    }
+    setIsPreAnalyzing(true);
+    const effectiveKey = (apiKey && apiKey.trim()) || apiAuthStore.getKey();
+    try {
+      const dups = await findPotentialKnowledgeDuplicates(docTitle.trim(), docContent.trim(), 3);
+      const duplicateWarning = dups.length > 0
+        ? `Proximité détectée avec : ${dups.map((d) => `« ${d.title} » (${d.score}%)`).join(', ')}`
+        : '';
+
+      const [analyzeRes, judgeRes] = await Promise.all([
+        authFetch('/api/analyze-submission', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: docTitle.trim(),
+            content: docContent.trim(),
+            category: docCategory,
+            instrument: docInstrument,
+            etape_protocole: docEtape,
+            existingSummaries: dups.map((d) => `${d.title} (${d.category})`),
+            apiKey: effectiveKey,
+          }),
+        }, effectiveKey),
+        authFetch('/api/judge-knowledge', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: docTitle.trim(),
+            content: docContent.trim(),
+            category: docCategory,
+            instrument: docInstrument,
+            etape_protocole: docEtape,
+            apiKey: effectiveKey,
+          }),
+        }, effectiveKey),
+      ]);
+
+      const analysisData = analyzeRes.ok ? await safeJsonResponse<any>(analyzeRes, 'pré-analyse') : null;
+      const judgeData = judgeRes.ok ? await safeJsonResponse<any>(judgeRes, 'modèle-juge') : null;
+
+      if (analysisData?.instrument) setDocInstrument(normalizeInstrumentTag(analysisData.instrument));
+      if (analysisData?.etape_protocole) setDocEtape(normalizeEtapeProtocole(analysisData.etape_protocole));
+      if (analysisData?.category) setDocCategory(String(analysisData.category));
+
+      const suggestions = [
+        ...(Array.isArray(analysisData?.improvementSuggestions) ? analysisData.improvementSuggestions : []),
+        ...(judgeData?.suggestedFix ? [String(judgeData.suggestedFix)] : []),
+      ].slice(0, 3);
+
+      setPreAnalysisResult({
+        summary: analysisData?.summary || judgeData?.summary || 'Métadonnées extraites.',
+        conflictWarning: analysisData?.conflictWarning || '',
+        duplicateWarning,
+        judgeScore: typeof judgeData?.score === 'number' ? judgeData.score : undefined,
+        judgeVerdict: judgeData?.verdict,
+        suggestions,
+      });
+      addToast('Pré-analyse, détection de doublons et score culturel terminés !', 'success');
+    } catch (err: any) {
+      addToast(err?.message || "Impossible de lancer la pré-analyse.", "error");
+    } finally {
+      setIsPreAnalyzing(false);
+    }
+  };
+
   // Submit and Index new document chunk (Admin) OR submit proposal (Contributor)
   const handleIndexDocument = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -334,22 +522,52 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
     setIsUploading(true);
     const validRefImg =
       docReferenceImage && isValidReferenceImageUri(docReferenceImage) ? docReferenceImage : undefined;
+    const validRefAud =
+      docReferenceAudio && isValidReferenceAudioUri(docReferenceAudio) ? docReferenceAudio : undefined;
+    const validRefVid =
+      docReferenceVideoUrl.trim() && isValidReferenceVideoUri(docReferenceVideoUrl.trim())
+        ? docReferenceVideoUrl.trim()
+        : undefined;
+
+    const inferred = inferKnowledgeMetadataHeuristic({
+      title: docTitle.trim(),
+      content: docContent.trim(),
+      category: docCategory,
+      hasImage: Boolean(validRefImg),
+      hasAudio: Boolean(validRefAud),
+      hasVideo: Boolean(validRefVid),
+    });
+    const finalInstrument = docInstrument !== 'aucun' ? docInstrument : inferred.instrument;
+    const finalEtape = docEtape !== 'transversal' ? docEtape : inferred.etape_protocole;
+    const finalMediaType = inferred.mediaType;
 
     try {
       if (!isAdmin) {
         await submitKnowledgeProposal({
           title: docTitle.trim(),
           category: docCategory,
+          instrument: finalInstrument,
+          etape_protocole: finalEtape,
+          source: 'contribution_communaute',
+          mediaType: finalMediaType,
           content: docContent.trim(),
           sourceType: 'proposal',
           referenceImage: validRefImg,
+          referenceAudio: validRefAud,
+          referenceVideoUrl: validRefVid,
+          preliminaryAnalysis: preAnalysisResult?.summary,
+          duplicateWarning: preAnalysisResult?.duplicateWarning || preAnalysisResult?.conflictWarning || undefined,
+          judgeScore: preAnalysisResult?.judgeScore,
         });
         setDocTitle('');
         autoFilledTitleRef.current = '';
         setDocContent('');
         setDocReferenceImage(null);
+        setDocReferenceAudio(null);
+        setDocReferenceVideoUrl('');
+        setPreAnalysisResult(null);
         await refreshModerationData();
-        addToast("Proposition envoyée ! Elle intégrera Keman AI après validation par l'administrateur.", "success");
+        addToast("Proposition envoyée dans le sas ! Elle intégrera Keman AI après validation admin.", "success");
         return;
       }
 
@@ -379,14 +597,19 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
       const docPayload: Record<string, unknown> = {
         title: docTitle.trim().slice(0, 200),
         category: docCategory,
+        instrument: finalInstrument,
+        etape_protocole: finalEtape,
+        statut_validation: 'valide',
+        source: 'validation_admin',
+        mediaType: finalMediaType,
         content: docContent.trim().slice(0, 20000),
         embedding,
         createdAt: serverTimestamp(),
         status: 'indexed',
       };
-      if (validRefImg) {
-        docPayload.referenceImage = validRefImg;
-      }
+      if (validRefImg) docPayload.referenceImage = validRefImg;
+      if (validRefAud) docPayload.referenceAudio = validRefAud;
+      if (validRefVid) docPayload.referenceVideoUrl = validRefVid;
 
       const docRef = await addDoc(collection(db, 'knowledge_chunks'), docPayload);
       
@@ -394,8 +617,15 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
         id: docRef.id,
         title: docTitle.trim(),
         category: docCategory,
+        instrument: finalInstrument,
+        etape_protocole: finalEtape,
+        statut_validation: 'valide',
+        source: 'validation_admin',
+        mediaType: finalMediaType,
         content: docContent.trim(),
         ...(validRefImg ? { referenceImage: validRefImg } : {}),
+        ...(validRefAud ? { referenceAudio: validRefAud } : {}),
+        ...(validRefVid ? { referenceVideoUrl: validRefVid } : {}),
         embedding,
         createdAt: nowIso,
         status: 'indexed'
@@ -405,13 +635,11 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
       autoFilledTitleRef.current = '';
       setDocContent('');
       setDocReferenceImage(null);
+      setDocReferenceAudio(null);
+      setDocReferenceVideoUrl('');
+      setPreAnalysisResult(null);
       invalidateKnowledgeCache();
-      addToast(
-        validRefImg
-          ? "Fiche et image de référence publiées dans Keman AI !"
-          : "Document indexé et publié dans Keman AI !",
-        "success"
-      );
+      addToast("Fiche multimodale et métadonnées publiées dans Keman AI !", "success");
     } catch (e: any) {
       console.error("Firestore index error:", e);
       addToast("Erreur : " + (e.message || "Permissions insuffisantes"), "error");
@@ -442,6 +670,8 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
     setReadingChunk(chunk);
     setEditTitle(chunk.title);
     setEditCategory(chunk.category);
+    setEditInstrument(chunk.instrument || 'aucun');
+    setEditEtape(chunk.etape_protocole || 'transversal');
     setEditContent(chunk.content);
     setIsEditingChunk(startInEdit && isAdmin);
   };
@@ -488,6 +718,9 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
         await updateDoc(doc(db, 'knowledge_chunks', readingChunk.id), {
           title: nextTitle,
           category: nextCategory,
+          instrument: editInstrument,
+          etape_protocole: editEtape,
+          statut_validation: 'valide',
           content: nextContent,
           embedding: nextEmbedding,
           status: 'indexed',
@@ -498,6 +731,8 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
         ...readingChunk,
         title: nextTitle,
         category: nextCategory,
+        instrument: editInstrument,
+        etape_protocole: editEtape,
         content: nextContent,
         embedding: nextEmbedding,
       };
@@ -722,7 +957,17 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
     try {
       const rawText = await file.text();
       const parsed = JSON.parse(rawText);
-      const rawItems: Array<{ title: string; category: string; content: string; referenceImage?: string; embedding?: number[]; createdAt?: string }> = [];
+      const rawItems: Array<{
+        title: string;
+        category: string;
+        content: string;
+        instrument?: string;
+        etape_protocole?: string;
+        mediaType?: string;
+        referenceImage?: string;
+        embedding?: number[];
+        createdAt?: string;
+      }> = [];
 
       const pushNormalizedItem = (item: any) => {
         const title = typeof item?.title === 'string' ? item.title.trim() : '';
@@ -741,6 +986,9 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
           title,
           category: normalizeImportedCategory(item?.category),
           content,
+          ...(typeof item?.instrument === 'string' ? { instrument: item.instrument } : {}),
+          ...(typeof item?.etape_protocole === 'string' ? { etape_protocole: item.etape_protocole } : {}),
+          ...(typeof item?.mediaType === 'string' ? { mediaType: item.mediaType } : {}),
           ...(referenceImage ? { referenceImage } : {}),
           embedding: Array.isArray(item?.embedding) ? item.embedding : undefined,
           createdAt: typeof item?.createdAt === 'string' ? item.createdAt : undefined,
@@ -866,12 +1114,27 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
 
         const createdAt = typeof item.createdAt === 'string' ? item.createdAt : new Date().toISOString();
         const validRefImg = isValidReferenceImageUri(item.referenceImage) ? item.referenceImage : undefined;
+        const inferredMeta = inferKnowledgeMetadataHeuristic({
+          title,
+          content,
+          category,
+          hasImage: Boolean(validRefImg),
+        });
+        const instTag = item.instrument ? normalizeInstrumentTag(item.instrument) : inferredMeta.instrument;
+        const etapeTag = item.etape_protocole ? normalizeEtapeProtocole(item.etape_protocole) : inferredMeta.etape_protocole;
+        const mediaTag = item.mediaType ? normalizeMediaType(item.mediaType) : inferredMeta.mediaType;
+
         let docId = `imported-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         if (cloudReady && isAdmin) {
           try {
             const chunkPayload: Record<string, unknown> = {
               title: title.slice(0, 200),
               category,
+              instrument: instTag,
+              etape_protocole: etapeTag,
+              statut_validation: 'valide',
+              source: 'doctrine_ridialart',
+              mediaType: mediaTag,
               content: content.slice(0, 20000),
               embedding,
               createdAt: serverTimestamp(),
@@ -892,6 +1155,11 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
           id: docId,
           title,
           category,
+          instrument: instTag,
+          etape_protocole: etapeTag,
+          statut_validation: 'valide',
+          source: 'doctrine_ridialart',
+          mediaType: mediaTag,
           content,
           ...(validRefImg ? { referenceImage: validRefImg } : {}),
           embedding,
@@ -960,12 +1228,22 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
         }
 
         const nowIso = new Date().toISOString();
+        const inferredMeta = inferKnowledgeMetadataHeuristic({
+          title: item.title,
+          content: item.content,
+          category: item.category,
+        });
         let docId = `keman-pack-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         if (cloudReady && isAdmin) {
           try {
             const docRef = await addDoc(collection(db, 'knowledge_chunks'), {
               title: item.title,
               category: item.category,
+              instrument: inferredMeta.instrument,
+              etape_protocole: inferredMeta.etape_protocole,
+              statut_validation: 'valide',
+              source: 'starter_pack',
+              mediaType: 'text',
               content: item.content,
               embedding,
               createdAt: serverTimestamp(),
@@ -982,6 +1260,11 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
           id: docId,
           title: item.title,
           category: item.category,
+          instrument: inferredMeta.instrument,
+          etape_protocole: inferredMeta.etape_protocole,
+          statut_validation: 'valide',
+          source: 'starter_pack',
+          mediaType: 'text',
           content: item.content,
           embedding,
           createdAt: nowIso,
@@ -1002,11 +1285,109 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
     }
   };
 
-  const handleApproveSubmission = async (sub: KnowledgeSubmissionItem) => {
+  const handleStartSubmissionAnalysis = async (sub: KnowledgeSubmissionItem) => {
+    setBusyModerationId(sub.id);
+    const effectiveKey = (apiKey && apiKey.trim()) || apiAuthStore.getKey();
+    try {
+      const dups = await findPotentialKnowledgeDuplicates(sub.title, sub.content, 3);
+      const duplicateWarning = dups.length > 0
+        ? `Similitude détectée : ${dups.map((d) => `« ${d.title} » (${d.score}%)`).join(', ')}`
+        : '';
+
+      const [anRes, judgeRes] = await Promise.all([
+        authFetch('/api/analyze-submission', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: sub.title,
+            content: sub.content,
+            category: sub.category,
+            instrument: sub.instrument,
+            etape_protocole: sub.etape_protocole,
+            existingSummaries: dups.map((d) => `${d.title} (${d.category})`),
+            apiKey: effectiveKey,
+          }),
+        }, effectiveKey),
+        authFetch('/api/judge-knowledge', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: sub.title,
+            content: sub.content,
+            category: sub.category,
+            instrument: sub.instrument,
+            etape_protocole: sub.etape_protocole,
+            apiKey: effectiveKey,
+          }),
+        }, effectiveKey),
+      ]);
+
+      const anData = anRes.ok ? await safeJsonResponse<any>(anRes, 'analyse soumission') : null;
+      const judgeData = judgeRes.ok ? await safeJsonResponse<any>(judgeRes, 'modèle-juge') : null;
+
+      const summaryParts = [
+        anData?.summary,
+        judgeData?.summary,
+        anData?.conflictWarning ? `Conflit potentiel : ${anData.conflictWarning}` : '',
+        judgeData?.suggestedFix ? `Conseil : ${judgeData.suggestedFix}` : '',
+      ].filter(Boolean);
+
+      await setSubmissionAnalyzingAdmin(sub.id, {
+        preliminaryAnalysis: summaryParts.join(' | ').slice(0, 3000),
+        duplicateWarning: (duplicateWarning || anData?.conflictWarning || '').slice(0, 500),
+        judgeScore: typeof judgeData?.score === 'number' ? judgeData.score : undefined,
+        instrument: anData?.instrument ? normalizeInstrumentTag(anData.instrument) : sub.instrument,
+        etape_protocole: anData?.etape_protocole ? normalizeEtapeProtocole(anData.etape_protocole) : sub.etape_protocole,
+        category: anData?.category || sub.category,
+      });
+
+      addToast(`"${sub.title}" placé en analyse (Score Juge : ${judgeData?.score ?? 'N/A'}/100).`, 'info');
+      await refreshModerationData();
+    } catch (err: any) {
+      addToast(err?.message || "Erreur pendant l'analyse.", 'error');
+    } finally {
+      setBusyModerationId(null);
+    }
+  };
+
+  const handleOpenSubEdit = (sub: KnowledgeSubmissionItem) => {
+    if (editingSubId === sub.id) {
+      setEditingSubId(null);
+      setSubEditDraft(null);
+      return;
+    }
+    setRejectingSubId(null);
+    setEditingSubId(sub.id);
+    setSubEditDraft({
+      title: sub.title,
+      category: sub.category,
+      instrument: sub.instrument,
+      etape_protocole: sub.etape_protocole,
+      content: sub.content,
+      reviewNote: sub.reviewNote || 'Corrigé et validé par l’administrateur',
+    });
+  };
+
+  const handleApproveSubmission = async (sub: KnowledgeSubmissionItem, useDraft = false) => {
     setBusyModerationId(sub.id);
     try {
-      await approveSubmissionAdmin(sub, apiKey);
-      addToast(`"${sub.title}" validé et ajouté à Keman AI !`, 'success');
+      await approveSubmissionAdmin(
+        sub,
+        apiKey,
+        useDraft && subEditDraft
+          ? {
+              title: subEditDraft.title,
+              category: subEditDraft.category,
+              instrument: subEditDraft.instrument,
+              etape_protocole: subEditDraft.etape_protocole,
+              content: subEditDraft.content,
+              reviewNote: subEditDraft.reviewNote,
+            }
+          : undefined
+      );
+      setEditingSubId(null);
+      setSubEditDraft(null);
+      addToast(`"${useDraft && subEditDraft ? subEditDraft.title : sub.title}" validé et indexé dans Keman AI !`, 'success');
       await Promise.all([fetchKnowledgeChunks(), refreshModerationData()]);
     } catch (err: any) {
       addToast(err?.message || 'Erreur lors de la validation.', 'error');
@@ -1015,14 +1396,20 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
     }
   };
 
-  const handleRejectSubmission = async (sub: KnowledgeSubmissionItem) => {
+  const handleConfirmRejectSubmission = async (sub: KnowledgeSubmissionItem) => {
+    if (rejectMotif.trim().length < 3) {
+      addToast('Saisissez un motif court (3+ caractères) pour nourrir les données d’apprentissage.', 'info');
+      return;
+    }
     setBusyModerationId(sub.id);
     try {
-      await rejectSubmissionAdmin(sub.id);
-      addToast('Proposition refusée.', 'info');
+      await rejectSubmissionAdmin(sub.id, rejectMotif.trim());
+      setRejectingSubId(null);
+      setRejectMotif('');
+      addToast('Proposition rejetée avec motif enregistré pour le dataset JSONL.', 'info');
       await refreshModerationData();
     } catch (err: any) {
-      addToast(err?.message || 'Erreur lors du refus.', 'error');
+      addToast(err?.message || 'Erreur lors du rejet.', 'error');
     } finally {
       setBusyModerationId(null);
     }
@@ -1069,8 +1456,35 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
     }
   };
 
+  const handleExportAdminJsonl = () => {
+    const { jsonl, stats } = buildAdminDatasetJsonl(
+      uniqueSubmissions,
+      uniqueFeedbackItems,
+      chunks
+    );
+    if (!jsonl.trim()) {
+      addToast('Aucune donnée validée ou décision modération à exporter en JSONL.', 'info');
+      return;
+    }
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    triggerDownload(
+      jsonl,
+      `keman-ai-dataset-rd-${dateStamp}.jsonl`,
+      'application/x-ndjson;charset=utf-8'
+    );
+    addToast(
+      `Dataset JSONL R&D prêt (${stats.total} lignes : ${stats.submissions} décisions, ${stats.feedback} retours, ${stats.corpus} fiches).`,
+      'success'
+    );
+  };
+
   const uniqueSubmissions = useMemo(() => dedupeById(submissions), [submissions]);
   const uniqueFeedbackItems = useMemo(() => dedupeById(feedbackItems), [feedbackItems]);
+  const filteredSubmissions = useMemo(() => {
+    if (submissionStatusFilter === 'all') return uniqueSubmissions;
+    return uniqueSubmissions.filter((s) => s.status === submissionStatusFilter);
+  }, [uniqueSubmissions, submissionStatusFilter]);
+
   const missingStarterCount = useMemo(() => {
     const existingTitles = new Set(chunks.map(c => c.title.trim().toLowerCase()));
     return KEMAN_STARTER_KNOWLEDGE_PACK.filter(
@@ -1080,12 +1494,18 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
 
   const filteredChunks = useMemo(() => {
     const q = searchQuery.toLowerCase();
-    return dedupeById(chunks).filter(c =>
-      c.title.toLowerCase().includes(q) ||
-      c.content.toLowerCase().includes(q) ||
-      c.category.toLowerCase().includes(q)
-    );
-  }, [chunks, searchQuery]);
+    return dedupeById(chunks).filter(c => {
+      const matchesText =
+        !q ||
+        c.title.toLowerCase().includes(q) ||
+        c.content.toLowerCase().includes(q) ||
+        c.category.toLowerCase().includes(q) ||
+        (c.instrument || '').toLowerCase().includes(q);
+      const matchesInstr = filterInstrument === 'all' || c.instrument === filterInstrument;
+      const matchesEtape = filterEtape === 'all' || c.etape_protocole === filterEtape;
+      return matchesText && matchesInstr && matchesEtape;
+    });
+  }, [chunks, searchQuery, filterInstrument, filterEtape]);
 
   const [showSealIntro, setShowSealIntro] = useState(false);
 
@@ -1169,9 +1589,9 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
             <CheckCircle2 className="w-5 h-5" />
           </div>
           <div>
-            <div className="text-[10px] text-[#a6adc8] uppercase font-bold">File de Modération</div>
+            <div className="text-[10px] text-[#a6adc8] uppercase font-bold">Sas Human-in-the-Loop</div>
             <div className="text-sm font-bold text-emerald-400">
-              {submissions.filter(s => s.status === 'pending').length} en attente
+              {uniqueSubmissions.filter(s => s.status === 'en_attente' || s.status === 'en_analyse').length} à modérer
             </div>
           </div>
         </div>
@@ -1181,8 +1601,8 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
             <Cpu className="w-5 h-5" />
           </div>
           <div>
-            <div className="text-[10px] text-[#a6adc8] uppercase font-bold">Mode Participatif</div>
-            <div className="text-xs font-bold text-[#89b4fa]">Sécurisé ✓</div>
+            <div className="text-[10px] text-[#a6adc8] uppercase font-bold">Dataset & Gouvernance</div>
+            <div className="text-xs font-bold text-[#89b4fa]">4 états + Export JSONL ✓</div>
           </div>
         </div>
       </div>
@@ -1193,15 +1613,15 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
             <h2 className="text-sm font-bold text-amber-300 flex items-center gap-2">
               <ShieldCheck className="w-4 h-4" />
-              <span>Espace Modération Administrateur</span>
+              <span>Sas de Modération Administrateur (4 états)</span>
             </h2>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <button
                 type="button"
                 onClick={() => setModerationTab('submissions')}
                 className={`px-3 py-1 rounded-lg text-xs font-bold ${moderationTab === 'submissions' ? 'bg-amber-500 text-[#11111b]' : 'bg-[#313244] text-[#cdd6f4]'}`}
               >
-                Propositions ({submissions.filter(s => s.status === 'pending').length})
+                Propositions ({uniqueSubmissions.filter(s => s.status === 'en_attente' || s.status === 'en_analyse').length})
               </button>
               <button
                 type="button"
@@ -1209,6 +1629,15 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
                 className={`px-3 py-1 rounded-lg text-xs font-bold ${moderationTab === 'feedback' ? 'bg-amber-500 text-[#11111b]' : 'bg-[#313244] text-[#cdd6f4]'}`}
               >
                 Retours Chat ({feedbackItems.filter(f => f.status === 'new').length})
+              </button>
+              <button
+                type="button"
+                onClick={handleExportAdminJsonl}
+                className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 text-xs font-bold flex items-center gap-1"
+                title="Exporter le dataset R&D JSONL (entrée / critique / correction / validation / motif)"
+              >
+                <FileJson className="w-3.5 h-3.5" />
+                <span>JSONL R&D</span>
               </button>
               <button
                 type="button"
@@ -1222,68 +1651,262 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
             </div>
           </div>
 
+          {moderationTab === 'submissions' && (
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {(['all', 'en_attente', 'en_analyse', 'valide', 'rejete'] as const).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setSubmissionStatusFilter(st)}
+                  className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-colors ${
+                    submissionStatusFilter === st
+                      ? 'bg-[#89b4fa] text-[#11111b]'
+                      : 'bg-[#1e1e2e] text-[#a6adc8] hover:text-[#cdd6f4] border border-[#313244]'
+                  }`}
+                >
+                  {st === 'all'
+                    ? `Tous (${uniqueSubmissions.length})`
+                    : `${SUBMISSION_STATUS_LABELS[st]} (${uniqueSubmissions.filter(s => s.status === st).length})`}
+                </button>
+              ))}
+            </div>
+          )}
+
           {moderationTab === 'submissions' ? (
-            uniqueSubmissions.length === 0 ? (
-              <p className="text-xs text-[#a6adc8] italic">Aucune proposition utilisateur pour le moment.</p>
+            filteredSubmissions.length === 0 ? (
+              <p className="text-xs text-[#a6adc8] italic">Aucune proposition dans cet état pour le moment.</p>
             ) : (
-              <div className="space-y-2.5 max-h-[320px] overflow-y-auto pr-1">
-                {uniqueSubmissions.map((sub) => (
-                  <div key={sub.id} className="p-3.5 rounded-xl bg-[#1e1e2e] border border-[#313244] space-y-2">
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
-                            sub.status === 'pending' ? 'bg-amber-500/20 text-amber-300'
-                              : sub.status === 'approved' ? 'bg-emerald-500/20 text-emerald-300'
-                              : 'bg-red-500/20 text-red-300'
-                          }`}>
-                            {sub.status === 'pending' ? 'En attente' : sub.status === 'approved' ? 'Validé' : 'Refusé'}
-                          </span>
-                          <span className="text-[10px] text-[#89b4fa] font-mono">{sub.category}</span>
-                          <span className="text-[10px] text-[#a6adc8]">par {sub.authorName}</span>
+              <div className="space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
+                {filteredSubmissions.map((sub) => {
+                  const canModerate = sub.status === 'en_attente' || sub.status === 'en_analyse';
+                  const isEditingThis = editingSubId === sub.id && subEditDraft;
+                  const isRejectingThis = rejectingSubId === sub.id;
+
+                  return (
+                    <div key={sub.id} className="p-3.5 rounded-xl bg-[#1e1e2e] border border-[#313244] space-y-2.5">
+                      <div className="flex items-start justify-between gap-2 flex-wrap">
+                        <div>
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                              sub.status === 'en_attente' ? 'bg-amber-500/20 text-amber-300'
+                                : sub.status === 'en_analyse' ? 'bg-sky-500/20 text-sky-300'
+                                : sub.status === 'valide' ? 'bg-emerald-500/20 text-emerald-300'
+                                : 'bg-red-500/20 text-red-300'
+                            }`}>
+                              {SUBMISSION_STATUS_LABELS[sub.status]}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded text-[10px] bg-blue-500/15 text-[#89b4fa] font-mono">{sub.category}</span>
+                            {sub.instrument && sub.instrument !== 'aucun' && (
+                              <span className="px-1.5 py-0.5 rounded text-[10px] bg-purple-500/15 text-purple-300 font-semibold">
+                                {getInstrumentLabel(sub.instrument)}
+                              </span>
+                            )}
+                            {sub.etape_protocole && sub.etape_protocole !== 'transversal' && (
+                              <span className="px-1.5 py-0.5 rounded text-[10px] bg-amber-500/15 text-amber-200 font-semibold">
+                                {getEtapeLabel(sub.etape_protocole)}
+                              </span>
+                            )}
+                            {typeof sub.judgeScore === 'number' && (
+                              <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                sub.judgeScore >= 78 ? 'bg-emerald-500/15 text-emerald-300' : sub.judgeScore >= 50 ? 'bg-amber-500/15 text-amber-300' : 'bg-red-500/15 text-red-300'
+                              }`}>
+                                Juge : {sub.judgeScore}/100
+                              </span>
+                            )}
+                            <span className="text-[10px] text-[#a6adc8]">par {sub.authorName}</span>
+                          </div>
+                          <div className="text-xs font-bold text-[#cdd6f4] mt-1">{sub.title}</div>
                         </div>
-                        <div className="text-xs font-bold text-[#cdd6f4] mt-1">{sub.title}</div>
+
+                        {canModerate && (
+                          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleStartSubmissionAnalysis(sub)}
+                              disabled={busyModerationId === sub.id}
+                              className="px-2 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 text-[11px] font-bold flex items-center gap-1"
+                              title="Analyser métadonnées, doublons et score Modèle-Juge"
+                            >
+                              <Scale className="w-3 h-3" />
+                              <span>Analyser</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenSubEdit(sub)}
+                              disabled={busyModerationId === sub.id}
+                              className="px-2 py-1 rounded-lg bg-[#313244] hover:bg-[#45475a] text-[#89b4fa] text-[11px] font-bold flex items-center gap-1"
+                              title="Corriger puis approuver (archive l'entrée originale pour l'apprentissage)"
+                            >
+                              <Edit3 className="w-3 h-3" />
+                              <span>Corriger</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleApproveSubmission(sub, false)}
+                              disabled={busyModerationId === sub.id}
+                              className="px-2 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 text-[11px] font-bold flex items-center gap-1"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              <span>Valider</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingSubId(null);
+                                setRejectingSubId(isRejectingThis ? null : sub.id);
+                                setRejectMotif('');
+                              }}
+                              disabled={busyModerationId === sub.id}
+                              className="px-2 py-1 rounded-lg bg-red-500/20 hover:bg-red-500/30 text-red-300 text-[11px] font-bold flex items-center gap-1"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                              <span>Rejeter</span>
+                            </button>
+                          </div>
+                        )}
                       </div>
-                      {sub.status === 'pending' && (
-                        <div className="flex items-center gap-1.5 shrink-0">
+
+                      {sub.duplicateWarning && (
+                        <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-200">
+                          <strong>Doublon / Conflit :</strong> {sub.duplicateWarning}
+                        </div>
+                      )}
+                      {sub.preliminaryAnalysis && (
+                        <div className="p-2 rounded-lg bg-sky-500/10 border border-sky-500/25 text-[11px] text-sky-200">
+                          <strong>Pré-analyse IA :</strong> {sub.preliminaryAnalysis}
+                        </div>
+                      )}
+
+                      <p className="text-[11px] text-[#a6adc8] whitespace-pre-wrap">{sub.content}</p>
+
+                      {sub.reviewNote && (
+                        <div className="p-2 rounded-lg bg-[#11111b] border border-[#313244] text-[11px] text-[#cdd6f4]">
+                          <strong>Note / Motif admin :</strong> {sub.reviewNote}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        {sub.referenceImage && (
                           <button
                             type="button"
-                            onClick={() => handleApproveSubmission(sub)}
-                            disabled={busyModerationId === sub.id}
-                            className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 text-[11px] font-bold flex items-center gap-1"
+                            onClick={() => setLightboxImage({ src: sub.referenceImage!, title: sub.title })}
+                            className="inline-flex items-center gap-2 p-1.5 rounded-lg bg-[#11111b] border border-[#313244] hover:border-amber-400/50 transition-colors cursor-pointer"
                           >
-                            <Check className="w-3.5 h-3.5" />
-                            <span>Valider</span>
+                            <img src={sub.referenceImage} alt={sub.title} className="w-12 h-12 rounded object-cover" />
+                            <span className="text-[10px] text-amber-300 font-semibold pr-1">Image réf.</span>
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => handleRejectSubmission(sub)}
-                            disabled={busyModerationId === sub.id}
-                            className="px-2.5 py-1 rounded-lg bg-red-500/20 hover:bg-red-500/30 text-red-300 text-[11px] font-bold flex items-center gap-1"
+                        )}
+                        {sub.referenceAudio && (
+                          <div className="p-1.5 rounded-lg bg-[#11111b] border border-[#313244] flex items-center gap-2">
+                            <Music className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                            <audio controls src={sub.referenceAudio} className="h-7 max-w-[220px]" />
+                          </div>
+                        )}
+                        {sub.referenceVideoUrl && (
+                          <a
+                            href={sub.referenceVideoUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#11111b] border border-[#313244] text-[11px] text-[#89b4fa] hover:underline"
                           >
-                            <X className="w-3.5 h-3.5" />
-                            <span>Refuser</span>
-                          </button>
+                            <Film className="w-3.5 h-3.5" />
+                            <span>Vidéo de référence</span>
+                          </a>
+                        )}
+                      </div>
+
+                      {isEditingThis && subEditDraft && (
+                        <div className="p-3 rounded-xl bg-[#11111b] border border-[#89b4fa]/40 space-y-2.5">
+                          <div className="text-[11px] font-bold text-[#89b4fa]">
+                            Corriger puis Approuver (l’original sera conservé dans le dataset JSONL)
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                            <input
+                              type="text"
+                              value={subEditDraft.title}
+                              onChange={(e) => setSubEditDraft({ ...subEditDraft, title: e.target.value })}
+                              className="p-2 rounded-lg bg-[#1e1e2e] border border-[#313244] text-xs text-[#cdd6f4]"
+                              placeholder="Titre corrigé"
+                            />
+                            <select
+                              value={subEditDraft.instrument}
+                              onChange={(e) => setSubEditDraft({ ...subEditDraft, instrument: e.target.value as KemanInstrumentTag })}
+                              className="p-2 rounded-lg bg-[#1e1e2e] border border-[#313244] text-xs text-[#cdd6f4]"
+                            >
+                              {INSTRUMENT_OPTIONS.map((opt) => (
+                                <option key={opt.id} value={opt.id}>{opt.label}</option>
+                              ))}
+                            </select>
+                            <select
+                              value={subEditDraft.etape_protocole}
+                              onChange={(e) => setSubEditDraft({ ...subEditDraft, etape_protocole: e.target.value as ProtocoleEtapeTag })}
+                              className="p-2 rounded-lg bg-[#1e1e2e] border border-[#313244] text-xs text-[#cdd6f4]"
+                            >
+                              {PROTOCOLE_ETAPE_OPTIONS.map((opt) => (
+                                <option key={opt.id} value={opt.id}>{opt.label}</option>
+                              ))}
+                            </select>
+                          </div>
+                          <textarea
+                            rows={4}
+                            value={subEditDraft.content}
+                            onChange={(e) => setSubEditDraft({ ...subEditDraft, content: e.target.value })}
+                            className="w-full p-2 rounded-lg bg-[#1e1e2e] border border-[#313244] text-xs font-mono text-[#cdd6f4]"
+                          />
+                          <input
+                            type="text"
+                            value={subEditDraft.reviewNote}
+                            onChange={(e) => setSubEditDraft({ ...subEditDraft, reviewNote: e.target.value })}
+                            className="w-full p-2 rounded-lg bg-[#1e1e2e] border border-[#313244] text-xs text-[#cdd6f4]"
+                            placeholder="Note de correction admin..."
+                          />
+                          <div className="flex justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => { setEditingSubId(null); setSubEditDraft(null); }}
+                              className="px-2.5 py-1 rounded-lg bg-[#313244] text-[#cdd6f4] text-[11px]"
+                            >
+                              Annuler
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleApproveSubmission(sub, true)}
+                              disabled={busyModerationId === sub.id}
+                              className="px-3 py-1 rounded-lg bg-emerald-500 text-[#11111b] text-[11px] font-bold"
+                            >
+                              Corriger & Valider
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {isRejectingThis && (
+                        <div className="p-3 rounded-xl bg-[#11111b] border border-red-500/40 space-y-2">
+                          <label className="block text-[11px] font-bold text-red-300">
+                            Motif court de rejet (obligatoire — conservé pour l’apprentissage IA) :
+                          </label>
+                          <div className="flex gap-2">
+                            <input
+                              type="text"
+                              value={rejectMotif}
+                              onChange={(e) => setRejectMotif(e.target.value)}
+                              placeholder="Ex: Confusion kora/xalam, posture inexacte, doublon existant..."
+                              className="flex-1 p-2 rounded-lg bg-[#1e1e2e] border border-[#313244] text-xs text-[#cdd6f4]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleConfirmRejectSubmission(sub)}
+                              disabled={busyModerationId === sub.id}
+                              className="px-3 py-1.5 rounded-lg bg-red-500 text-white text-[11px] font-bold"
+                            >
+                              Confirmer rejet
+                            </button>
+                          </div>
                         </div>
                       )}
                     </div>
-                    <p className="text-[11px] text-[#a6adc8] whitespace-pre-wrap">{sub.content}</p>
-                    {sub.referenceImage && (
-                      <button
-                        type="button"
-                        onClick={() => setLightboxImage({ src: sub.referenceImage!, title: sub.title })}
-                        className="mt-1 inline-flex items-center gap-2 p-1.5 rounded-lg bg-[#11111b] border border-[#313244] hover:border-amber-400/50 transition-colors cursor-pointer"
-                      >
-                        <img
-                          src={sub.referenceImage}
-                          alt={sub.title}
-                          className="w-14 h-14 rounded object-cover"
-                        />
-                        <span className="text-[10px] text-amber-300 font-semibold pr-1">Voir image de référence</span>
-                      </button>
-                    )}
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )
           ) : uniqueFeedbackItems.length === 0 ? (
@@ -1350,10 +1973,16 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
                 <div className="min-w-0">
                   <div className="text-xs font-bold text-[#cdd6f4] truncate">{sub.title}</div>
                   <div className="text-[10px] text-[#a6adc8]">
-                    {sub.status === 'pending' ? '⏳ En attente de validation admin' : sub.status === 'approved' ? '✓ Validé dans Keman AI' : '✕ Non retenu'}
+                    {sub.status === 'en_attente'
+                      ? '⏳ En attente de validation admin'
+                      : sub.status === 'en_analyse'
+                        ? '🔎 En cours d’analyse par l’administrateur'
+                        : sub.status === 'valide'
+                          ? '✓ Validé dans Keman AI'
+                          : `✕ Rejeté${sub.reviewNote ? ` : ${sub.reviewNote}` : ''}`}
                   </div>
                 </div>
-                {sub.status === 'pending' && (
+                {sub.status === 'en_attente' && (
                   <button
                     type="button"
                     onClick={() => handleWithdrawSubmission(sub.id)}
@@ -1455,11 +2084,22 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
           <div className="flex items-center gap-2 flex-wrap">
             <label className="cursor-pointer px-3 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 border border-amber-400/40">
               <ImageIcon className="w-3.5 h-3.5" />
-              <span>🖼️ Image de référence</span>
+              <span>🖼️ Image réf.</span>
               <input
                 type="file"
                 accept="image/jpeg,image/png,image/webp,image/*"
                 onChange={handleReferenceImageUpload}
+                className="hidden"
+              />
+            </label>
+            <label className={`cursor-pointer px-3 py-1.5 bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 border border-purple-400/40 ${isCompressingAudio ? 'opacity-60 pointer-events-none' : ''}`}>
+              <Music className="w-3.5 h-3.5" />
+              <span>{isCompressingAudio ? 'Compression...' : '🎵 Audio réf.'}</span>
+              <input
+                type="file"
+                accept="audio/*"
+                onChange={handleReferenceAudioUpload}
+                disabled={isCompressingAudio}
                 className="hidden"
               />
             </label>
@@ -1495,7 +2135,7 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
                 <p className="text-[11px] text-[#a6adc8]">
                   {isAnalyzingImage
                     ? 'Analyse visuelle en cours via Gemini Vision...'
-                    : 'Compressée pour Firestore (< 155 Ko) et visible par Keman AI lors des discussions.'}
+                    : 'Compressée (< 155 Ko) et visible par Keman AI lors des discussions.'}
                 </p>
               </div>
             </div>
@@ -1521,14 +2161,31 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
           </div>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div>
+        {docReferenceAudio && (
+          <div className="p-3 rounded-xl bg-[#11111b] border border-purple-400/35 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+              <Music className="w-4 h-4 text-purple-300 shrink-0" />
+              <audio controls src={docReferenceAudio} className="h-8 flex-1 max-w-md" />
+            </div>
+            <button
+              type="button"
+              onClick={() => setDocReferenceAudio(null)}
+              className="p-1.5 rounded-lg bg-red-500/15 hover:bg-red-500/30 text-red-300"
+              title="Retirer l'audio"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="sm:col-span-2">
             <label className="block text-xs font-semibold text-[#a6adc8] mb-1">Titre du Document :</label>
             <input
               type="text"
               value={docTitle}
               onChange={(e) => setDocTitle(e.target.value)}
-              placeholder="Ex: Facture instrumentale de la Kora"
+              placeholder="Ex: Facture instrumentale du Sabar Nder"
               className="w-full p-2.5 rounded-xl bg-[#313244] border border-[#45475a] text-[#cdd6f4] text-xs focus:outline-none focus:border-[#89b4fa]"
             />
           </div>
@@ -1545,7 +2202,45 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
               <option value="bogolan">⬛ Matrice Bogolan</option>
               <option value="attaya">☕ Rituel de l'Attaya</option>
               <option value="contes">📖 Contes & Scénarios</option>
+              <option value="prompt_templates">📐 Templates Prompts</option>
             </select>
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-[#a6adc8] mb-1">Instrument Cible :</label>
+            <select
+              value={docInstrument}
+              onChange={(e) => setDocInstrument(e.target.value as KemanInstrumentTag)}
+              className="w-full p-2.5 rounded-xl bg-[#313244] border border-[#45475a] text-[#cdd6f4] text-xs focus:outline-none focus:border-[#89b4fa]"
+            >
+              {INSTRUMENT_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>{opt.label}</option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block text-xs font-semibold text-[#a6adc8] mb-1">Étape du Protocole (4 étapes) :</label>
+            <select
+              value={docEtape}
+              onChange={(e) => setDocEtape(e.target.value as ProtocoleEtapeTag)}
+              className="w-full p-2.5 rounded-xl bg-[#313244] border border-[#45475a] text-[#cdd6f4] text-xs focus:outline-none focus:border-[#89b4fa]"
+            >
+              {PROTOCOLE_ETAPE_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>{opt.label}</option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-[#a6adc8] mb-1">Courte Vidéo de Référence (URL HTTPS optionnelle) :</label>
+            <input
+              type="url"
+              value={docReferenceVideoUrl}
+              onChange={(e) => setDocReferenceVideoUrl(e.target.value)}
+              placeholder="https://... (courte démo geste, posture ou jeu)"
+              className="w-full p-2.5 rounded-xl bg-[#313244] border border-[#45475a] text-[#cdd6f4] text-xs focus:outline-none focus:border-[#89b4fa]"
+            />
           </div>
         </div>
 
@@ -1555,27 +2250,74 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
             rows={4}
             value={docContent}
             onChange={(e) => setDocContent(e.target.value)}
-            placeholder="Collez le texte culturel ou importez une image de référence ci-dessus pour générer sa fiche technique..."
+            placeholder="Collez le texte culturel ou importez une image/un audio de référence ci-dessus..."
             className="w-full p-3 rounded-xl bg-[#313244] border border-[#45475a] text-[#cdd6f4] text-xs font-mono focus:outline-none focus:border-[#89b4fa]"
           />
         </div>
 
-        <button
-          type="submit"
-          disabled={isUploading}
-          className="w-full py-3 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:opacity-90 text-white font-bold text-xs shadow-md transition-all flex items-center justify-center gap-2"
-        >
-          {isUploading ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-          <span>
-            {isUploading
-              ? 'Envoi en cours...'
-              : !isVerified
-                ? '🔐 Se connecter avec Google pour proposer'
-                : isAdmin
-                  ? '🚀 Publier dans Keman AI (Admin)'
-                  : '📩 Proposer cette fiche à Keman AI (Validation Admin)'}
-          </span>
-        </button>
+        {preAnalysisResult && (
+          <div className="p-3 rounded-xl bg-[#11111b] border border-sky-500/35 space-y-1.5 text-xs">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="font-bold text-sky-300 flex items-center gap-1.5">
+                <Scale className="w-3.5 h-3.5" />
+                <span>Pré-analyse & Modèle-Juge Culturel</span>
+              </span>
+              {typeof preAnalysisResult.judgeScore === 'number' && (
+                <span className={`px-2 py-0.5 rounded-lg text-[11px] font-bold ${
+                  preAnalysisResult.judgeScore >= 78
+                    ? 'bg-emerald-500/20 text-emerald-300'
+                    : preAnalysisResult.judgeScore >= 50
+                      ? 'bg-amber-500/20 text-amber-300'
+                      : 'bg-red-500/20 text-red-300'
+                }`}>
+                  Conformité : {preAnalysisResult.judgeScore}/100 ({preAnalysisResult.judgeVerdict || 'évalué'})
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] text-[#cdd6f4]">{preAnalysisResult.summary}</p>
+            {preAnalysisResult.duplicateWarning && (
+              <div className="text-[11px] text-amber-300">⚠️ {preAnalysisResult.duplicateWarning}</div>
+            )}
+            {preAnalysisResult.conflictWarning && (
+              <div className="text-[11px] text-red-300">⚡ Conflit doctrinal : {preAnalysisResult.conflictWarning}</div>
+            )}
+            {preAnalysisResult.suggestions.length > 0 && (
+              <ul className="list-disc pl-4 text-[11px] text-[#a6adc8] space-y-0.5">
+                {preAnalysisResult.suggestions.map((s, i) => (
+                  <li key={i}>{s}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+
+        <div className="flex flex-col sm:flex-row gap-2">
+          <button
+            type="button"
+            onClick={handleRunPreliminaryAnalysis}
+            disabled={isPreAnalyzing || !docTitle.trim() || !docContent.trim()}
+            className="sm:w-auto px-4 py-3 rounded-xl bg-[#313244] hover:bg-[#45475a] border border-sky-400/35 text-sky-300 font-bold text-xs transition-all flex items-center justify-center gap-2 disabled:opacity-50"
+          >
+            {isPreAnalyzing ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Scale className="w-4 h-4" />}
+            <span>{isPreAnalyzing ? 'Audit IA...' : 'Pré-analyser & Juge IA'}</span>
+          </button>
+          <button
+            type="submit"
+            disabled={isUploading}
+            className="flex-1 py-3 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:opacity-90 text-white font-bold text-xs shadow-md transition-all flex items-center justify-center gap-2"
+          >
+            {isUploading ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+            <span>
+              {isUploading
+                ? 'Envoi en cours...'
+                : !isVerified
+                  ? '🔐 Se connecter avec Google pour proposer'
+                  : isAdmin
+                    ? '🚀 Publier dans Keman AI (Admin)'
+                    : '📩 Proposer cette fiche (Validation Admin)'}
+            </span>
+          </button>
+        </div>
       </form>
 
       {/* RAG Test Sandbox */}
@@ -1590,7 +2332,7 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && handleTestRagQuery()}
-            placeholder="Posez une question sur la doctrine (ex: kora, sabar, attaya...)"
+            placeholder="Posez une question sur la doctrine (ex: kora, sabar, tama, attaya...)"
             className="flex-1 p-2.5 rounded-xl bg-[#313244] border border-[#45475a] text-[#cdd6f4] text-xs focus:outline-none focus:border-[#89b4fa]"
           />
           <button
@@ -1613,20 +2355,42 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
 
       {/* Existing Chunks List */}
       <div className="space-y-3">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <h2 className="text-sm font-bold text-[#89b4fa] flex items-center gap-2">
             <Layers className="w-4 h-4 text-[#89b4fa]" />
-            <span>Base Documentaire Indexée ({filteredChunks.length})</span>
+            <span>Base Documentaire Validée ({filteredChunks.length})</span>
           </h2>
-          <button
-            type="button"
-            onClick={fetchKnowledgeChunks}
-            disabled={isLoading}
-            className="px-3 py-1 bg-[#313244] hover:bg-[#45475a] text-[#89b4fa] rounded-lg text-xs font-semibold flex items-center gap-1"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-            <span>Actualiser</span>
-          </button>
+          <div className="flex items-center gap-2 flex-wrap">
+            <select
+              value={filterInstrument}
+              onChange={(e) => setFilterInstrument(e.target.value)}
+              className="px-2.5 py-1 rounded-lg bg-[#313244] border border-[#45475a] text-[11px] text-[#cdd6f4]"
+            >
+              <option value="all">Tous instruments</option>
+              {INSTRUMENT_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>{opt.shortLabel}</option>
+              ))}
+            </select>
+            <select
+              value={filterEtape}
+              onChange={(e) => setFilterEtape(e.target.value)}
+              className="px-2.5 py-1 rounded-lg bg-[#313244] border border-[#45475a] text-[11px] text-[#cdd6f4]"
+            >
+              <option value="all">Toutes étapes</option>
+              {PROTOCOLE_ETAPE_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>{opt.shortLabel}</option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={fetchKnowledgeChunks}
+              disabled={isLoading}
+              className="px-3 py-1 bg-[#313244] hover:bg-[#45475a] text-[#89b4fa] rounded-lg text-xs font-semibold flex items-center gap-1"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+              <span>Actualiser</span>
+            </button>
+          </div>
         </div>
 
         {isLoading ? (
@@ -1634,7 +2398,7 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
         ) : filteredChunks.length === 0 ? (
           <div className="text-center py-8 text-xs text-[#a6adc8] italic">Aucun document trouvé dans la base de connaissance.</div>
         ) : (
-          <div className="space-y-2.5 max-h-[350px] overflow-y-auto pr-1">
+          <div className="space-y-2.5 max-h-[380px] overflow-y-auto pr-1">
             {filteredChunks.map(chunk => (
               <div key={chunk.id} className="p-3 bg-[#181825] rounded-xl border border-[#313244] hover:border-[#45475a] transition-colors flex items-start justify-between gap-3">
                 <div className="flex items-start gap-3 overflow-hidden min-w-0 flex-1">
@@ -1654,10 +2418,26 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
                     className="space-y-1 overflow-hidden min-w-0 text-left flex-1 cursor-pointer group"
                     title="Cliquer pour lire toute la fiche"
                   >
-                    <div className="flex items-center gap-2 flex-wrap">
+                    <div className="flex items-center gap-1.5 flex-wrap">
                       <span className="px-2 py-0.5 rounded text-[10px] bg-blue-500/20 text-blue-300 font-bold uppercase">{chunk.category}</span>
+                      {chunk.instrument && chunk.instrument !== 'aucun' && (
+                        <span className="px-1.5 py-0.5 rounded text-[10px] bg-purple-500/15 text-purple-300 font-semibold">
+                          {getInstrumentLabel(chunk.instrument)}
+                        </span>
+                      )}
+                      {chunk.etape_protocole && chunk.etape_protocole !== 'transversal' && (
+                        <span className="px-1.5 py-0.5 rounded text-[10px] bg-emerald-500/15 text-emerald-300 font-semibold">
+                          {getEtapeLabel(chunk.etape_protocole)}
+                        </span>
+                      )}
                       {chunk.referenceImage && (
-                        <span className="px-1.5 py-0.5 rounded text-[10px] bg-amber-500/15 text-amber-300 font-semibold">🖼️ Réf. visuelle</span>
+                        <span className="px-1.5 py-0.5 rounded text-[10px] bg-amber-500/15 text-amber-300 font-semibold">🖼️</span>
+                      )}
+                      {chunk.referenceAudio && (
+                        <span className="px-1.5 py-0.5 rounded text-[10px] bg-purple-500/15 text-purple-300 font-semibold">🎵</span>
+                      )}
+                      {chunk.referenceVideoUrl && (
+                        <span className="px-1.5 py-0.5 rounded text-[10px] bg-sky-500/15 text-sky-300 font-semibold">🎬</span>
                       )}
                       <span className="text-xs font-bold text-[#cdd6f4] group-hover:text-[#89b4fa] truncate transition-colors" title={chunk.title}>{chunk.title}</span>
                     </div>
@@ -1744,6 +2524,22 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
             </div>
 
             <div className="p-5 overflow-y-auto space-y-4">
+              <div className="flex items-center gap-2 flex-wrap">
+                {readingChunk.instrument && readingChunk.instrument !== 'aucun' && (
+                  <span className="px-2 py-0.5 rounded text-[10px] bg-purple-500/15 text-purple-300 font-bold">
+                    {getInstrumentLabel(readingChunk.instrument, false)}
+                  </span>
+                )}
+                {readingChunk.etape_protocole && (
+                  <span className="px-2 py-0.5 rounded text-[10px] bg-emerald-500/15 text-emerald-300 font-bold">
+                    {getEtapeLabel(readingChunk.etape_protocole, false)}
+                  </span>
+                )}
+                <span className="px-2 py-0.5 rounded text-[10px] bg-[#313244] text-[#a6adc8] font-mono">
+                  Source : {getSourceLabel(readingChunk.source)}
+                </span>
+              </div>
+
               {readingChunk.referenceImage && (
                 <div className="flex items-center gap-3 p-2.5 rounded-xl bg-[#11111b] border border-amber-400/30">
                   <button
@@ -1758,6 +2554,25 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
                     <div>Cliquez sur la miniature pour l'agrandir en plein format.</div>
                   </div>
                 </div>
+              )}
+
+              {readingChunk.referenceAudio && (
+                <div className="p-2.5 rounded-xl bg-[#11111b] border border-purple-400/30 flex items-center gap-3">
+                  <Music className="w-4 h-4 text-purple-300 shrink-0" />
+                  <audio controls src={readingChunk.referenceAudio} className="h-8 flex-1" />
+                </div>
+              )}
+
+              {readingChunk.referenceVideoUrl && (
+                <a
+                  href={readingChunk.referenceVideoUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-2 px-3 py-2 rounded-xl bg-[#11111b] border border-sky-400/30 text-xs text-sky-300 hover:underline"
+                >
+                  <Film className="w-4 h-4" />
+                  <span>Ouvrir la vidéo de référence</span>
+                </a>
               )}
 
               {isEditingChunk && isAdmin ? (
@@ -1788,6 +2603,30 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
                         <option value="prompt_templates">📐 Templates Prompts</option>
                       </select>
                     </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-[#a6adc8] mb-1">Instrument</label>
+                      <select
+                        value={editInstrument}
+                        onChange={(e) => setEditInstrument(e.target.value as KemanInstrumentTag)}
+                        className="w-full p-2.5 rounded-xl bg-[#313244] border border-[#45475a] text-[#cdd6f4] text-xs focus:outline-none focus:border-[#89b4fa]"
+                      >
+                        {INSTRUMENT_OPTIONS.map((opt) => (
+                          <option key={opt.id} value={opt.id}>{opt.label}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-[#a6adc8] mb-1">Étape du Protocole</label>
+                      <select
+                        value={editEtape}
+                        onChange={(e) => setEditEtape(e.target.value as ProtocoleEtapeTag)}
+                        className="w-full p-2.5 rounded-xl bg-[#313244] border border-[#45475a] text-[#cdd6f4] text-xs focus:outline-none focus:border-[#89b4fa]"
+                      >
+                        {PROTOCOLE_ETAPE_OPTIONS.map((opt) => (
+                          <option key={opt.id} value={opt.id}>{opt.label}</option>
+                        ))}
+                      </select>
+                    </div>
                   </div>
                   <div>
                     <label className="block text-[11px] font-semibold text-[#a6adc8] mb-1">Contenu complet</label>
@@ -1804,6 +2643,8 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
                       onClick={() => {
                         setEditTitle(readingChunk.title);
                         setEditCategory(readingChunk.category);
+                        setEditInstrument(readingChunk.instrument || 'aucun');
+                        setEditEtape(readingChunk.etape_protocole || 'transversal');
                         setEditContent(readingChunk.content);
                         setIsEditingChunk(false);
                       }}

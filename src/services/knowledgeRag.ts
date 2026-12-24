@@ -3,17 +3,46 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { collection, getDocs, limit, query, where } from 'firebase/firestore';
+import {
+  collection,
+  documentId,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  QueryDocumentSnapshot,
+  startAfter,
+  where,
+  type DocumentData,
+  type Query,
+  type QuerySnapshot,
+} from 'firebase/firestore';
 import { db, ensureAuth, isCloudOnline } from '../firebase';
 import { cosineSimilarity } from '../utils/vector';
 import { authFetch, safeJsonResponse } from './apiAuth';
+import {
+  inferKnowledgeMetadataHeuristic,
+  type KemanInstrumentTag,
+  type KnowledgeMediaType,
+  type KnowledgeSourceTag,
+  type ProtocoleEtapeTag,
+} from '../types/knowledge';
 
 export interface KnowledgeContextChunk {
   id: string;
   title: string;
   category: string;
+  instrument: KemanInstrumentTag;
+  etape_protocole: ProtocoleEtapeTag;
+  statut_validation: 'valide' | 'archive';
+  source: KnowledgeSourceTag | string;
+  mediaType: KnowledgeMediaType;
   content: string;
+  originalContent?: string;
+  reviewNote?: string;
   referenceImage?: string;
+  referenceAudio?: string;
+  referenceVideoUrl?: string;
   embedding?: number[];
 }
 
@@ -21,8 +50,14 @@ export interface SearchableKnowledgeChunk {
   id: string;
   title: string;
   category: string;
+  instrument?: string;
+  etape_protocole?: string;
+  source?: string;
+  mediaType?: string;
   content: string;
   referenceImage?: string;
+  referenceAudio?: string;
+  referenceVideoUrl?: string;
   embedding?: number[];
 }
 
@@ -33,6 +68,21 @@ export interface RankedKnowledgeMatch<T extends SearchableKnowledgeChunk = Knowl
   combinedScore: number;
   matchedTerms: string[];
   specificHits: number;
+}
+
+export interface RetrievedKnowledgeContextItem {
+  id: string;
+  title: string;
+  category: string;
+  instrument: KemanInstrumentTag;
+  etape_protocole: ProtocoleEtapeTag;
+  source: string;
+  mediaType: KnowledgeMediaType;
+  content: string;
+  score: number;
+  referenceImage?: string;
+  referenceAudio?: string;
+  referenceVideoUrl?: string;
 }
 
 interface CachedKnowledgeState {
@@ -130,7 +180,7 @@ export function scoreKnowledgeChunk<T extends SearchableKnowledgeChunk>(
   const targetTokens = specificTokens.length > 0 ? specificTokens : broadTokens;
 
   const titleNorm = normalizeKnowledgeText(chunk.title);
-  const catNorm = normalizeKnowledgeText(chunk.category);
+  const catNorm = normalizeKnowledgeText(`${chunk.category} ${chunk.instrument || ''} ${chunk.etape_protocole || ''}`);
   const contentNorm = normalizeKnowledgeText(chunk.content);
 
   let weightedHits = 0;
@@ -175,7 +225,6 @@ export function scoreKnowledgeChunk<T extends SearchableKnowledgeChunk>(
   let combinedScore = 0;
   if (specificTokens.length > 0) {
     if (specificHits > 0) {
-      // Strong hybrid boost when specific query terms match the document
       const coverageRatio = specificHits / specificTokens.length;
       const keywordBoost = 0.22 * coverageRatio + 0.16 * keywordScore;
       combinedScore = Math.min(
@@ -183,7 +232,6 @@ export function scoreKnowledgeChunk<T extends SearchableKnowledgeChunk>(
         Math.max(rawSemantic * 0.72 + keywordScore * 0.45, keywordScore * 0.85) + keywordBoost
       );
     } else {
-      // Penalize documents that share none of the specific keywords (prevents broad "Sénégal" false positives)
       combinedScore = rawSemantic * 0.58;
     }
   } else {
@@ -213,7 +261,6 @@ export function rankKnowledgeChunks<T extends SearchableKnowledgeChunk>(
   return scored
     .filter((item) => {
       if (specificTokens.length > 0) {
-        // Require either a real match on a specific focus term, or a very strong semantic score (>= 0.76 -> combined >= 0.44)
         return item.specificHits > 0 || (item.semanticScore >= 0.76 && item.combinedScore >= 0.44);
       }
       return item.semanticScore >= 0.52 || item.keywordScore >= 0.2;
@@ -227,8 +274,55 @@ export function rankKnowledgeChunks<T extends SearchableKnowledgeChunk>(
     .slice(0, topK);
 }
 
-async function loadKnowledgeChunks(): Promise<KnowledgeContextChunk[]> {
-  if (knowledgeCache && Date.now() - knowledgeCache.fetchedAt < CACHE_TTL_MS) {
+function hydrateChunkDoc(id: string, data: Record<string, any>): KnowledgeContextChunk | null {
+  const content = typeof data.content === 'string' ? data.content.trim() : '';
+  if (!content) return null;
+  const title = typeof data.title === 'string' && data.title.trim() ? data.title.trim() : 'Sans titre';
+  const category = typeof data.category === 'string' && data.category.trim() ? data.category.trim() : 'general';
+  const refImg = typeof data.referenceImage === 'string' && data.referenceImage.trim() ? data.referenceImage.trim() : undefined;
+  const refAud = typeof data.referenceAudio === 'string' && data.referenceAudio.trim() ? data.referenceAudio.trim() : undefined;
+  const refVid = typeof data.referenceVideoUrl === 'string' && data.referenceVideoUrl.trim() ? data.referenceVideoUrl.trim() : undefined;
+
+  const inferred = inferKnowledgeMetadataHeuristic({
+    title,
+    content,
+    category,
+    hasImage: Boolean(refImg),
+    hasAudio: Boolean(refAud),
+    hasVideo: Boolean(refVid),
+  });
+
+  return {
+    id,
+    title,
+    category,
+    instrument: (typeof data.instrument === 'string' && data.instrument.trim()
+      ? data.instrument.trim()
+      : inferred.instrument) as KemanInstrumentTag,
+    etape_protocole: (typeof data.etape_protocole === 'string' && data.etape_protocole.trim()
+      ? data.etape_protocole.trim()
+      : inferred.etape_protocole) as ProtocoleEtapeTag,
+    statut_validation: data.statut_validation === 'archive' ? 'archive' : 'valide',
+    source: typeof data.source === 'string' && data.source.trim() ? data.source.trim() : 'doctrine_ridialart',
+    mediaType: (typeof data.mediaType === 'string' && data.mediaType.trim()
+      ? data.mediaType.trim()
+      : inferred.mediaType) as KnowledgeMediaType,
+    content,
+    ...(typeof data.originalContent === 'string' && data.originalContent.trim()
+      ? { originalContent: data.originalContent.trim() }
+      : {}),
+    ...(typeof data.reviewNote === 'string' && data.reviewNote.trim()
+      ? { reviewNote: data.reviewNote.trim() }
+      : {}),
+    ...(refImg ? { referenceImage: refImg } : {}),
+    ...(refAud ? { referenceAudio: refAud } : {}),
+    ...(refVid ? { referenceVideoUrl: refVid } : {}),
+    embedding: Array.isArray(data.embedding) ? data.embedding : [],
+  };
+}
+
+export async function loadKnowledgeChunks(forceRefresh = false): Promise<KnowledgeContextChunk[]> {
+  if (!forceRefresh && knowledgeCache && Date.now() - knowledgeCache.fetchedAt < CACHE_TTL_MS) {
     return knowledgeCache.chunks;
   }
 
@@ -238,29 +332,37 @@ async function loadKnowledgeChunks(): Promise<KnowledgeContextChunk[]> {
 
   try {
     await ensureAuth();
-    const q = query(
-      collection(db, 'knowledge_chunks'),
-      where('status', '==', 'indexed'),
-      limit(100)
-    );
-    const snapshot = await getDocs(q);
     const items: KnowledgeContextChunk[] = [];
+    let lastDoc: QueryDocumentSnapshot<DocumentData> | null = null;
+    const MAX_PAGES = 5;
 
-    snapshot.forEach((docSnap) => {
-      const data = docSnap.data();
-      const content = typeof data.content === 'string' ? data.content.trim() : '';
-      if (!content) return;
-      items.push({
-        id: docSnap.id,
-        title: typeof data.title === 'string' && data.title.trim() ? data.title.trim() : 'Sans titre',
-        category: typeof data.category === 'string' && data.category.trim() ? data.category.trim() : 'general',
-        content,
-        ...(typeof data.referenceImage === 'string' && data.referenceImage.trim()
-          ? { referenceImage: data.referenceImage.trim() }
-          : {}),
-        embedding: Array.isArray(data.embedding) ? data.embedding : [],
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const q: Query<DocumentData> = lastDoc
+        ? query(
+            collection(db, 'knowledge_chunks'),
+            where('status', '==', 'indexed'),
+            orderBy(documentId()),
+            startAfter(lastDoc),
+            limit(100)
+          )
+        : query(
+            collection(db, 'knowledge_chunks'),
+            where('status', '==', 'indexed'),
+            orderBy(documentId()),
+            limit(100)
+          );
+
+      const snapshot: QuerySnapshot<DocumentData> = await getDocs(q);
+      if (snapshot.empty) break;
+
+      snapshot.forEach((docSnap) => {
+        const hydrated = hydrateChunkDoc(docSnap.id, docSnap.data());
+        if (hydrated) items.push(hydrated);
       });
-    });
+
+      if (snapshot.size < 100) break;
+      lastDoc = snapshot.docs[snapshot.docs.length - 1];
+    }
 
     knowledgeCache = {
       chunks: items,
@@ -273,16 +375,50 @@ async function loadKnowledgeChunks(): Promise<KnowledgeContextChunk[]> {
   }
 }
 
+export async function findPotentialKnowledgeDuplicates(
+  title: string,
+  content: string,
+  topN = 3
+): Promise<Array<{ id: string; title: string; category: string; score: number }>> {
+  const chunks = await loadKnowledgeChunks();
+  if (chunks.length === 0) return [];
+  const combinedQuery = `${title} ${content.slice(0, 600)}`.trim();
+  const ranked = rankKnowledgeChunks(chunks, combinedQuery, null, topN);
+  return ranked
+    .filter((r) => r.combinedScore >= 0.42 || r.specificHits >= 3)
+    .map((r) => ({
+      id: r.chunk.id,
+      title: r.chunk.title,
+      category: r.chunk.category,
+      score: Math.round(r.combinedScore * 100),
+    }));
+}
+
 export async function retrieveKnowledgeContext(
   userQuery: string,
   apiKey?: string,
-  topK = 3
-): Promise<Array<{ title: string; category: string; content: string; referenceImage?: string }>> {
+  topK = 3,
+  filters?: {
+    instrument?: KemanInstrumentTag;
+    etape_protocole?: ProtocoleEtapeTag;
+  }
+): Promise<RetrievedKnowledgeContextItem[]> {
   const trimmed = userQuery.trim();
   if (!trimmed) return [];
 
-  const chunks = await loadKnowledgeChunks();
+  let chunks = await loadKnowledgeChunks();
   if (chunks.length === 0) return [];
+
+  if (filters?.instrument && filters.instrument !== 'aucun') {
+    const filtered = chunks.filter((c) => c.instrument === filters.instrument || c.instrument === 'multi');
+    if (filtered.length > 0) chunks = filtered;
+  }
+  if (filters?.etape_protocole && filters.etape_protocole !== 'transversal') {
+    const filtered = chunks.filter(
+      (c) => c.etape_protocole === filters.etape_protocole || c.etape_protocole === 'transversal'
+    );
+    if (filtered.length > 0) chunks = filtered;
+  }
 
   let queryEmbedding: number[] | null = null;
   const hasRealEmbeddings = chunks.some((c) => !isFallbackUniformVector(c.embedding));
@@ -317,10 +453,18 @@ export async function retrieveKnowledgeContext(
 
   const relevant = rankKnowledgeChunks(chunks, trimmed, queryEmbedding, topK);
 
-  return relevant.map(({ chunk }) => ({
+  return relevant.map(({ chunk, combinedScore }) => ({
+    id: chunk.id,
     title: chunk.title,
     category: chunk.category,
+    instrument: chunk.instrument,
+    etape_protocole: chunk.etape_protocole,
+    source: chunk.source,
+    mediaType: chunk.mediaType,
     content: chunk.content.slice(0, 1800),
+    score: Math.round(combinedScore * 100) / 100,
     ...(chunk.referenceImage ? { referenceImage: chunk.referenceImage } : {}),
+    ...(chunk.referenceAudio ? { referenceAudio: chunk.referenceAudio } : {}),
+    ...(chunk.referenceVideoUrl ? { referenceVideoUrl: chunk.referenceVideoUrl } : {}),
   }));
 }
