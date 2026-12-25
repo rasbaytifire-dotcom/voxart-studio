@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "VoxArt Studio",
+  "name": "VoxArt — Studio RidiaLArt-Vision",
   "short_name": "VoxArt",
-  "description": "Studio professionnel de synthèse vocale par IA text-to-speech propulsé par Google Gemini avec doublage vidéo, sous-titres SRT, rythmes africains et projets.",
+  "description": "Créez et mixez vos œuvres audio et vidéo en 1080p : voix off, slam, polyrythmies, sous-titres synchronisés et gestion de projets, avec assistance IA optionnelle sur certains modules.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

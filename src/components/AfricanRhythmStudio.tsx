@@ -704,7 +704,7 @@ export const AfricanRhythmStudio: React.FC<AfricanRhythmStudioProps> = ({
     }
   };
 
-  // Use as background accompaniment in VoxStudio
+  // Use as background accompaniment in VoxArt
   const handleSendToStudioBacking = async () => {
     setIsExporting(true);
     try {
@@ -1641,7 +1641,7 @@ export const AfricanRhythmStudio: React.FC<AfricanRhythmStudioProps> = ({
                   className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#ea580c] to-[#d97706] text-white font-bold text-xs hover:brightness-110 transition-all flex items-center justify-center gap-2 shadow-md disabled:opacity-50"
                 >
                   <Disc className="w-4 h-4" />
-                  <span>🎙️ Injecter comme boucle de fond dans VoxStudio</span>
+                  <span>🎙️ Injecter comme boucle de fond dans VoxArt</span>
                 </button>
               </div>
             </div>
