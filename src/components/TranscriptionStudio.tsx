@@ -554,9 +554,13 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   const [voiceoverDuration, setVoiceoverDuration] = useState<number>(0);
   const [voiceDelaySeconds, setVoiceDelaySeconds] = useState<number>(0);
   const [selectedVoiceName, setSelectedVoiceName] = useState<string>('Charon');
+  const [voiceoverLanguage, setVoiceoverLanguage] = useState<string>('Français');
   const [voiceVolume, setVoiceVolume] = useState<number>(1.0);
   const [originalAudioVolume, setOriginalAudioVolume] = useState<number>(0.15);
   const [burnSubtitlesInExport, setBurnSubtitlesInExport] = useState<boolean>(true);
+  const [subtitleOnlyFromVideo, setSubtitleOnlyFromVideo] = useState<boolean>(false);
+  const [mediaSpeechProfile, setMediaSpeechProfile] = useState<VoiceSpeechProfile | null>(null);
+  const [customExportTitle, setCustomExportTitle] = useState<string>('');
   const [isExportingVideo, setIsExportingVideo] = useState<boolean>(false);
   const [exportProgressMsg, setExportProgressMsg] = useState<string>('');
   const [exportedVideoUrl, setExportedVideoUrl] = useState<string | null>(null);
@@ -994,6 +998,8 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
         if (saved.selectedVisualId !== undefined) setSelectedVisualId(saved.selectedVisualId ?? null);
         if (typeof saved.minSubtitleDuration === 'number') setMinSubtitleDuration(saved.minSubtitleDuration);
         if (typeof saved.maxCharsPerLine === 'number') setMaxCharsPerLine(saved.maxCharsPerLine);
+        if (typeof saved.customExportTitle === 'string') setCustomExportTitle(saved.customExportTitle);
+        if (typeof saved.subtitleOnlyFromVideo === 'boolean') setSubtitleOnlyFromVideo(saved.subtitleOnlyFromVideo);
 
         const [srcBlob, voiceBlob, musicBlob, coverBlob] = await Promise.all([
           saved.hasSourceMediaBlob ? loadRecoveryMediaBlob(RECOVERY_TRANS_SOURCE_KEY) : Promise.resolve(null),
@@ -1198,6 +1204,8 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
           selectedVisualId,
           minSubtitleDuration,
           maxCharsPerLine,
+          customExportTitle,
+          subtitleOnlyFromVideo,
           visualGalleryItems,
         };
 
@@ -1248,6 +1256,8 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
     selectedVisualId,
     minSubtitleDuration,
     maxCharsPerLine,
+    customExportTitle,
+    subtitleOnlyFromVideo,
     visualGallery,
   ]);
 
@@ -1309,6 +1319,9 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
     setCoverImagePrompt('');
     setVisualGallery([]);
     setSelectedVisualId(null);
+    setCustomExportTitle('');
+    setSubtitleOnlyFromVideo(false);
+    setMediaSpeechProfile(null);
     setExportedVideoUrl(null);
     setExportedVideoBlob(null);
     setLastAutosavedAt(null);
@@ -1459,6 +1472,10 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       const loadedFile = new File([blob], `${vidItem.name}${ext}`, { type: mime });
       setFile(loadedFile);
       setIsVideo(true);
+      setMediaSpeechProfile(null);
+      if (subtitleOnlyFromVideo) {
+        setOriginalAudioVolume(1.0);
+      }
       if (fileUrl) URL.revokeObjectURL(fileUrl);
       setFileUrl(URL.createObjectURL(loadedFile));
       setCurrentTime(0);
@@ -1583,19 +1600,23 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   const syncAuxiliaryTracksToTime = (t: number, shouldPlay: boolean, forceSeek = false) => {
     if (voiceoverAudioRef.current && voiceoverAudioUrl) {
       const vAudio = voiceoverAudioRef.current;
-      const offsetTime = t - voiceDelaySeconds;
-      if (offsetTime < 0) {
+      if (isVideo && subtitleOnlyFromVideo) {
         if (!vAudio.paused) vAudio.pause();
-        vAudio.currentTime = 0;
-      } else if (!vAudio.duration || offsetTime <= vAudio.duration) {
-        if (forceSeek || Math.abs(vAudio.currentTime - offsetTime) > 0.12) {
-          vAudio.currentTime = offsetTime;
-        }
-        if (shouldPlay && vAudio.paused) {
-          vAudio.play().catch(() => {});
-        }
       } else {
-        if (!vAudio.paused) vAudio.pause();
+        const offsetTime = t - voiceDelaySeconds;
+        if (offsetTime < 0) {
+          if (!vAudio.paused) vAudio.pause();
+          vAudio.currentTime = 0;
+        } else if (!vAudio.duration || offsetTime <= vAudio.duration) {
+          if (forceSeek || Math.abs(vAudio.currentTime - offsetTime) > 0.12) {
+            vAudio.currentTime = offsetTime;
+          }
+          if (shouldPlay && vAudio.paused) {
+            vAudio.play().catch(() => {});
+          }
+        } else {
+          if (!vAudio.paused) vAudio.pause();
+        }
       }
     }
     if (musicAudioRef.current && musicAudioUrl) {
@@ -1712,10 +1733,16 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
     setFile(f);
     const isVid = f.type.startsWith('video/') || /\.(mp4|webm|mov|mkv|avi|m4v)$/i.test(f.name);
     setIsVideo(isVid);
+    setMediaSpeechProfile(null);
     // When importing an audio track (e.g. instrumental/song), keep its mix level audible by default
-    if (!isVid && originalAudioVolume <= 0.25) {
-      setOriginalAudioVolume(0.9);
-    } else if (isVid && originalAudioVolume >= 0.85) {
+    if (!isVid) {
+      setSubtitleOnlyFromVideo(false);
+      if (originalAudioVolume <= 0.25) {
+        setOriginalAudioVolume(0.9);
+      }
+    } else if (subtitleOnlyFromVideo) {
+      setOriginalAudioVolume(1.0);
+    } else if (originalAudioVolume >= 0.85) {
       setOriginalAudioVolume(0.15);
     }
 
@@ -2028,8 +2055,25 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
 
     try {
       const prepared = await prepareAudioBlobForTranscription(sourceBlob, sourceName);
+      const profilePromise = analyzeVoiceSpeechEnvelope(prepared.blob)
+        .then((prof) => {
+          if (prof) {
+            if (mode === 'media') setMediaSpeechProfile(prof);
+            else setVoiceSpeechProfile(prof);
+          }
+          return prof;
+        })
+        .catch(() => null);
+
+      const knownProfile = await profilePromise;
+      const knownDur =
+        knownProfile?.durationSec ||
+        (mode === 'media' ? duration : voiceoverDuration) ||
+        0;
+
       const formData = new FormData();
       formData.append('file', prepared.blob, prepared.filename);
+      if (knownDur > 0) formData.append('durationSec', knownDur.toFixed(2));
       if (effectiveKey) formData.append('apiKey', effectiveKey);
 
       const response = await authFetch('/api/transcribe', {
@@ -2053,7 +2097,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
         extractedRaw = parts[0].replace('[TRANSCRIPTION_BRUTE]', '').trim();
         srtPart = parts[1].trim();
       } else {
-        extractedRaw = transcriptionText;
+        extractedRaw = transcriptionText.replace('[TRANSCRIPTION_BRUTE]', '').trim();
         srtPart = transcriptionText;
       }
 
@@ -2066,6 +2110,20 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
           start: s.start + voiceDelaySeconds,
           end: s.end + voiceDelaySeconds,
         }));
+      }
+      if (parsedSegments.length === 0 && extractedRaw.trim()) {
+        const speechProfile = await profilePromise;
+        const baseDur = speechProfile?.durationSec || (mode === 'media' ? duration : voiceoverDuration) || 0;
+        const baseDelay = mode === 'voiceover' ? voiceDelaySeconds : 0;
+        const { segments: autoSegs } = buildVoiceSynchronizedSRT(
+          extractedRaw,
+          baseDur,
+          baseDelay + syncOffsetSec,
+          speechProfile
+        );
+        if (autoSegs.length > 0) {
+          parsedSegments = autoSegs;
+        }
       }
       setSegments(parsedSegments);
 
@@ -2092,6 +2150,23 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   const handleTranscribe = async () => {
     if (!file) return;
     await handleTranscribeMediaBlob(file, file.name, 'media');
+  };
+
+  const activateSubtitleOnlyFromVideo = async (autoExtract = true) => {
+    setSubtitleOnlyFromVideo(true);
+    setOriginalAudioVolume(1.0);
+    setBurnSubtitlesInExport(true);
+    if (mediaRef.current) {
+      mediaRef.current.volume = 1.0;
+    }
+    if (voiceoverAudioRef.current && !voiceoverAudioRef.current.paused) {
+      voiceoverAudioRef.current.pause();
+    }
+    if (autoExtract && file && !isLoading) {
+      await handleTranscribeMediaBlob(file, file.name, 'media');
+    } else {
+      addToast("Mode Sous-titres seuls activé : la voix d'origine de la vidéo est conservée à 100%.", 'success');
+    }
   };
 
   // Build voice-speed-synchronized SRT segments from project text (using acoustic speech envelope when available)
@@ -2259,8 +2334,9 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       }
     }
 
-    let activeProfile = voiceSpeechProfile;
-    if (!activeProfile && voiceoverAudioBlob && voiceoverAudioBlob.size > 0) {
+    const useMediaVoiceEnvelope = Boolean(isVideo && (subtitleOnlyFromVideo || !voiceoverAudioBlob));
+    let activeProfile = useMediaVoiceEnvelope ? mediaSpeechProfile : voiceSpeechProfile;
+    if (!activeProfile && !useMediaVoiceEnvelope && voiceoverAudioBlob && voiceoverAudioBlob.size > 0) {
       activeProfile = await analyzeVoiceSpeechEnvelope(voiceoverAudioBlob);
       if (activeProfile) setVoiceSpeechProfile(activeProfile);
     }
@@ -2268,9 +2344,10 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
     const effectiveDur =
       typeof overrideVoiceDur === 'number'
         ? overrideVoiceDur
-        : activeProfile?.durationSec || voiceoverDuration;
+        : activeProfile?.durationSec || (useMediaVoiceEnvelope ? duration : voiceoverDuration);
     const effectiveDelay =
-      (typeof overrideDelay === 'number' ? overrideDelay : voiceDelaySeconds) + syncOffsetSec;
+      (useMediaVoiceEnvelope ? 0 : typeof overrideDelay === 'number' ? overrideDelay : voiceDelaySeconds) +
+      syncOffsetSec;
     const { segments: generated, metrics } = buildVoiceSynchronizedSRT(
       rawText,
       effectiveDur,
@@ -2311,7 +2388,9 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       customVoices,
       'gemini-3.8-flash-tts',
       'Masculin',
-      'voix posée, expressive et incarnée pour narration vidéo'
+      voiceoverLanguage === 'Wolof'
+        ? 'voix posée, expressive et incarnée pour narration vidéo avec diction wolof / sénégalaise naturelle'
+        : `voix posée, expressive et incarnée pour narration vidéo (${voiceoverLanguage})`
     );
 
     try {
@@ -2322,7 +2401,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
           text: textToSpeak,
           voiceName: resolved.voiceName,
           model: resolved.model,
-          language: 'Français',
+          language: voiceoverLanguage,
           gender: resolved.gender,
           style: resolved.style,
           customVoiceStyle: resolved.customVoiceStyle,
@@ -2347,7 +2426,9 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
 
       setVoiceoverAudioBlob(blob);
       setVoiceoverAudioUrl(newUrl);
-      setVoiceoverLabel(`Voix IA (${resolved.activeCustomProfile?.name || resolved.voiceName})`);
+      setVoiceoverLabel(
+        `Voix IA (${resolved.activeCustomProfile?.name || resolved.voiceName} · ${voiceoverLanguage})`
+      );
 
       if (mediaRef.current && isVideo) {
         mediaRef.current.volume = originalAudioVolume;
@@ -2671,6 +2752,29 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
     addToast(`Sous-titres "${itemName}" enregistrés dans "${targetProject}" !`, 'success');
   };
 
+  const cleanExportNamePart = (raw?: string | null) =>
+    (raw || '')
+      .replace(/\.[^/.]+$/, '')
+      .replace(/[\\/:*?"<>|]+/g, '_')
+      .trim();
+
+  const resolveExportFileBase = () => {
+    const custom = cleanExportNamePart(customExportTitle);
+    if (custom) return { base: custom, isCustom: true };
+    const proj =
+      activeProjectName &&
+      activeProjectName !== 'Général' &&
+      activeProjectName !== 'Doublage_Video'
+        ? cleanExportNamePart(activeProjectName)
+        : '';
+    if (proj) return { base: proj, isCustom: false };
+    const voice = cleanExportNamePart(voiceoverLabel);
+    if (voice) return { base: voice, isCustom: false };
+    const orig = cleanExportNamePart(file?.name);
+    if (orig) return { base: orig, isCustom: false };
+    return { base: 'Creation_VoxArt', isCustom: false };
+  };
+
   const handleSaveExportedVideoToProject = async () => {
     if (!exportedVideoBlob || !onSaveAssetToProject) return;
     if (exportedVideoBlob.size > 25 * 1024 * 1024) {
@@ -2680,9 +2784,10 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
     try {
       const targetProject = ensureTargetProjectName();
       const dataUrl = await blobToDataUrl(exportedVideoBlob);
-      const baseName = (file?.name || voiceoverLabel || targetProject || 'Video_VoxArt').replace(/\.[^/.]+$/, '');
-      onSaveAssetToProject(targetProject, 'videos', `${baseName}_montage`, dataUrl);
-      addToast(`Vidéo finale sauvegardée dans le projet "${targetProject}" !`, 'success');
+      const { base, isCustom } = resolveExportFileBase();
+      const assetName = isCustom ? base : `${base}_montage`;
+      onSaveAssetToProject(targetProject, 'videos', assetName, dataUrl);
+      addToast(`Vidéo "${assetName}" sauvegardée dans le projet "${targetProject}" !`, 'success');
     } catch {
       addToast('Erreur lors de la sauvegarde vidéo dans le projet.', 'error');
     }
@@ -3027,11 +3132,12 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
 
       if (file && isVideo) {
         const safeVideoFile = await materializeFileSafely(file);
-        const baseName = safeVideoFile.name.replace(/\.[^/.]+$/, '');
-        let downloadName = `${baseName}_voxart_subtitled.mp4`;
+        const { base: baseName, isCustom } = resolveExportFileBase();
+        const activeVoiceBlob = subtitleOnlyFromVideo ? null : voiceoverAudioBlob;
+        let downloadName = isCustom ? `${baseName}.mp4` : `${baseName}_voxart_subtitled.mp4`;
 
-        const compressedVoice = voiceoverAudioBlob
-          ? await compressAudioForVideoUpload(voiceoverAudioBlob).catch(() => voiceoverAudioBlob)
+        const compressedVoice = activeVoiceBlob
+          ? await compressAudioForVideoUpload(activeVoiceBlob).catch(() => activeVoiceBlob)
           : null;
         const compressedMusic =
           hasCustomMusic && musicAudioBlob
@@ -3136,7 +3242,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
           const lastSegEnd = exportSegments.length > 0 ? exportSegments[exportSegments.length - 1].end : 0;
           const totalDur = Math.max(
             duration || vidEl?.duration || 0,
-            voiceoverDuration > 0 ? voiceDelaySeconds + voiceoverDuration : 0,
+            activeVoiceBlob && voiceoverDuration > 0 ? voiceDelaySeconds + voiceoverDuration : 0,
             lastSegEnd,
             3
           );
@@ -3146,8 +3252,8 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
           if (originalAudioVolume > 0) {
             fallbackStems.push({ blob: safeVideoFile, volume: originalAudioVolume, delaySec: 0, loop: false });
           }
-          if (voiceoverAudioBlob && voiceVolume > 0) {
-            fallbackStems.push({ blob: voiceoverAudioBlob, volume: voiceVolume, delaySec: voiceDelaySeconds, loop: false });
+          if (activeVoiceBlob && voiceVolume > 0) {
+            fallbackStems.push({ blob: activeVoiceBlob, volume: voiceVolume, delaySec: voiceDelaySeconds, loop: false });
           }
           if (hasCustomMusic && musicAudioBlob && musicVolume > 0) {
             fallbackStems.push({ blob: musicAudioBlob, volume: musicVolume, delaySec: 0, loop: true });
@@ -3225,7 +3331,9 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
             onProgress: (pct) => setExportProgressMsg(`Encodage vidéo local (${pct}%)...`),
           });
           blob = localRes.blob;
-          downloadName = `${baseName}_voxart_subtitled.${localRes.extension}`;
+          downloadName = isCustom
+            ? `${baseName}.${localRes.extension}`
+            : `${baseName}_voxart_subtitled.${localRes.extension}`;
           serverDownloadUrl = null;
         }
 
@@ -3374,10 +3482,10 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
         canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.92)
       );
 
-      const rawBaseName = (file?.name || voiceoverLabel || activeProjectName || 'Creation_VoxArt')
-        .replace(/\.[^/.]+$/, '')
-        .replace(/[\\/:*?"<>|]+/g, '_');
-      const baseSlug = `${rawBaseName}_${videoAspectFormat.replace(':', 'x')}_subtitled`;
+      const { base: resolvedBase, isCustom: isCustomAudioExport } = resolveExportFileBase();
+      const baseSlug = isCustomAudioExport
+        ? resolvedBase
+        : `${resolvedBase}_${videoAspectFormat.replace(':', 'x')}_subtitled`;
       let downloadName = `${baseSlug}.mp4`;
 
       const useClientSlideshow =
@@ -3837,6 +3945,48 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
             )}
           </button>
         </div>
+
+        {/* Sélecteur rapide quand une vidéo est importée : Doublage OU Sous-titres seuls depuis sa voix off */}
+        {isVideo && file && (
+          <div className="p-2.5 rounded-xl bg-[#11111b]/80 border border-[#313244] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <button
+                type="button"
+                onClick={() => {
+                  setSubtitleOnlyFromVideo(false);
+                  if (originalAudioVolume >= 0.85) setOriginalAudioVolume(0.15);
+                  if (mediaRef.current) mediaRef.current.volume = originalAudioVolume >= 0.85 ? 0.15 : originalAudioVolume;
+                }}
+                className={`min-h-[34px] px-3 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1.5 border ${
+                  !subtitleOnlyFromVideo
+                    ? 'bg-[#89b4fa]/20 border-[#89b4fa] text-[#89b4fa]'
+                    : 'bg-[#181825] border-[#313244] text-[#a6adc8] hover:text-white'
+                }`}
+              >
+                <Mic className="w-3.5 h-3.5" />
+                <span>Doubler / Ajouter voix off</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void activateSubtitleOnlyFromVideo(segments.length === 0)}
+                disabled={isLoading}
+                className={`min-h-[34px] px-3 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1.5 border disabled:opacity-50 ${
+                  subtitleOnlyFromVideo
+                    ? 'bg-[#a6e3a1]/20 border-[#a6e3a1] text-[#a6e3a1]'
+                    : 'bg-[#181825] border-[#313244] text-[#cdd6f4] hover:border-[#a6e3a1]/60'
+                }`}
+              >
+                <Subtitles className="w-3.5 h-3.5" />
+                <span>Sous-titres seuls (voix vidéo 100%)</span>
+              </button>
+            </div>
+            <span className="text-[10px] text-[#a6adc8]">
+              {subtitleOnlyFromVideo
+                ? 'Son original à 100% — génère uniquement les sous-titres de votre voix off.'
+                : 'Vidéo déjà montée avec voix off ? Activez « Sous-titres seuls ».'}
+            </span>
+          </div>
+        )}
 
         {/* Options complémentaires de génération de sous-titres */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#313244]/70">
@@ -4832,6 +4982,25 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
             </div>
           </div>
 
+          {isVideo && subtitleOnlyFromVideo && (
+            <div className="p-3 rounded-xl bg-[#a6e3a1]/10 border border-[#a6e3a1]/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="text-xs text-[#a6e3a1] font-semibold">
+                Mode Sous-titres seuls actif : la voix off d&apos;origine de votre vidéo est conservée à 100% (aucune autre voix ne sera ajoutée au mix).
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setSubtitleOnlyFromVideo(false);
+                  setOriginalAudioVolume(0.15);
+                  if (mediaRef.current) mediaRef.current.volume = 0.15;
+                }}
+                className="px-3 py-1.5 rounded-lg bg-[#11111b] border border-[#313244] text-[11px] font-bold text-[#cdd6f4] hover:border-[#89b4fa] shrink-0 cursor-pointer"
+              >
+                Passer en Doublage
+              </button>
+            </div>
+          )}
+
           <input
             ref={voiceoverFileInputRef}
             type="file"
@@ -4976,10 +5145,10 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
         {/* Source Tab 2 : Voix Off IA Gemini */}
         {voiceoverSourceTab === 'ai' && (
           <div className="bg-[#11111b] p-4 rounded-xl border border-[#313244] space-y-3">
-            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
-              <div className="flex-1 space-y-1.5">
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+              <div className="sm:col-span-5 space-y-1.5">
                 <label className="block text-xs font-semibold text-[#a6adc8]">
-                  Voix de synthèse (Gemini & Vos Voix Personnalisées) :
+                  Voix de synthèse (Gemini &amp; Voix Perso) :
                 </label>
                 <select
                   value={selectedVoiceName}
@@ -5005,24 +5174,44 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
                 </select>
               </div>
 
-              <button
-                type="button"
-                onClick={handleGenerateVoiceover}
-                disabled={isGeneratingVoiceover || (!rawText.trim() && segments.length === 0)}
-                className="min-h-[42px] px-4 py-2.5 bg-[#89b4fa] hover:bg-[#b4befe] text-[#11111b] rounded-xl text-xs font-bold transition-all disabled:opacity-50 flex items-center justify-center gap-2 shrink-0 cursor-pointer"
-              >
-                {isGeneratingVoiceover ? (
-                  <>
-                    <RefreshCw className="w-4 h-4 animate-spin" />
-                    <span>Synthèse en cours...</span>
-                  </>
-                ) : (
-                  <>
-                    <Wand2 className="w-4 h-4" />
-                    <span>Générer Voix Off (Gemini)</span>
-                  </>
-                )}
-              </button>
+              <div className="sm:col-span-3 space-y-1.5">
+                <label className="block text-xs font-semibold text-[#a6adc8]">
+                  Langue d&apos;élocution :
+                </label>
+                <select
+                  value={voiceoverLanguage}
+                  onChange={(e) => setVoiceoverLanguage(e.target.value)}
+                  aria-label="Langue d'élocution pour la voix off IA"
+                  className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-[#181825] border border-[#45475a] text-white text-xs font-medium focus:outline-none focus:border-[#89b4fa] cursor-pointer"
+                >
+                  <option value="Français">Français</option>
+                  <option value="Wolof">Wolof / Bilingue</option>
+                  <option value="English">English</option>
+                  <option value="Español">Español</option>
+                  <option value="Arabe">Arabe</option>
+                </select>
+              </div>
+
+              <div className="sm:col-span-4">
+                <button
+                  type="button"
+                  onClick={handleGenerateVoiceover}
+                  disabled={isGeneratingVoiceover || (!rawText.trim() && segments.length === 0)}
+                  className="w-full min-h-[42px] px-4 py-2.5 bg-[#89b4fa] hover:bg-[#b4befe] text-[#11111b] rounded-xl text-xs font-bold transition-all disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  {isGeneratingVoiceover ? (
+                    <>
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                      <span>Synthèse en cours...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Wand2 className="w-4 h-4" />
+                      <span>Générer Voix Off</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -5436,6 +5625,25 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
 
         {/* Unified Video Creator, Exporter & Project Saver (Works for Video Dubbing OR Audio + Voiceover + Image + Subtitles) */}
         <div className="pt-3 border-t border-[#313244] space-y-3 bg-[#11111b]/60 p-3.5 rounded-xl">
+          {/* Champ explicite pour renommer la vidéo mixée / exportée */}
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+            <label className="text-xs font-semibold text-[#cdd6f4] flex items-center gap-1.5 shrink-0">
+              <Edit2 className="w-3.5 h-3.5 text-[#f9e2af]" />
+              <span>Nom du fichier vidéo :</span>
+            </label>
+            <div className="flex-1 flex items-center gap-1.5 bg-[#181825] border border-[#313244] focus-within:border-[#f9e2af] rounded-xl px-3 py-1.5">
+              <input
+                type="text"
+                value={customExportTitle}
+                onChange={(e) => setCustomExportTitle(e.target.value)}
+                placeholder={`${resolveExportFileBase().base} (modifiable)`}
+                aria-label="Nom personnalisé du fichier vidéo exporté"
+                className="flex-1 min-w-0 bg-transparent text-xs font-medium text-[#cdd6f4] placeholder-[#6c7086] focus:outline-none"
+              />
+              <span className="text-[11px] font-mono text-[#a6adc8] shrink-0">.mp4</span>
+            </div>
+          </div>
+
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
             <label className="flex items-center gap-2 cursor-pointer text-xs font-semibold text-[#cdd6f4]">
               <input
@@ -5464,7 +5672,9 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
                     <Film className="w-4 h-4" />
                     <span>
                       {isVideo
-                        ? 'Créer & Exporter la Vidéo (.MP4)'
+                        ? subtitleOnlyFromVideo
+                          ? 'Exporter la Vidéo Sous-titrée (.MP4)'
+                          : 'Créer & Exporter la Vidéo (.MP4)'
                         : `Créer la Vidéo Sous-titrée (${videoAspectFormat} .MP4)`}
                     </span>
                   </>
@@ -5501,10 +5711,9 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      const rawBaseName = (file?.name || voiceoverLabel || activeProjectName || 'Creation_VoxArt')
-                        .replace(/\.[^/.]+$/, '')
-                        .replace(/[\\/:*?"<>|]+/g, '_');
-                      void presentReadyDownload(exportedVideoBlob, `${rawBaseName}_voxart.mp4`);
+                      const { base, isCustom } = resolveExportFileBase();
+                      const outName = isCustom ? `${base}.mp4` : `${base}_voxart.mp4`;
+                      void presentReadyDownload(exportedVideoBlob, outName);
                     }}
                     className="min-h-[34px] px-3 py-1 rounded-lg bg-[#a6e3a1] text-[#11111b] text-xs font-bold flex items-center gap-1 cursor-pointer"
                   >

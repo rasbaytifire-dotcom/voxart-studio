@@ -110,6 +110,8 @@ export interface TranscriptionDraftSnapshot {
   selectedVisualId?: string | null;
   minSubtitleDuration?: number;
   maxCharsPerLine?: number;
+  customExportTitle?: string;
+  subtitleOnlyFromVideo?: boolean;
   visualGalleryItems?: TranscriptionGallerySnapshot[];
   updatedAt: number;
 }

@@ -1336,6 +1336,8 @@ ${currentText || "(Aucun texte dans l'éditeur pour l'instant)"}
         file.size <= 14 * 1024 * 1024;
 
       let audioBuffer: Buffer;
+      const bodyDuration = Number(req.body?.durationSec);
+      let audioDurationSec = Number.isFinite(bodyDuration) && bodyDuration > 0 ? bodyDuration : 0;
       if (isAlreadyCompactMp3) {
         audioBuffer = file.buffer;
       } else {
@@ -1348,6 +1350,10 @@ ${currentText || "(Aucun texte dans l'éditeur pour l'instant)"}
             else resolve(metadata);
           });
         });
+        const probedDur = Number(probeData?.format?.duration);
+        if (Number.isFinite(probedDur) && probedDur > 0) {
+          audioDurationSec = probedDur;
+        }
         const hasAudioStream = Array.isArray(probeData?.streams)
           ? probeData.streams.some((s: any) => s.codec_type === 'audio')
           : true;
@@ -1407,12 +1413,18 @@ ${currentText || "(Aucun texte dans l'éditeur pour l'instant)"}
       const serverEnvKey = (process.env.GEMINI_API_KEY || process.env.API_KEY || '').trim();
       const canFallbackToServerEnv = !!(serverEnvKey && isValidGeminiKey(serverEnvKey) && effectiveKey !== serverEnvKey);
 
-      const transcriptionPrompt = `Tu es un transcripteur professionnel spécialisé dans le sous-titrage vidéo synchronisé.
-Transcris fidèlement et intégralement toute la parole détectée dans cet enregistrement (extrait d'une vidéo ou d'un fichier audio).
+      const durationLine =
+        audioDurationSec > 0
+          ? `Durée totale de l'enregistrement : ${audioDurationSec.toFixed(1)} secondes — écoute et transcris TOUTE la piste du début jusqu'à ${audioDurationSec.toFixed(1)}s.`
+          : "Écoute et transcris TOUTE la piste audio du début jusqu'à la toute fin sans rien couper.";
+
+      const transcriptionPrompt = `Tu es un transcripteur professionnel multilingue spécialisé dans le sous-titrage vidéo synchronisé (Français, Wolof sénégalais, Anglais, Arabe, Pulaar, Sérère, Mandingue et mélanges bilingues / code-switching).
+${durationLine}
+RÈGLE CRUCIALE : Ne t'arrête JAMAIS après une salutation d'ouverture (comme « Assalamou aleykoum » ou « Bonjour »). Transcris fidèlement CHAQUE mot prononcé jusqu'à la fin de l'audio, même en wolof pur ou mélangé avec du français (ex : orthographe wolof lisible avec accents ë, ñ, é, à, etc., et mots français conservés tels quels).
 
 Structure OBLIGATOIRE de ta réponse :
 [TRANSCRIPTION_BRUTE]
-<Insère ici la transcription intégrale continue, avec ponctuation, majuscules et orthographe soignées.>
+<Insère ici la transcription intégrale continue du début à la fin, avec ponctuation et orthographe soignées.>
 
 ### SRT ###
 1
@@ -1424,17 +1436,19 @@ Structure OBLIGATOIRE de ta réponse :
 <Texte deuxième sous-titre>
 
 RÈGLES SRT STRICTES :
-1. Les sous-titres doivent être découpés en segments courts et naturels de 2 à 5 secondes (1 à 2 lignes concises par sous-titre), parfaitement lisibles pour un montage vidéo (formats Reels, YouTube, TikTok, reportage).
+1. Les sous-titres doivent couvrir toute la parole de l'audio en segments courts et naturels de 2 à 5 secondes (1 à 2 lignes concises par sous-titre).
 2. Respecte scrupuleusement la syntaxe SubRip (.srt) :
    - Index numérique séquentiel (1, 2, 3...)
    - Ligne d'horodatage au format exact : 00:00:00,000 --> 00:00:03,500
    - Ligne(s) de texte du sous-titre
    - Ligne vide de séparation entre chaque bloc
 3. Sois le plus précis possible sur les timecodes par rapport au timing réel de la voix dans l'audio.
-4. Ne mets aucun texte explicatif en dehors de ces deux blocs.`;
+4. Ne mets aucun texte explicatif ni traduction en dehors de ces deux blocs.`;
 
-      const transcribeModelsChain = ["gemini-3.5-transcribe", "gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-flash-latest"];
-      let result;
+      // Multimodal Flash models preserve Wolof/code-switching and follow SRT structure;
+      // gemini-3.5-transcribe is kept as fallback only because it omits SRT formatting and often stops early on Wolof.
+      const transcribeModelsChain = ["gemini-3.5-flash-lite", "gemini-helium", "gemini-3.8-flash", "gemini-3.5-transcribe"];
+      let bestText = "";
       let lastErr;
 
       const runTranscribeWithClient = async (client: GoogleGenAI, m: string) =>
@@ -1458,6 +1472,7 @@ RÈGLES SRT STRICTES :
 
       for (const m of transcribeModelsChain) {
         try {
+          let result;
           try {
             result = await runTranscribeWithClient(effectiveAi, m);
           } catch (innerErr: any) {
@@ -1469,18 +1484,40 @@ RÈGLES SRT STRICTES :
               throw innerErr;
             }
           }
-          if (result && result.text) break;
+          const candidateText = (result?.text || "").trim();
+          if (!candidateText) continue;
+
+          if (candidateText.length > bestText.length) {
+            bestText = candidateText;
+          }
+
+          const hasSrtFormat = candidateText.includes("### SRT ###") || candidateText.includes("-->");
+          const plainWords = candidateText
+            .replace(/\[TRANSCRIPTION_BRUTE\]|### SRT ###/g, " ")
+            .replace(/\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}/g, " ")
+            .trim()
+            .split(/\s+/)
+            .filter(Boolean).length;
+
+          const seemsTooShortForDuration = audioDurationSec >= 4 && plainWords < 4;
+          if (hasSrtFormat && !seemsTooShortForDuration) {
+            bestText = candidateText;
+            break;
+          }
+          console.warn(
+            `Transcription model ${m} returned incomplete/non-SRT result (len=${candidateText.length}, words=${plainWords}, hasSrt=${hasSrtFormat}), trying next model...`
+          );
         } catch (e: any) {
           lastErr = e;
           console.warn(`Transcription error with model ${m}:`, e?.message || e);
         }
       }
 
-      if (!result || !result.text) {
+      if (!bestText) {
         throw lastErr || new Error("Erreur de transcription via Gemini");
       }
 
-      res.json({ transcription: result.text });
+      res.json({ transcription: bestText });
     } catch (err: any) {
       console.error("Transcription error:", err);
       const msg = err?.message || "";
@@ -2794,7 +2831,16 @@ RÈGLES SRT STRICTES :
       return res.status(404).send("Lien de téléchargement expiré. Veuillez relancer l'export.");
     }
     const total = entry.buffer.length;
-    const asciiSafe = entry.filename.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, '');
+    const expectedExt = path.extname(entry.filename) || '';
+    const requestedParam =
+      typeof req.params.filename === 'string' && req.params.filename.trim()
+        ? req.params.filename.trim()
+        : entry.filename;
+    let effectiveName = requestedParam.replace(/[\\/:*?"<>|]+/g, '_').trim() || entry.filename;
+    if (expectedExt && !effectiveName.toLowerCase().endsWith(expectedExt.toLowerCase())) {
+      effectiveName = `${effectiveName.replace(/\.+$/, '')}${expectedExt}`;
+    }
+    const asciiSafe = effectiveName.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, '');
     res.setHeader('Content-Type', entry.mime);
     res.setHeader('Accept-Ranges', 'bytes');
     // Strictly AOSP URLUtil-compatible single filename directive (trailing filename* breaks Android DownloadManager)

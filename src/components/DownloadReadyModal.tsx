@@ -7,6 +7,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   Download,
+  Edit2,
   ExternalLink,
   Film,
   FileText,
@@ -48,6 +49,7 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
   const [shareBusy, setShareBusy] = useState(false);
   const [apkSaveBusy, setApkSaveBusy] = useState(false);
   const [apkSavedName, setApkSavedName] = useState<string | null>(null);
+  const [customBaseName, setCustomBaseName] = useState<string>('');
 
   useEffect(() => {
     const handleEvent = (e: Event) => {
@@ -55,6 +57,8 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
       if (custom.detail?.blob && custom.detail?.filename) {
         setApkSavedName(null);
         setApkSaveBusy(false);
+        const dotIdx = custom.detail.filename.lastIndexOf('.');
+        setCustomBaseName(dotIdx > 0 ? custom.detail.filename.slice(0, dotIdx) : custom.detail.filename);
         setPayload(custom.detail);
         void playTaskCompletedSound();
       }
@@ -112,17 +116,25 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
     };
   }, [payload, hasAndroidBridge]);
 
+  const rawFilename = payload?.filename || 'Creation_VoxArt';
+  const dotIdx = rawFilename.lastIndexOf('.');
+  const originalBase = dotIdx > 0 ? rawFilename.slice(0, dotIdx) : rawFilename;
+  const extWithDot = dotIdx > 0 ? rawFilename.slice(dotIdx) : '';
+  const sanitizedCustomBase =
+    customBaseName.replace(/[\\/:*?"<>|]+/g, '_').trim() || originalBase || 'Creation_VoxArt';
+  const effectiveFilename = `${sanitizedCustomBase}${extWithDot}`;
+
   const shareFile = useMemo(() => {
     if (!payload) return null;
     try {
-      const cleanMime = sanitizeNativeMimeType(payload.filename, payload.mimeType || payload.blob.type);
-      return new File([payload.blob], payload.filename, {
+      const cleanMime = sanitizeNativeMimeType(effectiveFilename, payload.mimeType || payload.blob.type);
+      return new File([payload.blob], effectiveFilename, {
         type: cleanMime,
       });
     } catch {
       return null;
     }
-  }, [payload]);
+  }, [payload, effectiveFilename]);
 
   const canShareFiles = useMemo(() => {
     if (!shareFile || typeof navigator === 'undefined' || typeof navigator.share !== 'function') {
@@ -146,7 +158,7 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
 
   if (!payload || !blobUrl) return null;
 
-  const lower = payload.filename.toLowerCase();
+  const lower = effectiveFilename.toLowerCase();
   const isVideo = lower.endsWith('.mp4') || payload.mimeType.startsWith('video/');
   const isImage =
     lower.endsWith('.png') ||
@@ -160,8 +172,8 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
     lower.endsWith('.m4a') ||
     lower.endsWith('.ogg') ||
     payload.mimeType.startsWith('audio/');
-  const extLabel = (payload.filename.split('.').pop() || 'FILE').toUpperCase();
-  const cleanNativeMime = sanitizeNativeMimeType(payload.filename, payload.mimeType);
+  const extLabel = (effectiveFilename.split('.').pop() || 'FILE').toUpperCase();
+  const cleanNativeMime = sanitizeNativeMimeType(effectiveFilename, payload.mimeType);
 
   const handleAndroidApkSave = async () => {
     if (apkSaveBusy) return;
@@ -169,16 +181,16 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
     try {
       const saved = await saveBlobViaAndroidBridge(
         payload.blob,
-        payload.filename,
+        effectiveFilename,
         cleanNativeMime,
         { saveTarget: isImage ? 'gallery' : 'downloads' }
       );
       if (saved) {
-        setApkSavedName(payload.filename);
+        setApkSavedName(effectiveFilename);
         onToast?.(
           isImage
-            ? `Photo enregistrée dans la Galerie (Pictures/VoxArt/${payload.filename}) !`
-            : `Enregistré dans Téléchargements/VoxArt/${payload.filename} !`,
+            ? `Photo enregistrée dans la Galerie (Pictures/VoxArt/${effectiveFilename}) !`
+            : `Enregistré dans Téléchargements/VoxArt/${effectiveFilename} !`,
           'success'
         );
       } else {
@@ -205,11 +217,11 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
     try {
       const sharePromise = navigator.share({
         files: [shareFile],
-        title: payload.filename,
+        title: effectiveFilename,
       });
       sharePromise
         .then(() => {
-          onToast?.(`Fichier "${payload.filename}" enregistré / partagé !`, 'success');
+          onToast?.(`Fichier "${effectiveFilename}" enregistré / partagé !`, 'success');
         })
         .catch((err: any) => {
           if (err?.name === 'AbortError') return;
@@ -237,20 +249,19 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
           }) => Promise<FileSystemFileHandle>;
         }
       ).showSaveFilePicker;
-      const extWithDot = `.${extLabel.toLowerCase()}`;
       const handle = await picker({
-        suggestedName: payload.filename,
+        suggestedName: effectiveFilename,
         types: [
           {
             description: `Fichier ${extLabel}`,
-            accept: { [cleanNativeMime]: [extWithDot] },
+            accept: { [cleanNativeMime]: [extWithDot || `.${extLabel.toLowerCase()}`] },
           },
         ],
       });
       const writable = await handle.createWritable();
       await writable.write(payload.blob);
       await writable.close();
-      onToast?.(`Fichier "${payload.filename}" enregistré avec succès !`, 'success');
+      onToast?.(`Fichier "${effectiveFilename}" enregistré avec succès !`, 'success');
     } catch (err: any) {
       if (err?.name !== 'AbortError') {
         console.warn('showSaveFilePicker error:', err);
@@ -259,7 +270,11 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
     }
   };
 
-  const activeRelayPath = resolvedHttpPath || payload.httpUrl || null;
+  const rawRelayPath = resolvedHttpPath || payload.httpUrl || null;
+  const relayMatch = rawRelayPath ? /^(\/api\/download\/[^/?]+)(?:\/[^?]*)?$/.exec(rawRelayPath) : null;
+  const activeRelayPath = relayMatch
+    ? `${relayMatch[1]}/${encodeURIComponent(effectiveFilename)}`
+    : rawRelayPath;
   const fullHttpUrl =
     activeRelayPath && typeof window !== 'undefined'
       ? new URL(activeRelayPath, window.location.origin).toString()
@@ -284,15 +299,15 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
                 <FileText className="w-5 h-5" />
               )}
             </div>
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5">
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                 <span className="text-xs font-extrabold text-emerald-300 uppercase tracking-wide">
                   Fichier {extLabel} prêt ({formatBytes(payload.sizeBytes)})
                 </span>
               </div>
-              <p className="text-sm font-bold text-[#cdd6f4] truncate" title={payload.filename}>
-                {payload.filename}
+              <p className="text-[11px] text-[#a6adc8] truncate" title={effectiveFilename}>
+                Renommez ci-dessous si besoin avant d&apos;enregistrer
               </p>
             </div>
           </div>
@@ -307,6 +322,24 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
           </button>
         </div>
 
+        {/* Editable filename input before saving */}
+        <div className="flex items-center gap-1.5 bg-[#11111b] border border-[#313244] focus-within:border-[#f59e0b] rounded-xl px-3 py-2">
+          <Edit2 className="w-3.5 h-3.5 text-[#f59e0b] shrink-0" />
+          <input
+            type="text"
+            value={customBaseName}
+            onChange={(e) => setCustomBaseName(e.target.value)}
+            placeholder={originalBase}
+            aria-label="Nom du fichier à enregistrer"
+            className="flex-1 min-w-0 bg-transparent text-xs sm:text-sm font-semibold text-[#cdd6f4] placeholder-[#6c7086] focus:outline-none"
+          />
+          {extWithDot && (
+            <span className="px-2 py-0.5 rounded-md bg-[#313244] text-[11px] font-mono font-bold text-[#a6adc8] shrink-0">
+              {extWithDot}
+            </span>
+          )}
+        </div>
+
         {/* Built-in verification preview */}
         {isVideo && (
           <div className="rounded-xl overflow-hidden bg-black border border-[#313244] max-h-52 flex items-center justify-center">
@@ -315,7 +348,7 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
         )}
         {isImage && (
           <div className="rounded-xl overflow-hidden bg-black border border-[#313244] max-h-52 flex items-center justify-center">
-            <img src={blobUrl} alt={payload.filename} className="w-full max-h-52 object-contain" />
+            <img src={blobUrl} alt={effectiveFilename} className="w-full max-h-52 object-contain" />
           </div>
         )}
         {isAudio && (
@@ -396,9 +429,9 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
             fullHttpUrl ? (
               <a
                 href={fullHttpUrl}
-                download={payload.filename}
+                download={effectiveFilename}
                 onClick={() => {
-                  onToast?.(`Téléchargement de "${payload.filename}" lancé !`, 'success');
+                  onToast?.(`Téléchargement de "${effectiveFilename}" lancé !`, 'success');
                 }}
                 className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-400 hover:brightness-105 text-[#11111b] font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg"
               >
@@ -413,9 +446,9 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
             ) : (
               <a
                 href={localHref}
-                download={payload.filename}
+                download={effectiveFilename}
                 onClick={() => {
-                  onToast?.(`Enregistrement local de "${payload.filename}" lancé !`, 'success');
+                  onToast?.(`Enregistrement local de "${effectiveFilename}" lancé !`, 'success');
                 }}
                 className="w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-[#89b4fa] hover:bg-[#b4befe] text-[#11111b] font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-md"
               >
