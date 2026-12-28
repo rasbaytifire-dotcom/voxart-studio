@@ -4,34 +4,31 @@
  */
 
 export const ORGANOLOGIE_APPROFONDIE = `
-CHAPITRE 2 : ORGANOLOGIE ET FACTURE INSTRUMENTALE CYBER-ANCESTRALE
-2.1 Kora (Harp-Lute à 21 cordes) :
-- Facture : Calebasse évidée, peau de vache tendue, clous en bronze sacrés (tanka), long manche en bois d'ébène noble (falos) avec anneaux d'accordage traditionnels en cuir tressé (konso) et JAMAIS de mécaniques métalliques de guitare moderne (NO metal guitar tuning pegs, NO guitar machine heads).
-- Chevalet & Jeu : Grand chevalet central vertical (bambali) séparant les 21 cordes en deux rangées parallèles (11 à gauche, 10 à droite). Tenue verticale stricte : les annulaires et auriculaires tiennent les deux poignées latérales en bois pendant que seuls les 2 pouces et les 2 index pincent activement les cordes.
-- Traitement esthétique : Micro-circuits en fibre optique cyan et or gravés finement le long du manche en ébène (jamais d'éclairs néon grossiers).
+CHAPITRE 2 : ORGANOLOGIE ET FACTURE INSTRUMENTALE AUTHENTIQUE (DESCRIPTIONS POSITIVES)
+Règle d'or pour les prompts en anglais : toujours décrire chaque instrument de manière purement POSITIVE et VISUELLE (forme exacte, matière, système d'accordage, hauteur, tenue et outil de jeu) afin que les moteurs d'image comprennent sans recourir à des formulations négatives.
 
-2.2 Sabar (Tambours royaux du Baol et du Cayor — Mbeung-Mbeung / Nder) :
-- Proportions & Facture : Fût élancé en bois sombre sculpté de motifs géométriques horizontaux (Poirier du Cayor), légèrement cintré vers le bas puis évasé sur une base pleine sans pied ajouré (jamais comme un djembé). Posé au sol devant le batteur debout, sa hauteur s'arrête strictement au niveau du milieu des cuisses.
-- Tension (6 chevilles pëgs) : Collet supérieur en peau de chèvre (bopp) tendu par 6 chevilles en bois (pëgs) insérées horizontalement (perpendiculaires au fût) ; en vue de face, seules 3 ou 4 chevilles équidistantes sont visibles (1 sur chaque profil latéral, 1 ou 2 au centre), d'où pendent de longues lanières blanches regroupées vers le bas par un lien horizontal.
-- Technique de jeu : Main gauche nue pour les étouffés et claqués + fine baguette droite et souple (Galan / Galagne) dans la main droite. Variantes : Thiol (basse), Nder (soliste).
-- Traitement esthétique : Ondes acoustiques dorées et micro-circuits cyan gravés le long des rainures du fût.
+2.1 Kora (harpe-luth à 21 cordes) :
+- Facture visuelle (EN) : large spherical calabash resonator covered in smooth taut cowhide studded with neat geometric rows of small hammered bronze tacks (tanka), tall notched vertical central hardwood bridge (bambali) splitting 21 parallel strings into two opposing rows (11 left, 10 right), and a long slender cylindrical dark ebony neck (falos) wrapped tightly with braided dark leather tuning rings (konso) spaced evenly along the shaft.
+- Tenue & Jeu : tenue verticale droite devant le musicien assis ; les annulaires et auriculaires saisissent fermement les deux poignées latérales parallèles en bois tandis que seuls les deux pouces et les deux index pincent activement les cordes.
 
-2.3 Tama (Tambour d'aisselle / Talking Drum) :
-- Facture : Corps en sablier en bois précieux, cerclages et lacets de cuir tendus.
-- Acoustique : La pression exercée par le bras sur les lacets modifie instantanément la hauteur de la note sur une octave. Baguette coudée en bois dur.
-- Fonction : Imitation tonale de la parole humaine (langues mandingue et wolof).
+2.2 Sabar (tambours royaux du Baol et du Cayor — Nder, Mbëng-mbëng, Thiol) :
+- Proportions & Facture visuelle (EN) : slender carved dark hardwood drum standing upright from the flat ground strictly to mid-thigh height of the standing drummer, narrowing gently below the waist and ending in a solid cylindrical wooden base resting completely flat on the earthen floor.
+- Tension (chevilles pëgs + cordes blanches verticales) : taut pale goatskin drumhead fastened by an upper braided rawhide collar, six horizontal carved wooden tension pegs (pëgs) protruding perpendicular around the upper rim (three to four evenly spaced pegs clearly visible across the front view), and distinct taut vertical white cotton tension cords running straight down from the upper hoop to pull tightly against each horizontal wooden peg and gather toward the drum waist.
+- Technique de jeu (baguette galan parfaitement DROITE) : played upright with the bare left hand striking flat on the goatskin head and a thin, completely straight, smooth flexible wooden stick (galan) held in the right hand. (Décrire la baguette comme droite et lisse — jamais courbée comme une baguette de tama.)
 
-2.4 Riti / Ñañeru (Violon monocorde traditionnel peul) :
-- Facture : Caisse de résonance monoxyle en bois de Fromager, table d'harmonie en peau de Varan, manche unique muni d'une corde en crin de cheval tressé.
-- Jeu : Archet frotté enduit de résine naturelle. Son perçant, aigu et intensément mélancolique évoquant les grands espaces sahéliens.
+2.3 Tama (tambour d'aisselle parlant / Talking Drum) :
+- Facture visuelle (EN) : compact hourglass-shaped hardwood armpit drum laced end-to-end with taut vertical leather tension cords around a narrow waist, tucked snugly beneath the player's upper arm.
+- Jeu : la pression variable du bras tend les lacets et module la hauteur tonale sur une octave, frappé avec une courte baguette courbée en crochet en bois dur.
 
-2.5 Balafon (Xylophone mandingue / balante / casamançais) :
-- Architecture trapézoïdale : Châssis léger en bois ou bambou ligaturé par des lanières de cuir brut, en trapèze asymétrique — large et haut côté graves (lames longues en bois de vène et grandes calebasses suspendues), affiné et abaissé vers les aigus (lames courtes et petites calebasses). JAMAIS rectangulaire comme un marimba occidental.
-- Posture & Jeu : Posé directement au sol devant le balafoniste assis sur un tabouret bas, qui frappe les lames avec deux fines mailloches en bois à têtes en caoutchouc naturel.
-- Traitement esthétique : Ondes acoustiques dorées et circuits en fibre optique cyan parcourant le châssis léger et les calebasses graduées.
+2.4 Riti / Ñañeru (vièle monocorde peule / toucouleure) :
+- Facture visuelle (EN) : compact carved pale kapok-wood soundbox faced with taut patterned monitor-lizard skin, a single slender wooden neck, and one braided horsehair string anchored over a small bridge.
+- Jeu : joué assis ou debout avec un petit archet courbé enduit de résine naturelle, produisant un timbre aigu, chantant et contemplatif.
 
-2.6 Xalam (Luth traditionnel wolof des griots géwël) :
-- Proportions & Facture : Format compact et élancé (~30 à 35 cm, à l'échelle de l'avant-bras), caisse monoxyle en pirogue étroite intégralement enveloppée de peau tendue (sans rebord en bois apparent sur le dessus) avec une ouverture acoustique circulaire à l'extrémité gauche près de l'attache des cordes. Manche cylindrique fin, lisse et sans frettes, ligaturé par de fines lanières de cuir coulissantes pendant librement (JAMAIS de caisse de guitare ni de frettes ou mécaniques métalliques).
-- Tenue & Jeu : Tenu horizontalement contre le buste, soutenu de la main gauche sur le manche tandis que le pouce et l'index de la main droite pincent les cordes au-dessus de la peau (cadence xawaré).
-- Traitement esthétique : Subtils circuits lumineux cyan sur le manche et les bords de caisse + lueur acoustique dorée et cyan au pincement.
+2.5 Balafon (xylophone mandingue / balante / casamançais) :
+- Architecture trapézoïdale au sol (EN) : lightweight bamboo-and-hardwood frame bound with braided rawhide leather thongs forming a pronounced asymmetric trapezoid resting directly on the flat courtyard floor — wide and tall on the bass end (long dark rosewood keys over large natural calabash resonators) and tapering sharply into a narrow, much lower treble end (short keys over small graduated calabashes).
+- Posture & Jeu : posé directement au sol devant le musicien assis sur un tabouret bas en bois sculpté, frappé avec deux fines mailloches en bois terminées par des têtes rondes en caoutchouc naturel sombre.
+
+2.6 Xalam / Hoddu (luth traditionnel wolof des griots géwël et gawlo) :
+- Proportions & Facture visuelle (EN) : compact forearm-sized (about 30 to 35 cm) narrow canoe-shaped carved hardwood soundbox fully wrapped smoothly in taut dark rawhide leather across its top face with a single small circular sound hole at the far left end, joined to a thin smooth cylindrical unfretted wooden neck tied with thin sliding dark leather tuning rings and short hanging leather thongs.
+- Tenue & Jeu : tenu horizontalement contre le buste ou les genoux ; main gauche soutenant le manche fin tandis que le pouce et l'index de la main droite pincent les cordes au-dessus de la peau (cadence xawaré).
 `;

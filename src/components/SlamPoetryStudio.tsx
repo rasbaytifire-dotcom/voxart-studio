@@ -154,6 +154,7 @@ import { InlineVisualStudioDrawer } from './InlineVisualStudioDrawer';
 import { SlideDurationEditorBar } from './SlideDurationEditorBar';
 import { VoiceoverWaveformTimeline } from './VoiceoverWaveformTimeline';
 import { AudioTransductionPanel } from './AudioTransductionPanel';
+import { SongSequenceStudioPanel } from './SongSequenceStudioPanel';
 
 interface SlamPoetryStudioProps {
   apiKey: string;
@@ -169,6 +170,8 @@ interface SlamPoetryStudioProps {
   ) => void;
   onCreateProject?: (projectName: string) => void;
   onBackToHome: () => void;
+  onGoBack?: () => void;
+  onOpenVoiceSettings?: () => void;
 }
 
 interface Segment {
@@ -351,6 +354,8 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   onSaveAssetToProject,
   onCreateProject,
   onBackToHome,
+  onGoBack,
+  onOpenVoiceSettings,
 }) => {
   const initialSlamDraftRef = useRef(loadSessionRecoverySnapshot()?.slamDraft);
   const projectNames = useMemo(() => Object.keys(library || {}), [library]);
@@ -2816,11 +2821,12 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
         <div className="flex items-center gap-3">
           <button
             type="button"
-            onClick={onBackToHome}
-            className="p-2 rounded-xl bg-[#313244] text-[#89b4fa] hover:bg-[#89b4fa] hover:text-[#11111b] transition-colors cursor-pointer"
-            title="Retour à l'accueil"
+            onClick={onGoBack || onBackToHome}
+            className="min-h-[38px] px-3 py-2 rounded-xl bg-[#313244] text-[#89b4fa] hover:bg-[#89b4fa] hover:text-[#11111b] transition-colors flex items-center gap-1.5 text-xs font-bold shrink-0 cursor-pointer"
+            title="Retour en arrière"
           >
-            <ArrowLeft className="w-5 h-5" />
+            <ArrowLeft className="w-4 h-4" />
+            <span>Retour</span>
           </button>
           <div>
             <h1 className="text-lg sm:text-xl font-extrabold text-[#f59e0b] flex items-center gap-2">
@@ -2848,6 +2854,23 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
           </button>
 
           <TextToneBadge text={poemText} />
+
+          <button
+            type="button"
+            onClick={() => {
+              const card = document.getElementById('slam-voice-settings-card');
+              if (card) {
+                card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              } else {
+                onOpenVoiceSettings?.();
+              }
+            }}
+            className="min-h-[40px] px-3 rounded-xl bg-[#181825] border border-[#89b4fa]/40 hover:border-[#89b4fa] text-[#89b4fa] font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+            title="Accéder aux réglages de la voix (voix narrative, langue, moteur)"
+          >
+            <Sliders className="w-3.5 h-3.5" />
+            <span>Réglages voix</span>
+          </button>
 
           <button
             type="button"
@@ -2889,7 +2912,7 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
         {/* Column 1: Poem Editor, Voice, Download & Background Music */}
         <div className="space-y-4">
           {/* Project & Title selector */}
-          <div className="p-4 bg-[#181825] rounded-xl border border-[#313244] space-y-3">
+          <div id="slam-voice-settings-card" className="p-4 bg-[#181825] rounded-xl border border-[#313244] space-y-3 scroll-mt-20">
             <div className="flex items-center justify-between">
               <label className="text-xs font-semibold text-[#89b4fa]">
                 Projet Cible :{' '}
@@ -3192,7 +3215,19 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
                   <span>
                     Moteur actif : <strong className="text-[#fbbf24]">{selectedVoiceDisplayLabel}</strong> · {ttsLanguage} · ~{cadenceWpm} mpm
                   </span>
-                  <span className="text-[10px] text-[#94e2d5]">Prêt pour génération &amp; suivi mot à mot</span>
+                  <div className="flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const card = document.getElementById('slam-voice-settings-card');
+                        if (card) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                      }}
+                      className="text-[11px] font-semibold text-[#89b4fa] hover:underline flex items-center gap-1 cursor-pointer"
+                    >
+                      <Sliders className="w-3 h-3" />
+                      <span>Changer voix / langue</span>
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -3319,6 +3354,38 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
               </div>
             )}
           </div>
+
+          {/* Free Local Singing Sequence / Song Creator (Wolof Tales & Poetry) */}
+          <SongSequenceStudioPanel
+            apiKey={apiKey}
+            selectedVoice={selectedVoice}
+            customVoices={customVoices}
+            ttsModel={ttsModel}
+            ttsLanguage={ttsLanguage}
+            onChangeVoice={setSelectedVoice}
+            onChangeLanguage={setTtsLanguage}
+            onChangeTtsModel={setTtsModel}
+            onOpenVoiceSettings={onOpenVoiceSettings}
+            currentPoemText={poemText}
+            existingVoiceBlob={voiceBlob}
+            projectTitle={poemTitle}
+            onApplyAsMainVoice={async (blob, label) => {
+              setCurrentTime(0);
+              setIsPlaying(false);
+              await applyVoiceBlob(blob, label);
+              addToast(`« ${label} » appliquée comme piste principale !`, 'success');
+            }}
+            onApplyAsBgMusic={(blob, label) => {
+              const nextUrl = URL.createObjectURL(blob);
+              if (bgMusicUrl?.startsWith('blob:')) URL.revokeObjectURL(bgMusicUrl);
+              setBgMusicUrl(nextUrl);
+              setBgMusicTitle(label);
+              setIsPreviewingBgOnly(false);
+              clearPreviousMix();
+              addToast(`« ${label} » définie comme fond sonore !`, 'success');
+            }}
+            addToast={addToast}
+          />
 
           {/* Dedicated Background Music Panel (Upload, Studio Rhythms/Soundscapes, Library) */}
           <div className="p-4 bg-[#181825] rounded-xl border border-[#89b4fa]/35 space-y-3">

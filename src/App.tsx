@@ -6,7 +6,7 @@
 import React, { useState, useEffect, useRef, lazy, Suspense, useCallback } from 'react';
 import { 
   Mic, Play, Pause, Download, Trash2, Sparkles, Volume2, 
-  BookOpen, Users, Clock, Settings2, Sliders, Check, RefreshCw, 
+  BookOpen, Users, Clock, Settings2, Sliders, Check, RefreshCw, Home, 
   Music, Radio, Headphones, FileText, Bookmark, Info, ArrowRight, ArrowLeft, Settings, Scissors, AlertTriangle, Cpu, Timer, Package, Share2, Upload, Edit3, Folder, Copy,
   Layers, ListOrdered, PlayCircle, PauseCircle, Square, Plus, FileUp, AlertCircle, CheckCircle2, X, Disc, Save, Bot, Waves, Film, Search, Smartphone, Feather, Bell, Image as ImageIcon, Maximize2, Minimize2, Tag, Repeat, Repeat1, RotateCcw, ShieldCheck, Eye, Subtitles
 } from 'lucide-react';
@@ -38,6 +38,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { useHashRouter } from './hooks/useHashRouter';
 import { AppRouteId, InterfaceMode, ROUTE_TITLES } from './types/navigation';
 import { HomeHubView } from './components/HomeHubView';
+import { NavigationDrawerMenu } from './components/NavigationDrawerMenu';
 import { LibraryHubView, MediaCategoryTab } from './components/LibraryHubView';
 import {
   LibraryAudioItem,
@@ -131,7 +132,7 @@ import {
   renderCompositionToWav, 
   playContinuousSoundscape 
 } from './utils/africanAudioEngine';
-import { cleanTextForSpeech } from './utils/textCleaner';
+import { cleanTextForSpeech, cleanTextForEditorDisplay, hasCleanableDirections } from './utils/textCleaner';
 import { copyTextToClipboard } from './utils/clipboard';
 import { useApiAuth, authFetch, apiAuthStore, safeJsonResponse } from './services/apiAuth';
 import { usePWAInstall } from './hooks/usePWAInstall';
@@ -307,7 +308,7 @@ function formatSRTTime(seconds: number): string {
 
 export default function App() {
   const { authReady: firebaseAuthReady, isAdmin: isFirebaseAdmin } = useFirebaseAuth();
-  const { route: hashRoute, navigate: navigateHash } = useHashRouter('home');
+  const { route: hashRoute, previousRoute, navigate: navigateHash, goBack } = useHashRouter('home');
   const [interfaceMode, setInterfaceModeState] = useState<InterfaceMode>(() => {
     const saved = safeLocalStorageGet('voxart_interface_mode', 'hub');
     return saved === 'classic' ? 'classic' : 'hub';
@@ -4290,10 +4291,28 @@ ${item.text}`;
         >
           {hashRoute === 'home' ? (
             <>
-              <span className="text-base font-bold text-[#cdd6f4] tracking-tight whitespace-nowrap shrink-0">
-                VoxArt
-              </span>
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-base font-bold text-[#cdd6f4] tracking-tight whitespace-nowrap shrink-0">
+                  VoxArt
+                </span>
+                <NavigationDrawerMenu
+                  currentRoute={hashRoute}
+                  onNavigate={(r) => navigateHash(r)}
+                  customVoicesCount={customVoices.length}
+                  projectCount={Object.keys(library).length}
+                  variant="home"
+                />
+              </div>
               <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => navigateHash('settings')}
+                  title="Ouvrir les Réglages de la Voix"
+                  className="min-h-[38px] px-2.5 py-1 rounded-lg bg-[#1e1e2e] border border-[#313244] hover:border-[#89b4fa]/60 text-[#cdd6f4] text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Sliders className="w-3.5 h-3.5 text-[#89b4fa]" />
+                  <span className="hidden sm:inline">Réglages voix</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => handleSelectThemeMode(themeMode === 'ridialart' ? 'standard' : 'ridialart')}
@@ -4304,7 +4323,7 @@ ${item.text}`;
                   }`}
                 >
                   {themeMode === 'ridialart' ? <Sparkles className="w-3.5 h-3.5" /> : <Radio className="w-3.5 h-3.5" />}
-                  <span>{themeMode === 'ridialart' ? 'RidiaLArt' : 'Standard'}</span>
+                  <span className="hidden sm:inline">{themeMode === 'ridialart' ? 'RidiaLArt' : 'Standard'}</span>
                 </button>
                 <TopBarUpdateButton
                   onCheck={() => appUpdate.checkForUpdate(true)}
@@ -4330,18 +4349,49 @@ ${item.text}`;
             </>
           ) : (
             <>
-              <button
-                type="button"
-                onClick={() => navigateHash(hashRoute.startsWith('about_') ? 'about' : 'home')}
-                className="min-h-[40px] px-2.5 py-1.5 rounded-xl bg-[#1e1e2e] border border-[#313244] hover:border-[#89b4fa]/60 text-xs font-semibold text-[#cdd6f4] flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <ArrowLeft className="w-4 h-4 text-[#89b4fa]" />
-                <span>{hashRoute.startsWith('about_') ? 'À propos' : 'Accueil'}</span>
-              </button>
-              <span className="text-sm font-semibold text-[#cdd6f4] truncate">
-                {ROUTE_TITLES[hashRoute]}
-              </span>
+              <div className="flex items-center gap-1.5 min-w-0">
+                <button
+                  type="button"
+                  onClick={goBack}
+                  title={previousRoute ? `Retour vers ${ROUTE_TITLES[previousRoute]}` : "Retour à l'accueil"}
+                  className="min-h-[40px] px-2.5 py-1.5 rounded-xl bg-[#1e1e2e] border border-[#313244] hover:border-[#89b4fa]/60 text-xs font-semibold text-[#cdd6f4] flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <ArrowLeft className="w-4 h-4 text-[#89b4fa]" />
+                  <span>Retour</span>
+                </button>
+                {previousRoute && previousRoute !== 'home' && (
+                  <button
+                    type="button"
+                    onClick={() => navigateHash('home')}
+                    title="Aller à l'accueil"
+                    aria-label="Aller à l'accueil"
+                    className="min-h-[40px] min-w-[38px] rounded-xl bg-[#1e1e2e] border border-[#313244] hover:border-[#89b4fa]/60 text-[#a6adc8] hover:text-[#cdd6f4] flex items-center justify-center shrink-0 cursor-pointer"
+                  >
+                    <Home className="w-4 h-4" />
+                  </button>
+                )}
+                <NavigationDrawerMenu
+                  currentRoute={hashRoute}
+                  onNavigate={(r) => navigateHash(r)}
+                  customVoicesCount={customVoices.length}
+                  projectCount={Object.keys(library).length}
+                  variant="subpage"
+                />
+              </div>
               <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => navigateHash(hashRoute === 'settings' ? 'about' : 'settings')}
+                  className={`min-h-[40px] px-2.5 rounded-xl border flex items-center justify-center gap-1.5 text-xs font-semibold shrink-0 cursor-pointer transition-colors ${
+                    hashRoute === 'settings'
+                      ? 'bg-[#89b4fa]/20 border-[#89b4fa]/60 text-[#89b4fa]'
+                      : 'bg-[#1e1e2e] border-[#313244] hover:border-[#89b4fa]/60 text-[#a6adc8] hover:text-[#cdd6f4]'
+                  }`}
+                  title={hashRoute === 'settings' ? 'À propos' : 'Réglages de la Voix'}
+                >
+                  {hashRoute === 'settings' ? <Info className="w-4 h-4" /> : <Sliders className="w-4 h-4 text-[#89b4fa]" />}
+                  <span className="hidden sm:inline">{hashRoute === 'settings' ? 'À propos' : 'Réglages voix'}</span>
+                </button>
                 <button
                   type="button"
                   onClick={toggleFullscreen}
@@ -4354,14 +4404,6 @@ ${item.text}`;
                   }`}
                 >
                   {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => navigateHash(hashRoute === 'settings' ? 'about' : 'settings')}
-                  className="min-h-[40px] min-w-[40px] px-2.5 rounded-xl bg-[#1e1e2e] border border-[#313244] hover:border-[#89b4fa]/60 text-[#a6adc8] hover:text-[#cdd6f4] flex items-center justify-center shrink-0 cursor-pointer"
-                  title={hashRoute === 'settings' ? 'À propos' : 'Réglages'}
-                >
-                  {hashRoute === 'settings' ? <Info className="w-4 h-4" /> : <Settings className="w-4 h-4" />}
                 </button>
               </div>
             </>
@@ -5140,7 +5182,7 @@ ${item.text}`;
                         <span>Assistant Poète Expert</span>
                       </button>
                       <TextToneBadge text={text} compact />
-                      {/* Outil de nettoyage immédiat des astérisques et markdown */}
+                      {/* Outil de nettoyage immédiat des crochets, indications et markdown */}
                       <button
                         type="button"
                         onClick={() => {
@@ -5148,15 +5190,30 @@ ${item.text}`;
                             showToast("Aucun texte à nettoyer.", "info");
                             return;
                           }
-                          const cleaned = cleanTextForSpeech(text);
+                          const cleaned = cleanTextForEditorDisplay(text);
                           setText(cleaned);
-                          showToast("Astérisques (*) et balises markdown supprimés avec succès !", "success");
+                          showToast("Crochets, indications et balises nettoyés (ponctuation conservée) !", "success");
                         }}
                         className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-[#313244] hover:bg-[#45475a] text-[#89b4fa] border border-[#89b4fa]/30 transition-all flex items-center gap-1 cursor-pointer"
-                        title="Supprime les astérisques (*) et le formatage markdown pour une synthèse vocale limpide sans bruit"
+                        title="Supprime les [crochets], indications entre parenthèses, astérisques (*) et markdown tout en gardant la ponctuation"
                       >
-                        <span>🧹 Nettoyer astérisques (*)</span>
+                        <span>Nettoyer balises</span>
                       </button>
+
+                      {text.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setText("");
+                            showToast("Texte effacé.", "info");
+                          }}
+                          className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-[#313244] hover:bg-[#f38ba8]/20 text-[#f38ba8] border border-[#f38ba8]/30 transition-all flex items-center gap-1 cursor-pointer"
+                          title="Effacer tout le texte"
+                        >
+                          <Trash2 className="w-2.5 h-2.5" />
+                          <span>Effacer</span>
+                        </button>
+                      )}
 
                       {/* Bouton de sauvegarde du préréglage par défaut */}
                       <button
@@ -5239,6 +5296,11 @@ ${item.text}`;
                       placeholder="Saisissez ou collez votre texte ici..."
                       className="w-full h-36 p-3 rounded-xl bg-[#313244] border border-[#45475a] text-[#cdd6f4] text-sm resize-y focus:outline-none focus:border-[#89b4fa] transition-colors"
                     />
+                  )}
+                  {hasCleanableDirections(text) && (
+                    <p className="text-[11px] text-[#a6adc8]/85 px-1">
+                      Les crochets […], balises et indications de jeu sont automatiquement retirés lors de la génération audio.
+                    </p>
                   )}
                 </div>
 
@@ -6396,6 +6458,8 @@ ${item.text}`;
                 showToast(`"${name}" enregistré dans "${proj}" !`, 'success');
               }}
               onBackToHome={() => navigateHash('home')}
+              onGoBack={goBack}
+              onOpenVoiceSettings={() => navigateHash('settings')}
             />
           </ErrorBoundary>
         )}

@@ -17,8 +17,9 @@ import {
   Sparkles,
   BookOpen,
   Feather,
+  Trash2,
 } from 'lucide-react';
-import { cleanTextForSpeech } from '../utils/textCleaner';
+import { cleanTextForEditorDisplay, hasCleanableDirections } from '../utils/textCleaner';
 import { PlasticSynesthesiaCanvas } from './PlasticSynesthesiaCanvas';
 import { StudioThemeMode } from './ThemeModeSelector';
 import { CustomVoiceProfile } from '../types/voiceProfile';
@@ -282,17 +283,32 @@ export const VocalSingleMinimalView: React.FC<VocalSingleMinimalViewProps> = ({
                 <Upload className="w-3.5 h-3.5" />
                 <span>Importer</span>
               </button>
-              {text.includes('*') && (
+              {hasCleanableDirections(text) && (
                 <button
                   type="button"
                   onClick={() => {
-                    setText(cleanTextForSpeech(text));
-                    showToast('Balises nettoyées.', 'success');
+                    setText(cleanTextForEditorDisplay(text));
+                    showToast('Crochets, indications et balises nettoyés.', 'success');
                   }}
+                  title="Supprimer les [crochets], indications et balises markdown tout en gardant la ponctuation"
                   className="text-[#f9e2af] hover:underline flex items-center gap-1 cursor-pointer"
                 >
                   <Eraser className="w-3.5 h-3.5" />
                   <span>Nettoyer</span>
+                </button>
+              )}
+              {text.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setText('');
+                    showToast('Texte effacé.', 'info');
+                  }}
+                  title="Effacer tout le texte"
+                  className="text-[#f38ba8] hover:underline flex items-center gap-1 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Effacer</span>
                 </button>
               )}
               {!isSlamMode && (
@@ -368,6 +384,12 @@ export const VocalSingleMinimalView: React.FC<VocalSingleMinimalViewProps> = ({
               placeholder="Saisissez ou collez votre texte ici..."
               className="w-full h-40 sm:h-44 p-3.5 rounded-xl bg-[#181825] border border-[#313244] text-[#cdd6f4] text-sm resize-y focus:outline-none focus:border-[#89b4fa] transition-colors"
             />
+          )}
+
+          {hasCleanableDirections(text) && (
+            <p className="text-[11px] text-[#a6adc8]/85 px-1">
+              Les crochets […], balises et indications de jeu sont automatiquement retirés lors de la génération audio.
+            </p>
           )}
 
           <input

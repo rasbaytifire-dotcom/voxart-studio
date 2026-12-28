@@ -17,6 +17,8 @@ export function useHashRouter(defaultRoute: AppRouteId = 'home') {
   });
 
   const initialRouteRef = useRef<AppRouteId>(route);
+  const historyStackRef = useRef<AppRouteId[]>([]);
+  const [previousRoute, setPreviousRoute] = useState<AppRouteId | null>(null);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -27,7 +29,19 @@ export function useHashRouter(defaultRoute: AppRouteId = 'home') {
 
     const onHashChange = () => {
       const next = hashToRoute(window.location.hash);
-      setRoute((prev) => (prev === next ? prev : next));
+      setRoute((prev) => {
+        if (prev === next) return prev;
+        const stack = historyStackRef.current;
+        // If user hit browser Back to match top of stack, pop it
+        if (stack.length > 0 && stack[stack.length - 1] === next) {
+          stack.pop();
+        } else {
+          stack.push(prev);
+          if (stack.length > 25) stack.shift();
+        }
+        setPreviousRoute(stack.length > 0 ? stack[stack.length - 1] : null);
+        return next;
+      });
       try {
         localStorage.setItem('voxart_active_route', next);
       } catch {
@@ -42,7 +56,15 @@ export function useHashRouter(defaultRoute: AppRouteId = 'home') {
 
   const navigate = useCallback((nextRoute: AppRouteId, replace = false) => {
     const targetHash = routeToHash(nextRoute);
-    setRoute(nextRoute);
+    setRoute((prev) => {
+      if (prev === nextRoute) return prev;
+      if (!replace) {
+        historyStackRef.current.push(prev);
+        if (historyStackRef.current.length > 25) historyStackRef.current.shift();
+        setPreviousRoute(historyStackRef.current[historyStackRef.current.length - 1] || null);
+      }
+      return nextRoute;
+    });
     try {
       localStorage.setItem('voxart_active_route', nextRoute);
     } catch {
@@ -54,7 +76,7 @@ export function useHashRouter(defaultRoute: AppRouteId = 'home') {
         if (replace) {
           window.history.replaceState(null, '', targetHash);
         } else {
-          window.location.hash = targetHash;
+          window.history.pushState(null, '', targetHash);
         }
       }
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -66,15 +88,36 @@ export function useHashRouter(defaultRoute: AppRouteId = 'home') {
   }, [navigate]);
 
   const goBack = useCallback(() => {
-    if (typeof window !== 'undefined' && window.history.length > 1 && route !== 'home') {
-      window.history.back();
-    } else {
-      navigate('home');
+    const stack = historyStackRef.current;
+    if (stack.length > 0) {
+      const target = stack.pop()!;
+      setPreviousRoute(stack.length > 0 ? stack[stack.length - 1] : null);
+      setRoute(target);
+      try {
+        localStorage.setItem('voxart_active_route', target);
+      } catch {
+        // ignore
+      }
+      if (typeof window !== 'undefined') {
+        const targetHash = routeToHash(target);
+        if (window.location.hash !== targetHash) {
+          window.history.replaceState(null, '', targetHash);
+        }
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+      return;
+    }
+    if (route.startsWith('about_')) {
+      navigate('about', true);
+    } else if (route !== 'home') {
+      navigate('home', true);
     }
   }, [navigate, route]);
 
   return {
     route,
+    previousRoute,
+    canGoBack: route !== 'home' || previousRoute !== null,
     navigate,
     goHome,
     goBack,

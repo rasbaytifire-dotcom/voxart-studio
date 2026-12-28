@@ -5,7 +5,7 @@ import {
   Subtitles, Eye, ArrowRight, Sparkles, Volume2, Clock, Film,
   Sliders, CheckCircle2, Wand2, Square, ArrowLeft, Plus, Save, Folder,
   AlertCircle, Image as ImageIcon, Smartphone, Monitor, Square as SquareIcon, Layers, MapPin,
-  RotateCcw, ShieldCheck, ChevronDown, X
+  RotateCcw, ShieldCheck, ChevronDown, X, Languages
 } from 'lucide-react';
 import JSZip from 'jszip';
 import { authFetch, apiAuthStore, safeJsonResponse } from '../services/apiAuth';
@@ -555,10 +555,28 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   const [voiceDelaySeconds, setVoiceDelaySeconds] = useState<number>(0);
   const [selectedVoiceName, setSelectedVoiceName] = useState<string>('Charon');
   const [voiceoverLanguage, setVoiceoverLanguage] = useState<string>('Français');
+  const [translationTargetLang, setTranslationTargetLang] = useState<string>('Français');
+  const [isTranslating, setIsTranslating] = useState<boolean>(false);
+  const [originalBeforeTranslation, setOriginalBeforeTranslation] = useState<{
+    rawText: string;
+    segments: Segment[];
+    language: string;
+  } | null>(null);
   const [voiceVolume, setVoiceVolume] = useState<number>(1.0);
   const [originalAudioVolume, setOriginalAudioVolume] = useState<number>(0.15);
   const [burnSubtitlesInExport, setBurnSubtitlesInExport] = useState<boolean>(true);
   const [subtitleOnlyFromVideo, setSubtitleOnlyFromVideo] = useState<boolean>(false);
+  const [showVideoScriptPanel, setShowVideoScriptPanel] = useState<boolean>(false);
+  const [isAnalyzingVideoScript, setIsAnalyzingVideoScript] = useState<boolean>(false);
+  const [videoScriptTone, setVideoScriptTone] = useState<string>('Narratif & Cinématographique');
+  const [videoScriptInstructions, setVideoScriptInstructions] = useState<string>('');
+  const [videoScriptAutoVoiceover, setVideoScriptAutoVoiceover] = useState<boolean>(false);
+  const [videoAnalysisSummary, setVideoAnalysisSummary] = useState<{
+    title: string;
+    summary: string;
+    framesAnalyzed: number;
+    durationSec: number;
+  } | null>(null);
   const [mediaSpeechProfile, setMediaSpeechProfile] = useState<VoiceSpeechProfile | null>(null);
   const [customExportTitle, setCustomExportTitle] = useState<string>('');
   const [isExportingVideo, setIsExportingVideo] = useState<boolean>(false);
@@ -1322,6 +1340,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
     setCustomExportTitle('');
     setSubtitleOnlyFromVideo(false);
     setMediaSpeechProfile(null);
+    setOriginalBeforeTranslation(null);
     setExportedVideoUrl(null);
     setExportedVideoBlob(null);
     setLastAutosavedAt(null);
@@ -2374,8 +2393,16 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   };
 
   // Generate synthetic voiceover (supports both preset Gemini voices AND user CustomVoiceProfiles)
-  const handleGenerateVoiceover = async () => {
-    const textToSpeak = cleanTextForSpeech(rawText.trim() || segments.map(s => s.text).join(' ').trim());
+  const handleGenerateVoiceover = async (overrideText?: string, overrideLanguage?: string) => {
+    const sourceText =
+      typeof overrideText === 'string'
+        ? overrideText
+        : rawText.trim() || segments.map(s => s.text).join(' ').trim();
+    const textToSpeak = cleanTextForSpeech(sourceText);
+    const activeLang =
+      typeof overrideLanguage === 'string' && overrideLanguage.trim()
+        ? overrideLanguage.trim()
+        : voiceoverLanguage;
     if (!textToSpeak) {
       addToast('Aucun texte disponible pour synthétiser la voix off.', 'error');
       return;
@@ -2388,9 +2415,9 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       customVoices,
       'gemini-3.8-flash-tts',
       'Masculin',
-      voiceoverLanguage === 'Wolof'
+      activeLang === 'Wolof'
         ? 'voix posée, expressive et incarnée pour narration vidéo avec diction wolof / sénégalaise naturelle'
-        : `voix posée, expressive et incarnée pour narration vidéo (${voiceoverLanguage})`
+        : `voix posée, expressive et incarnée pour narration vidéo (${activeLang})`
     );
 
     try {
@@ -2401,7 +2428,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
           text: textToSpeak,
           voiceName: resolved.voiceName,
           model: resolved.model,
-          language: voiceoverLanguage,
+          language: activeLang,
           gender: resolved.gender,
           style: resolved.style,
           customVoiceStyle: resolved.customVoiceStyle,
@@ -2427,7 +2454,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       setVoiceoverAudioBlob(blob);
       setVoiceoverAudioUrl(newUrl);
       setVoiceoverLabel(
-        `Voix IA (${resolved.activeCustomProfile?.name || resolved.voiceName} · ${voiceoverLanguage})`
+        `Voix IA (${resolved.activeCustomProfile?.name || resolved.voiceName} · ${activeLang})`
       );
 
       if (mediaRef.current && isVideo) {
@@ -2445,7 +2472,14 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
         setVoiceSpeechProfile(speechProfile);
       }
 
-      if (autoSyncSrtWithVoice && rawText.trim() && !looksLikeSRT(rawText) && (measuredDur > 0 || speechProfile)) {
+      // When translating & dubbing, preserve existing translated segment timecodes if caller already provided them
+      if (
+        !overrideText &&
+        autoSyncSrtWithVoice &&
+        rawText.trim() &&
+        !looksLikeSRT(rawText) &&
+        (measuredDur > 0 || speechProfile)
+      ) {
         const { segments: synced, metrics } = buildVoiceSynchronizedSRT(
           rawText,
           speechProfile?.durationSec || measuredDur,
@@ -2463,11 +2497,21 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
         }
       }
 
-      addToast(`Voix off (${resolved.activeCustomProfile?.name || resolved.voiceName}) générée !`, 'success');
+      addToast(`Voix off (${resolved.activeCustomProfile?.name || resolved.voiceName} · ${activeLang}) générée !`, 'success');
     } catch (err: any) {
+      const msg = err?.message || '';
+      const isWolofActive = activeLang.toLowerCase().includes('wolof');
+      const isSafetyBlocked = msg.toLowerCase().includes('filtre de sécurité') || msg.toLowerCase().includes('prohibited_content');
+      if (isSafetyBlocked || isWolofActive) {
+        console.warn('Voiceover generation failed:', err);
+        addToast(
+          msg || 'Échec de la voix off wolof (les navigateurs ne disposent pas de voix wolof locale).',
+          'error'
+        );
+        return;
+      }
       console.warn('Voiceover generation warning, using browser speech fallback:', err);
       handleBrowserSpeechFallback(textToSpeak);
-      const msg = err?.message || '';
       if (msg.includes('Quota') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429')) {
         addToast('Quota Gemini atteint. Synthèse vocale locale (navigateur) active.', 'info');
       } else {
@@ -2475,6 +2519,302 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       }
     } finally {
       setIsGeneratingVoiceover(false);
+    }
+  };
+
+  // Translate subtitle segments (preserving exact timecodes) and optionally generate dubbed AI voiceover
+  const handleTranslateContent = async (alsoGenerateVoiceover: boolean) => {
+    if (segments.length === 0 && !rawText.trim()) {
+      addToast('Extrayez ou saisissez d’abord des sous-titres ou un script à traduire.', 'info');
+      return;
+    }
+
+    setIsTranslating(true);
+    const effectiveKey = (apiKey && apiKey.trim()) || apiAuthStore.getKey();
+
+    try {
+      // Save original version once so user can revert back effortlessly
+      if (!originalBeforeTranslation) {
+        setOriginalBeforeTranslation({
+          rawText,
+          segments: segments.map((s) => ({ ...s })),
+          language: voiceoverLanguage,
+        });
+      }
+
+      const response = await authFetch(
+        '/api/translate-subtitles',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            targetLanguage: translationTargetLang,
+            segments,
+            rawText,
+            apiKey: effectiveKey,
+          }),
+        },
+        effectiveKey
+      );
+
+      const data = await safeJsonResponse<any>(response, 'de la traduction');
+      if (!response.ok) {
+        throw new Error(data?.error || 'Échec de la traduction.');
+      }
+
+      const translatedText: string = String(data.translatedText || '').trim();
+      const translatedSegments: Segment[] = Array.isArray(data.translatedSegments)
+        ? data.translatedSegments.map((s: any, idx: number) => ({
+            start: Number(s.start ?? segments[idx]?.start ?? 0),
+            end: Number(s.end ?? segments[idx]?.end ?? 0),
+            text: formatSegmentText(String(s.text || '').replace(/\n+/g, ' ').trim(), maxCharsPerLine),
+          }))
+        : [];
+
+      if (translatedText) {
+        setRawText(translatedText);
+      }
+      if (translatedSegments.length > 0) {
+        setSegments(translatedSegments);
+      }
+      setVoiceoverLanguage(translationTargetLang);
+
+      if (alsoGenerateVoiceover) {
+        if (isVideo && subtitleOnlyFromVideo) {
+          setSubtitleOnlyFromVideo(false);
+        }
+        if (isVideo && originalAudioVolume >= 0.85) {
+          setOriginalAudioVolume(0.15);
+          if (mediaRef.current) mediaRef.current.volume = 0.15;
+        }
+        addToast(
+          `Traduction en ${translationTargetLang} terminée — génération de la voix off doublée...`,
+          'info'
+        );
+        const textForDub =
+          translatedText || translatedSegments.map((s) => s.text.replace(/\n+/g, ' ')).join(' ');
+        await handleGenerateVoiceover(textForDub, translationTargetLang);
+      } else {
+        addToast(
+          `Sous-titres traduits en ${translationTargetLang}${translatedSegments.length > 0 ? ` (${translatedSegments.length} segments synchronisés)` : ''} !`,
+          'success'
+        );
+      }
+    } catch (err: any) {
+      console.error('Translation error:', err);
+      addToast(err?.message || 'Erreur lors de la traduction.', 'error');
+    } finally {
+      setIsTranslating(false);
+    }
+  };
+
+  const handleRestoreOriginalBeforeTranslation = () => {
+    if (!originalBeforeTranslation) return;
+    setRawText(originalBeforeTranslation.rawText);
+    setSegments(originalBeforeTranslation.segments);
+    setVoiceoverLanguage(originalBeforeTranslation.language);
+    setOriginalBeforeTranslation(null);
+    addToast('Version originale restaurée.', 'info');
+  };
+
+  const extractVideoKeyframesInBrowser = async (
+    videoFile: File,
+    durationHint: number
+  ): Promise<{ durationSec: number; frames: Array<{ tSec: number; base64: string }> }> => {
+    const objectUrl = URL.createObjectURL(videoFile);
+    const video = document.createElement('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'auto';
+    video.src = objectUrl;
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = window.setTimeout(() => reject(new Error('Délai dépassé lors de la lecture des métadonnées vidéo.')), 7000);
+        video.onloadedmetadata = () => {
+          window.clearTimeout(timer);
+          resolve();
+        };
+        video.onerror = () => {
+          window.clearTimeout(timer);
+          reject(new Error('Format vidéo non décodable localement.'));
+        };
+      });
+
+      const resolvedDuration =
+        Number.isFinite(video.duration) && video.duration > 0
+          ? video.duration
+          : durationHint > 0
+          ? durationHint
+          : 15;
+      const vw = video.videoWidth || 640;
+      const vh = video.videoHeight || 360;
+      const scale = Math.min(1, 512 / Math.max(vw, vh));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(64, Math.round(vw * scale));
+      canvas.height = Math.max(64, Math.round(vh * scale));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('Canvas indisponible pour extraire les images clés.');
+      }
+
+      const frameCount = Math.max(4, Math.min(14, Math.round(resolvedDuration / 2.5) + 1));
+      const frames: Array<{ tSec: number; base64: string }> = [];
+
+      for (let i = 0; i < frameCount; i++) {
+        const tSec =
+          frameCount === 1
+            ? resolvedDuration * 0.2
+            : (i / (frameCount - 1)) * Math.max(0.2, resolvedDuration - 0.15);
+        const clampedT = Number(Math.max(0, Math.min(Math.max(0, resolvedDuration - 0.05), tSec)).toFixed(2));
+
+        const seekOk = await new Promise<boolean>((resolve) => {
+          const timer = window.setTimeout(() => resolve(false), 3000);
+          const onSeeked = () => {
+            window.clearTimeout(timer);
+            video.removeEventListener('seeked', onSeeked);
+            resolve(true);
+          };
+          video.addEventListener('seeked', onSeeked);
+          try {
+            video.currentTime = clampedT;
+          } catch {
+            window.clearTimeout(timer);
+            video.removeEventListener('seeked', onSeeked);
+            resolve(false);
+          }
+        });
+
+        if (!seekOk && i > 0) continue;
+        try {
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+          const b64 = dataUrl.split(',')[1];
+          if (b64 && b64.length > 0) {
+            frames.push({ tSec: clampedT, base64: b64 });
+          }
+        } catch {
+          // ignore individual frame failure
+        }
+      }
+
+      return { durationSec: Number(resolvedDuration.toFixed(2)), frames };
+    } finally {
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+      URL.revokeObjectURL(objectUrl);
+    }
+  };
+
+  const handleAnalyzeVideoForScript = async () => {
+    if (!file || !isVideo) {
+      addToast('Importez d’abord une vidéo à analyser.', 'error');
+      return;
+    }
+    setIsAnalyzingVideoScript(true);
+    try {
+      const effectiveKey = (apiKey && apiKey.trim()) || apiAuthStore.getKey();
+      let response: Response;
+
+      // Extract lightweight JPEG keyframes in the browser so even large HD videos (>30MB) never hit HTTP 413
+      let extracted: { durationSec: number; frames: Array<{ tSec: number; base64: string }> } | null = null;
+      try {
+        extracted = await extractVideoKeyframesInBrowser(file, duration);
+      } catch (extractErr) {
+        console.warn('Browser keyframe extraction failed:', extractErr);
+      }
+
+      if (extracted && extracted.frames.length > 0) {
+        response = await authFetch(
+          '/api/analyze-video-script',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              language: voiceoverLanguage,
+              tone: videoScriptTone,
+              instructions: videoScriptInstructions.trim() || undefined,
+              durationSec: extracted.durationSec,
+              frames: extracted.frames,
+            }),
+          },
+          effectiveKey
+        );
+      } else if (file.size <= 20 * 1024 * 1024) {
+        const formData = new FormData();
+        formData.append('file', file, file.name || 'video.mp4');
+        formData.append('language', voiceoverLanguage);
+        formData.append('tone', videoScriptTone);
+        if (videoScriptInstructions.trim()) {
+          formData.append('instructions', videoScriptInstructions.trim());
+        }
+        if (duration > 0) {
+          formData.append('durationSec', duration.toFixed(2));
+        }
+        response = await authFetch(
+          '/api/analyze-video-script',
+          { method: 'POST', body: formData },
+          effectiveKey
+        );
+      } else {
+        throw new Error(
+          'Impossible d’extraire les images clés de cette vidéo dans le navigateur. Essayez un fichier MP4 standard.'
+        );
+      }
+
+      const data = await safeJsonResponse<any>(response, 'd’analyse vidéo');
+      if (!response.ok) {
+        throw new Error(data?.error || 'Erreur lors de l’analyse de la vidéo.');
+      }
+
+      const generatedSegments: Segment[] = Array.isArray(data.segments)
+        ? data.segments
+            .map((s: any) => ({
+              start: Number(s.start) || 0,
+              end: Number(s.end) || 0,
+              text: formatSegmentText(String(s.text || '').replace(/\n+/g, ' ').trim(), maxCharsPerLine),
+            }))
+            .filter((s: Segment) => s.text.length > 0)
+        : [];
+      const generatedText = String(data.rawText || generatedSegments.map((s) => s.text).join(' ')).trim();
+
+      if (generatedSegments.length === 0 && !generatedText) {
+        throw new Error('Aucun script synchronisé généré pour cette vidéo.');
+      }
+
+      setSubtitleOnlyFromVideo(false);
+      if (originalAudioVolume >= 0.85) {
+        setOriginalAudioVolume(0.15);
+        if (mediaRef.current) mediaRef.current.volume = 0.15;
+      }
+      if (generatedText) setRawText(generatedText);
+      if (generatedSegments.length > 0) setSegments(generatedSegments);
+      setVideoAnalysisSummary({
+        title: String(data.title || 'Script généré'),
+        summary: String(data.summary || ''),
+        framesAnalyzed: Number(data.framesAnalyzed) || 0,
+        durationSec: Number(data.durationSec) || duration,
+      });
+
+      if (videoScriptAutoVoiceover && generatedText) {
+        addToast(
+          `Analyse terminée (${generatedSegments.length} plans) — génération de la voix off IA en ${voiceoverLanguage}...`,
+          'info'
+        );
+        setVoiceoverSourceTab('ai');
+        await handleGenerateVoiceover(generatedText, voiceoverLanguage);
+      } else {
+        addToast(
+          `Script synchronisé généré (${generatedSegments.length} segments sur ${Number(data.framesAnalyzed || 0)} plans analysés) !`,
+          'success'
+        );
+      }
+    } catch (err: any) {
+      console.error('Analyze video script error:', err);
+      addToast(err?.message || 'Erreur lors de l’analyse vidéo.', 'error');
+    } finally {
+      setIsAnalyzingVideoScript(false);
     }
   };
 
@@ -3946,45 +4286,162 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
           </button>
         </div>
 
-        {/* Sélecteur rapide quand une vidéo est importée : Doublage OU Sous-titres seuls depuis sa voix off */}
+        {/* Sélecteur rapide quand une vidéo est importée : Doublage, Sous-titres seuls OU Analyse IA du script voix off */}
         {isVideo && file && (
-          <div className="p-2.5 rounded-xl bg-[#11111b]/80 border border-[#313244] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <button
-                type="button"
-                onClick={() => {
-                  setSubtitleOnlyFromVideo(false);
-                  if (originalAudioVolume >= 0.85) setOriginalAudioVolume(0.15);
-                  if (mediaRef.current) mediaRef.current.volume = originalAudioVolume >= 0.85 ? 0.15 : originalAudioVolume;
-                }}
-                className={`min-h-[34px] px-3 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1.5 border ${
-                  !subtitleOnlyFromVideo
-                    ? 'bg-[#89b4fa]/20 border-[#89b4fa] text-[#89b4fa]'
-                    : 'bg-[#181825] border-[#313244] text-[#a6adc8] hover:text-white'
-                }`}
-              >
-                <Mic className="w-3.5 h-3.5" />
-                <span>Doubler / Ajouter voix off</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void activateSubtitleOnlyFromVideo(segments.length === 0)}
-                disabled={isLoading}
-                className={`min-h-[34px] px-3 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1.5 border disabled:opacity-50 ${
-                  subtitleOnlyFromVideo
-                    ? 'bg-[#a6e3a1]/20 border-[#a6e3a1] text-[#a6e3a1]'
-                    : 'bg-[#181825] border-[#313244] text-[#cdd6f4] hover:border-[#a6e3a1]/60'
-                }`}
-              >
-                <Subtitles className="w-3.5 h-3.5" />
-                <span>Sous-titres seuls (voix vidéo 100%)</span>
-              </button>
+          <div className="space-y-2">
+            <div className="p-2.5 rounded-xl bg-[#11111b]/80 border border-[#313244] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSubtitleOnlyFromVideo(false);
+                    setShowVideoScriptPanel(false);
+                    if (originalAudioVolume >= 0.85) setOriginalAudioVolume(0.15);
+                    if (mediaRef.current) mediaRef.current.volume = originalAudioVolume >= 0.85 ? 0.15 : originalAudioVolume;
+                  }}
+                  className={`min-h-[34px] px-3 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1.5 border ${
+                    !subtitleOnlyFromVideo && !showVideoScriptPanel
+                      ? 'bg-[#89b4fa]/20 border-[#89b4fa] text-[#89b4fa]'
+                      : 'bg-[#181825] border-[#313244] text-[#a6adc8] hover:text-white'
+                  }`}
+                >
+                  <Mic className="w-3.5 h-3.5" />
+                  <span>Doubler / Ajouter voix off</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowVideoScriptPanel(false);
+                    void activateSubtitleOnlyFromVideo(segments.length === 0);
+                  }}
+                  disabled={isLoading}
+                  className={`min-h-[34px] px-3 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1.5 border disabled:opacity-50 ${
+                    subtitleOnlyFromVideo
+                      ? 'bg-[#a6e3a1]/20 border-[#a6e3a1] text-[#a6e3a1]'
+                      : 'bg-[#181825] border-[#313244] text-[#cdd6f4] hover:border-[#a6e3a1]/60'
+                  }`}
+                >
+                  <Subtitles className="w-3.5 h-3.5" />
+                  <span>Sous-titres seuls (voix vidéo 100%)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSubtitleOnlyFromVideo(false);
+                    setShowVideoScriptPanel((prev) => !prev);
+                  }}
+                  className={`min-h-[34px] px-3 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1.5 border ${
+                    showVideoScriptPanel
+                      ? 'bg-[#cba6f7]/20 border-[#cba6f7] text-[#cba6f7]'
+                      : 'bg-[#181825] border-[#313244] text-[#cdd6f4] hover:border-[#cba6f7]/60'
+                  }`}
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Analyser &amp; créer script voix off IA</span>
+                </button>
+              </div>
+              <span className="text-[10px] text-[#a6adc8]">
+                {subtitleOnlyFromVideo
+                  ? 'Son original à 100% — génère uniquement les sous-titres de votre voix off.'
+                  : showVideoScriptPanel
+                  ? 'L’IA analyse les plans de la vidéo et écrit un script calé sur la durée.'
+                  : 'Vidéo muette ou montée ? Choisissez l’analyse IA ou « Sous-titres seuls ».'}
+              </span>
             </div>
-            <span className="text-[10px] text-[#a6adc8]">
-              {subtitleOnlyFromVideo
-                ? 'Son original à 100% — génère uniquement les sous-titres de votre voix off.'
-                : 'Vidéo déjà montée avec voix off ? Activez « Sous-titres seuls ».'}
-            </span>
+
+            {showVideoScriptPanel && (
+              <div className="p-3.5 rounded-xl bg-[#11111b] border border-[#cba6f7]/40 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-semibold text-[#a6adc8]">Langue du script :</label>
+                    <select
+                      value={voiceoverLanguage}
+                      onChange={(e) => setVoiceoverLanguage(e.target.value)}
+                      className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#181825] border border-[#45475a] text-xs text-white focus:outline-none focus:border-[#cba6f7] cursor-pointer"
+                    >
+                      <option value="Français">Français</option>
+                      <option value="Wolof">Wolof / Bilingue</option>
+                      <option value="English">English</option>
+                      <option value="Español">Español</option>
+                      <option value="Arabe">Arabe</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-semibold text-[#a6adc8]">Ton / Style :</label>
+                    <select
+                      value={videoScriptTone}
+                      onChange={(e) => setVideoScriptTone(e.target.value)}
+                      className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#181825] border border-[#45475a] text-xs text-white focus:outline-none focus:border-[#cba6f7] cursor-pointer"
+                    >
+                      <option value="Narratif & Cinématographique">Narratif &amp; Cinématographique</option>
+                      <option value="Griot & Poétique">Griot &amp; Poétique</option>
+                      <option value="Dynamique Réseaux (9:16)">Dynamique Réseaux (9:16)</option>
+                      <option value="Documentaire / Pédagogique">Documentaire / Pédagogique</option>
+                      <option value="Taasu / Rythmé">Taasu / Rythmé</option>
+                      <option value="Publicitaire / Accrocheur">Publicitaire / Accrocheur</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-[11px] font-semibold text-[#a6adc8]">
+                    Consigne optionnelle (contexte, message clé, marque...) :
+                  </label>
+                  <input
+                    type="text"
+                    value={videoScriptInstructions}
+                    onChange={(e) => setVideoScriptInstructions(e.target.value)}
+                    placeholder="Ex. Présenter le savoir-faire de l'atelier, finir par un appel à l'action..."
+                    className="w-full min-h-[38px] px-3 py-1.5 rounded-lg bg-[#181825] border border-[#45475a] text-xs text-[#cdd6f4] focus:outline-none focus:border-[#cba6f7]"
+                  />
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-1">
+                  <label className="flex items-center gap-2 text-[11px] text-[#cdd6f4] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={videoScriptAutoVoiceover}
+                      onChange={(e) => setVideoScriptAutoVoiceover(e.target.checked)}
+                      className="w-4 h-4 accent-[#cba6f7] cursor-pointer"
+                    />
+                    <span>Générer aussi la voix off IA directement</span>
+                  </label>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleAnalyzeVideoForScript()}
+                    disabled={isAnalyzingVideoScript || isGeneratingVoiceover}
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-[#cba6f7] hover:bg-[#d6bbf9] text-[#11111b] text-xs font-bold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                  >
+                    {isAnalyzingVideoScript ? (
+                      <>
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        <span>Analyse des plans en cours...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>Analyser &amp; générer le script</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                {videoAnalysisSummary && (
+                  <div className="p-2.5 rounded-lg bg-[#181825] border border-[#a6e3a1]/30 text-[11px] space-y-0.5">
+                    <div className="font-semibold text-[#a6e3a1] flex items-center justify-between gap-2">
+                      <span>{videoAnalysisSummary.title}</span>
+                      <span className="font-mono text-[10px] text-[#a6adc8] tabular-nums">
+                        {videoAnalysisSummary.framesAnalyzed} plans · {videoAnalysisSummary.durationSec.toFixed(1)}s
+                      </span>
+                    </div>
+                    {videoAnalysisSummary.summary && (
+                      <p className="text-[#cdd6f4]/90">{videoAnalysisSummary.summary}</p>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -5195,7 +5652,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
               <div className="sm:col-span-4">
                 <button
                   type="button"
-                  onClick={handleGenerateVoiceover}
+                  onClick={() => void handleGenerateVoiceover()}
                   disabled={isGeneratingVoiceover || (!rawText.trim() && segments.length === 0)}
                   className="w-full min-h-[42px] px-4 py-2.5 bg-[#89b4fa] hover:bg-[#b4befe] text-[#11111b] rounded-xl text-xs font-bold transition-all disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
                 >
@@ -5818,6 +6275,72 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
               >
                 <ArrowRight className="w-3.5 h-3.5" />
                 <span>Studio Vocal</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Traduction des sous-titres et doublage voix off IA */}
+        <div className="p-3 bg-[#11111b]/80 rounded-xl border border-[#313244] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2 min-w-0">
+            <Languages className="w-4 h-4 text-[#89b4fa] shrink-0" />
+            <label className="text-xs font-semibold text-[#cdd6f4] shrink-0">
+              Traduire vers :
+            </label>
+            <select
+              value={translationTargetLang}
+              onChange={(e) => setTranslationTargetLang(e.target.value)}
+              disabled={isTranslating || isGeneratingVoiceover}
+              aria-label="Langue cible de traduction"
+              className="min-h-[36px] px-2.5 py-1 rounded-lg bg-[#181825] border border-[#45475a] text-xs font-medium text-white focus:outline-none focus:border-[#89b4fa] cursor-pointer disabled:opacity-50"
+            >
+              <option value="Français">Français</option>
+              <option value="English">English</option>
+              <option value="Wolof">Wolof</option>
+              <option value="Español">Español</option>
+              <option value="Arabe">Arabe</option>
+            </select>
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => void handleTranslateContent(false)}
+              disabled={isTranslating || isGeneratingVoiceover || (segments.length === 0 && !rawText.trim())}
+              className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#89b4fa]/15 hover:bg-[#89b4fa]/25 text-[#89b4fa] border border-[#89b4fa]/40 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+            >
+              {isTranslating ? (
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Subtitles className="w-3.5 h-3.5" />
+              )}
+              <span>Traduire sous-titres</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleTranslateContent(true)}
+              disabled={isTranslating || isGeneratingVoiceover || (segments.length === 0 && !rawText.trim())}
+              className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#a6e3a1]/15 hover:bg-[#a6e3a1]/25 text-[#a6e3a1] border border-[#a6e3a1]/40 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+            >
+              {isTranslating || isGeneratingVoiceover ? (
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Mic className="w-3.5 h-3.5" />
+              )}
+              <span>Traduire + Voix off IA</span>
+            </button>
+
+            {originalBeforeTranslation && (
+              <button
+                type="button"
+                onClick={handleRestoreOriginalBeforeTranslation}
+                disabled={isTranslating}
+                className="min-h-[36px] px-2.5 py-1.5 rounded-lg bg-[#313244] hover:bg-[#45475a] text-[#cdd6f4] text-xs font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-45"
+                title="Revenir aux sous-titres et au texte avant traduction"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Original</span>
               </button>
             )}
           </div>

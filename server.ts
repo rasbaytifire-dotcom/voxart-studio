@@ -225,6 +225,9 @@ async function startServer() {
     });
   });
 
+const STAGE_DIRECTION_PAREN_REGEX =
+  /\((?=[^()]{1,90}\))[^()]*(?:\b(?:pause|silence|respir\w*|souffl\w*|soupir\w*|rir\w*|souri\w*|chuchot\w*|murmur\w*|voix|ton|style|rythm\w*|cadenc\w*|émot\w*|emot\w*|grave|doux|doucement|fort|lent|lentement|rapide|calme|intense|dramat\w*|solennel\w*|crescendo|decrescendo|ralent\w*|accélér\w*|acceler\w*|emphase|accent|musique|bruit|fond|sabar|kora|tama|balafon|xalam|riti|intro|outro|refrain|couplet|whisper\w*|laugh\w*|sigh\w*|breath\w*|beat|music|sfx|fx|tone|voice|slow\w*|fast|soft\w*|loud\w*)\b)[^()]*\)/gi;
+
 function cleanTextForSpeech(text: string): string {
   if (!text || typeof text !== 'string') return '';
   return text
@@ -242,10 +245,14 @@ function cleanTextForSpeech(text: string): string {
     .replace(/\[(?:respiration|souffle)\]/gi, '... ')
     .replace(/\[(?:pause|silence)(?:\s*\d+s?)?\]/gi, '... — ... ')
     .replace(/\[\/?(?:emphase|crescendo|murmure|ralentir|accelerando|fort|doux)\]/gi, ' ')
-    .replace(/\[[^\]]+\]/g, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\{[^}]*\}/g, ' ')
+    .replace(/【[^】]*】/g, ' ')
+    .replace(STAGE_DIRECTION_PAREN_REGEX, ' ')
     .replace(/https?:\/\/\S+/g, '')
     .replace(/^>\s+/gm, '')
     .replace(/^[-*_]{3,}\s*$/gm, '')
+    .replace(/[ \t]+([.,:;?!])/g, '$1')
     .replace(/[ \t]{2,}/g, ' ')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
@@ -287,105 +294,213 @@ function cleanTextForSpeech(text: string): string {
         }
       };
 
-      let response;
+      const resolveBcp47Language = (lang?: string): string | undefined => {
+        const l = String(lang || '').toLowerCase();
+        if (!l) return undefined;
+        if (l.includes('wolof')) return 'wo-SN';
+        if (l.includes('fran') || l.includes('french')) return 'fr-FR';
+        if (l.includes('angla') || l.includes('english')) return 'en-US';
+        if (l.includes('espa') || l.includes('spanish')) return 'es-ES';
+        if (l.includes('arab')) return 'ar-SA';
+        if (l.includes('pulaar') || l.includes('fula')) return 'ff-SN';
+        if (l.includes('portug')) return 'pt-PT';
+        return undefined;
+      };
+
+      const bcp47Lang = resolveBcp47Language(language);
+      const isWolof = bcp47Lang === 'wo-SN';
+
+      let base64Audio: string | undefined;
       if (multiSpeaker && speakers && Array.isArray(speakers) && speakers.length === 2) {
-        response = await runWithKeyFallback((client) =>
-          client.models.generateContent({
-            model: "gemini-3.8-flash-tts",
-            contents: [
-              {
-                role: "user",
-                parts: speakers.map((s: any) => ({
-                  text: `${s.name}: ${s.text}`,
-                  speechMetadata: {
-                    speaker: s.name,
-                    style: s.style || "Engaging podcast conversation tone",
-                  },
-                })),
-              },
-            ],
-            config: {
-              responseModalities: ["AUDIO"],
-              speechConfig: {
-                multiSpeakerVoiceConfig: {
-                  speakerVoiceConfigs: speakers.map((s: any) => ({
-                    speaker: s.name,
-                    voiceConfig: {
-                      prebuiltVoiceConfig: { voiceName: s.voice || "Kore" },
-                    },
+        const speakerInputs = speakers.map((s: any) => ({
+          type: "text" as const,
+          text: `${s.name}: ${cleanTextForSpeech(s.text || "")}`,
+          annotations: [
+            {
+              type: "speech_metadata" as const,
+              speaker: String(s.name),
+              style: String(s.style || (isWolof ? "Speak clearly and naturally in Senegalese Wolof (wo-SN)." : "Engaging podcast conversation tone")),
+            },
+          ],
+        }));
+        try {
+          const interaction = await runWithKeyFallback((client) =>
+            client.interactions.create({
+              model: "gemini-3.8-flash-tts",
+              input: speakerInputs,
+              response_format: { type: "audio" },
+              generation_config: {
+                speech_config: {
+                  speakers: speakers.map((s: any) => ({
+                    speaker: String(s.name),
+                    voice: s.voice || "Kore",
                   })),
                 },
               },
-            },
-          })
-        );
+              store: false,
+            })
+          );
+          base64Audio = interaction?.output_audio?.data;
+        } catch (multiErr: any) {
+          console.warn("Multi-speaker interactions.create fallback:", multiErr?.message || multiErr);
+          const response = await runWithKeyFallback((client) =>
+            client.models.generateContent({
+              model: "gemini-3.8-flash-tts",
+              contents: [
+                {
+                  role: "user",
+                  parts: speakers.map((s: any) => ({
+                    text: `${s.name}: ${cleanTextForSpeech(s.text || "")}`,
+                    speechMetadata: {
+                      speaker: s.name,
+                      style: s.style || "Engaging podcast conversation tone",
+                    },
+                  })),
+                },
+              ],
+              config: {
+                responseModalities: ["AUDIO"],
+                speechConfig: {
+                  multiSpeakerVoiceConfig: {
+                    speakerVoiceConfigs: speakers.map((s: any) => ({
+                      speaker: s.name,
+                      voiceConfig: {
+                        prebuiltVoiceConfig: { voiceName: s.voice || "Kore" },
+                      },
+                    })),
+                  },
+                },
+              },
+            })
+          );
+          base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+        }
       } else {
         const cleanCustomStyle = typeof customVoiceStyle === 'string' ? customVoiceStyle.trim() : '';
-        const comprehensiveStyle = [
-          language ? `Langue: ${language}` : '',
-          gender ? `Timbre: ${gender}` : '',
-          cleanCustomStyle ? `Empreinte vocale personnalisée (Voice Design): ${cleanCustomStyle}` : '',
-          style && (!cleanCustomStyle || !cleanCustomStyle.includes(style)) ? `Style contextuel: ${style}` : ''
-        ].filter(Boolean).join('. ');
+        const cleanUserStyle = typeof style === 'string' ? style.trim() : '';
+        // Avoid verbose meta-instructions for Wolof (e.g. mentioning "greetings" or phonetic lists),
+        // which can trigger hallucinated words/numbers in TTS. Rely on the BCP-47 `language: "wo-SN"` config.
+        const comprehensiveStyle = isWolof
+          ? [
+              cleanCustomStyle ? cleanCustomStyle : '',
+              cleanUserStyle && (!cleanCustomStyle || !cleanCustomStyle.includes(cleanUserStyle)) ? cleanUserStyle : ''
+            ].filter(Boolean).join('. ')
+          : [
+              language ? `Language: ${language}` : '',
+              gender ? `Voice timbre: ${gender}` : '',
+              cleanCustomStyle ? `Voice Design profile: ${cleanCustomStyle}` : '',
+              cleanUserStyle && (!cleanCustomStyle || !cleanCustomStyle.includes(cleanUserStyle)) ? `Delivery style: ${cleanUserStyle}` : ''
+            ].filter(Boolean).join('. ');
 
-        // When a custom Voice Design directive is provided, prefer gemini-3.8-flash-tts first
-        const preferredModel = cleanCustomStyle
-          ? "gemini-3.8-flash-tts"
-          : (model || "gemini-3.8-flash-lite-tts");
+        // Empirically, gemini-3.8-flash-lite-tts delivers cleaner Wolof pronunciation and higher rate limits
+        // than gemini-3.8-flash-tts; reserve flash-tts first only for custom Voice Design profiles.
+        const preferredModel = isWolof
+          ? (cleanCustomStyle ? "gemini-3.8-flash-tts" : "gemini-3.8-flash-lite-tts")
+          : (cleanCustomStyle ? "gemini-3.8-flash-tts" : (model || "gemini-3.8-flash-lite-tts"));
         const fallbackModel = preferredModel === "gemini-3.8-flash-tts"
           ? "gemini-3.8-flash-lite-tts"
           : "gemini-3.8-flash-tts";
-        const modelsChain = [preferredModel, fallbackModel];
-        const uniqueModels = Array.from(new Set(modelsChain));
+        const uniqueModels = Array.from(new Set([preferredModel, fallbackModel]));
+
+        const isProhibitedContentError = (e: any): boolean => {
+          const msg = String(e?.message || e?.error?.error?.message || '').toLowerCase();
+          const code = String(e?.error?.error?.code || '').toLowerCase();
+          return code === 'prohibited_content' || msg.includes('prohibited_content') || msg.includes('sensitive words');
+        };
 
         let lastError;
         for (const m of uniqueModels) {
           try {
-            response = await runWithKeyFallback((client) =>
-              client.models.generateContent({
-                model: m,
-                contents: [
+            const interactionInput = comprehensiveStyle
+              ? [
                   {
-                    role: "user",
-                    parts: [
+                    type: "text" as const,
+                    text: sanitizedText,
+                    annotations: [
                       {
-                        text: sanitizedText,
-                        ...(comprehensiveStyle ? { speechMetadata: { style: comprehensiveStyle } } : {}),
+                        type: "speech_metadata" as const,
+                        style: comprehensiveStyle,
                       },
                     ],
                   },
-                ],
-                config: {
-                  responseModalities: ["AUDIO"],
-                  speechConfig: {
-                    voiceConfig: {
-                      prebuiltVoiceConfig: { voiceName: voiceName || "Kore" },
+                ]
+              : sanitizedText;
+
+            const interaction = await runWithKeyFallback((client) =>
+              client.interactions.create({
+                model: m,
+                input: interactionInput,
+                response_format: { type: "audio" },
+                generation_config: {
+                  speech_config: [
+                    {
+                      ...(bcp47Lang ? { language: bcp47Lang } : {}),
+                      voice: voiceName || "Kore",
                     },
-                  },
+                  ],
                 },
+                store: false,
               })
             );
-            break; // Success!
+            base64Audio = interaction?.output_audio?.data;
+            if (base64Audio) break;
           } catch (e: any) {
             lastError = e;
-            console.warn(`Model ${m} encountered error/quota limit, trying fallback model...`, e?.message || e);
+            console.warn(`TTS interactions.create failed on ${m}, trying next...`, e?.message || e);
+            if (isProhibitedContentError(e)) break;
           }
         }
 
-        if (!response) {
-          throw lastError || new Error("All Gemini TTS models exhausted quota.");
+        // Secondary compatibility fallback if interactions.create returned no audio (skip if safety-blocked)
+        if (!base64Audio && !(lastError && isProhibitedContentError(lastError))) {
+          for (const m of uniqueModels) {
+            try {
+              const response = await runWithKeyFallback((client) =>
+                client.models.generateContent({
+                  model: m,
+                  contents: [
+                    {
+                      role: "user",
+                      parts: [
+                        {
+                          text: sanitizedText,
+                          ...(comprehensiveStyle ? { speechMetadata: { style: comprehensiveStyle } } : {}),
+                        },
+                      ],
+                    },
+                  ],
+                  config: {
+                    responseModalities: ["AUDIO"],
+                    speechConfig: {
+                      voiceConfig: {
+                        prebuiltVoiceConfig: { voiceName: voiceName || "Kore" },
+                      },
+                    },
+                  },
+                })
+              );
+              base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+              if (base64Audio) break;
+            } catch (e: any) {
+              lastError = e;
+            }
+          }
+        }
+
+        if (!base64Audio) {
+          throw lastError || new Error("No audio data returned from Gemini TTS engine.");
         }
       }
 
-      const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
       if (!base64Audio) {
         throw new Error("No audio data returned from Gemini TTS engine.");
       }
 
-      res.json({ audio: base64Audio });
+      res.json({ audio: base64Audio, languageCode: bcp47Lang || null });
     } catch (err: any) {
       const errMsg = err?.message || String(err || "");
-      console.error("TTS endpoint error:", err?.status, errMsg);
+      const statusCode = err?.status || err?.statusCode;
+      console.error("TTS endpoint error:", statusCode, errMsg);
       const isKey =
         errMsg.includes("API key not valid") ||
         errMsg.includes("API_KEY_INVALID") ||
@@ -398,7 +513,13 @@ function cleanTextForSpeech(text: string): string {
           message: "Clé API Gemini non reconnue ou invalide. Utilisation de la voix de synthèse locale."
         });
       }
-      const isQuota = err?.status === 429 || errMsg.includes("RESOURCE_EXHAUSTED") || errMsg.includes("quota");
+      const lowerMsg = errMsg.toLowerCase();
+      if (lowerMsg.includes("prohibited_content") || lowerMsg.includes("sensitive words")) {
+        return res.status(400).json({
+          error: "Certains mots du texte (souvent un faux positif en wolof) ont été bloqués par le filtre de sécurité Gemini. Essayez de reformuler légèrement la phrase."
+        });
+      }
+      const isQuota = statusCode === 429 || errMsg.includes("RESOURCE_EXHAUSTED") || lowerMsg.includes("too_many_requests") || lowerMsg.includes("quota");
       if (isQuota) {
         return res.status(429).json({ 
           error: "Quota journalier gratuit Gemini atteint. Veuillez patienter ou configurer votre clé API dans les Paramètres." 
@@ -1531,6 +1652,528 @@ RÈGLES SRT STRICTES :
     } finally {
       if (fs.existsSync(tempInputPath)) fs.unlinkSync(tempInputPath);
       if (fs.existsSync(tempOutputPath)) fs.unlinkSync(tempOutputPath);
+    }
+  });
+
+  // Translate synchronized subtitle segments (preserving exact count & timecodes) and/or full script text
+  app.post("/api/translate-subtitles", async (req, res) => {
+    try {
+      const {
+        targetLanguage = 'Français',
+        segments: inputSegments,
+        rawText: inputRawText = '',
+      } = req.body || {};
+
+      const cleanTargetLang = String(targetLanguage || '').trim();
+      if (!cleanTargetLang) {
+        return res.status(400).json({ error: "Langue cible manquante." });
+      }
+
+      const validSegments: Array<{ start: number; end: number; text: string }> = Array.isArray(inputSegments)
+        ? inputSegments
+            .filter((s: any) => s && typeof s.text === 'string' && s.text.trim().length > 0)
+            .map((s: any) => ({
+              start: Number(s.start) || 0,
+              end: Number(s.end) || 0,
+              text: String(s.text).replace(/\r?\n/g, ' ').trim(),
+            }))
+        : [];
+      const cleanRawText = String(inputRawText || '').trim();
+
+      if (validSegments.length === 0 && !cleanRawText) {
+        return res.status(400).json({ error: "Aucun sous-titre ni texte à traduire." });
+      }
+
+      const effectiveKey = extractEffectiveApiKey(req);
+      if (!effectiveKey) {
+        return res.status(401).json({ error: "Clé API invalide ou absente" });
+      }
+
+      const effectiveAi = getEffectiveAi(effectiveKey);
+      const serverEnvKey = (process.env.GEMINI_API_KEY || process.env.API_KEY || '').trim();
+      const canFallbackToServerEnv = !!(serverEnvKey && isValidGeminiKey(serverEnvKey) && effectiveKey !== serverEnvKey);
+
+      const languageGuidance =
+        cleanTargetLang.toLowerCase().includes('wolof')
+          ? "Traduis en wolof sénégalais naturel et fluide (avec orthographe lisible : ë, ñ, é, à, etc.). Évite le mot-à-mot rigide."
+          : `Traduis en ${cleanTargetLang} naturel, idiomatique et fidèle au sens, au ton et à la durée de chaque phrase pour un doublage vidéo et des sous-titres fluides.`;
+
+      const systemInstruction =
+        validSegments.length > 0
+          ? `Tu es un traducteur professionnel de sous-titres et doublage vidéo (Français, Wolof sénégalais, Anglais, Espagnol, Arabe, Pulaar, Sérère, Mandingue).
+${languageGuidance}
+RÈGLES STRICTES :
+1. Retourne EXACTEMENT ${validSegments.length} éléments dans "translatedSegments", dans le même ordre que les segments reçus.
+2. Chaque sous-titre traduit doit être concis, lisible à l'écran et adapté au rythme de la phrase originale.
+3. "translatedText" contient la traduction continue et fluide de l'ensemble du texte.
+4. N'ajoute ni commentaire, ni numérotation, ni note entre parenthèses.`
+          : `Tu es un traducteur professionnel de voix off et scripts vidéo (Français, Wolof sénégalais, Anglais, Espagnol, Arabe, Pulaar, Sérère, Mandingue).
+${languageGuidance}
+Retourne uniquement la traduction fluide dans "translatedText" (sans commentaire) et un tableau vide pour "translatedSegments".`;
+
+      const userPayload =
+        validSegments.length > 0
+          ? `Segments à traduire vers "${cleanTargetLang}" (${validSegments.length} segments exacts) :\n${JSON.stringify(
+              validSegments.map((s, i) => ({ index: i + 1, text: s.text })),
+              null,
+              2
+            )}`
+          : `Texte à traduire vers "${cleanTargetLang}" :\n${cleanRawText}`;
+
+      const translateSchema = {
+        type: "object",
+        properties: {
+          translatedText: {
+            type: "string",
+            description: "Full continuous translation matching the target language.",
+          },
+          translatedSegments: {
+            type: "array",
+            items: { type: "string" },
+            description: "Exact 1-to-1 translated subtitle lines preserving input order and count.",
+          },
+        },
+        required: ["translatedText", "translatedSegments"],
+      };
+
+      const modelsChain = ["gemini-3.5-flash-lite", "gemini-helium"];
+      let parsed: { translatedText: string; translatedSegments: string[] } | null = null;
+      let lastErr: any = null;
+
+      const runTranslate = async (client: GoogleGenAI, modelName: string) =>
+        client.interactions.create({
+          model: modelName,
+          system_instruction: systemInstruction,
+          input: userPayload,
+          store: false,
+          generation_config: {
+            thinking_level: modelName === "gemini-3.5-flash-lite" ? "minimal" : "low",
+          },
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema: translateSchema,
+          },
+        });
+
+      for (const m of modelsChain) {
+        try {
+          let interaction;
+          try {
+            interaction = await runTranslate(effectiveAi, m);
+          } catch (innerErr: any) {
+            const innerMsg = innerErr?.message || String(innerErr || "");
+            const isBadKey = innerMsg.includes("API key not valid") || innerMsg.includes("API_KEY_INVALID");
+            if (isBadKey && canFallbackToServerEnv) {
+              interaction = await runTranslate(serverAi, m);
+            } else {
+              throw innerErr;
+            }
+          }
+
+          const rawJson = (interaction?.output_text || "").trim();
+          if (!rawJson) continue;
+          const candidate = JSON.parse(rawJson);
+          const candidateText = typeof candidate?.translatedText === "string" ? candidate.translatedText.trim() : "";
+          const candidateSegs: string[] = Array.isArray(candidate?.translatedSegments)
+            ? candidate.translatedSegments.map((x: any) => String(x || "").trim())
+            : [];
+
+          if (validSegments.length > 0 && candidateSegs.length === validSegments.length) {
+            parsed = {
+              translatedText: candidateText || candidateSegs.join(" "),
+              translatedSegments: candidateSegs,
+            };
+            break;
+          }
+          if (validSegments.length === 0 && candidateText) {
+            parsed = {
+              translatedText: candidateText,
+              translatedSegments: [],
+            };
+            break;
+          }
+          if (!parsed && (candidateText || candidateSegs.length > 0)) {
+            parsed = {
+              translatedText: candidateText || candidateSegs.join(" "),
+              translatedSegments: candidateSegs,
+            };
+          }
+        } catch (e: any) {
+          lastErr = e;
+          console.warn(`Translation error with model ${m}:`, e?.message || e);
+        }
+      }
+
+      if (!parsed || (!parsed.translatedText && parsed.translatedSegments.length === 0)) {
+        throw lastErr || new Error("La traduction n'a retourné aucun résultat.");
+      }
+
+      const translatedSegmentsOut = validSegments.map((seg, idx) => ({
+        start: seg.start,
+        end: seg.end,
+        text: parsed!.translatedSegments[idx] || seg.text,
+      }));
+
+      return res.json({
+        targetLanguage: cleanTargetLang,
+        translatedText:
+          parsed.translatedText || translatedSegmentsOut.map((s) => s.text).join(" "),
+        translatedSegments: translatedSegmentsOut,
+      });
+    } catch (err: any) {
+      console.error("Translate subtitles error:", err);
+      const msg = err?.message || "";
+      if (err?.status === 429 || msg.includes("RESOURCE_EXHAUSTED") || msg.includes("quota")) {
+        return res.status(429).json({
+          error: "Quota Gemini temporairement atteint pour la traduction. Réessayez dans un instant.",
+        });
+      }
+      if (msg.includes("API_KEY_INVALID") || msg.includes("API key not valid") || msg.includes("PERMISSION_DENIED")) {
+        return res.status(401).json({
+          error: "Clé API Gemini invalide ou expirée. Vérifiez vos Réglages.",
+        });
+      }
+      return res.status(500).json({
+        error: "Erreur lors de la traduction des sous-titres.",
+      });
+    }
+  });
+
+  // Analyze imported video visually (client-extracted keyframes JSON OR small multipart video) and generate a synchronized voiceover script (SRT)
+  app.post("/api/analyze-video-script", upload.single("file"), async (req, res) => {
+    const fs = (await import("fs")).default;
+    const path = (await import("path")).default;
+    const os = (await import("os")).default;
+
+    const file = req.file;
+    const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const ext = file
+      ? path.extname(file.originalname || "") ||
+        (file.mimetype?.includes("webm") ? ".webm" : ".mp4")
+      : ".mp4";
+    const tempDir = path.join(os.tmpdir(), `video-analyze-${stamp}`);
+    const tempInputPath = path.join(tempDir, `source${ext}`);
+
+    const formatSrtTime = (sec: number): string => {
+      const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
+      const hrs = Math.floor(safe / 3600);
+      const mins = Math.floor((safe % 3600) / 60);
+      const secs = Math.floor(safe % 60);
+      const ms = Math.round((safe - Math.floor(safe)) * 1000);
+      const clampedMs = Math.min(999, Math.max(0, ms));
+      return `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")},${String(clampedMs).padStart(3, "0")}`;
+    };
+
+    const formatLabelTime = (sec: number): string => {
+      const safe = Math.max(0, Math.round(sec));
+      const m = Math.floor(safe / 60);
+      const s = safe % 60;
+      return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+    };
+
+    try {
+      const effectiveKey = extractEffectiveApiKey(req);
+      if (!effectiveKey) {
+        return res.status(401).json({ error: "Clé API Gemini invalide ou absente." });
+      }
+
+      const targetLanguage = String(req.body?.language || "Français").trim() || "Français";
+      const targetTone = String(req.body?.tone || "Narratif & Cinématographique").trim() || "Narratif & Cinématographique";
+      const userInstructions = String(req.body?.instructions || "").trim().slice(0, 600);
+      const hintDuration = Number(req.body?.durationSec);
+
+      let durationSec = Number.isFinite(hintDuration) && hintDuration > 0 ? Math.max(1, hintDuration) : 15;
+      const extractedFrames: Array<{ tSec: number; base64: string }> = [];
+
+      // Fast path: lightweight JPEG keyframes already extracted in the browser (works for any video size, avoids HTTP 413)
+      const incomingFrames = Array.isArray(req.body?.frames) ? req.body.frames : null;
+      if (incomingFrames && incomingFrames.length > 0) {
+        for (const f of incomingFrames.slice(0, 16)) {
+          const rawB64 = typeof f?.base64 === "string" ? f.base64.trim() : "";
+          const cleanB64 = rawB64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, "");
+          if (!cleanB64 || cleanB64.length > 2_500_000) continue;
+          const tVal = Number(f?.tSec);
+          extractedFrames.push({
+            tSec: Number.isFinite(tVal) && tVal >= 0 ? tVal : 0,
+            base64: cleanB64,
+          });
+        }
+        extractedFrames.sort((a, b) => a.tSec - b.tSec);
+        if (extractedFrames.length > 0 && !(Number.isFinite(hintDuration) && hintDuration > 0)) {
+          durationSec = Math.max(2, extractedFrames[extractedFrames.length - 1].tSec + 1.5);
+        }
+      } else {
+        if (!file) {
+          return res.status(400).json({ error: "Aucune vidéo ni image clé reçue pour l'analyse." });
+        }
+        const ffmpeg = await getConfiguredFfmpeg();
+        fs.mkdirSync(tempDir, { recursive: true });
+        fs.writeFileSync(tempInputPath, file.buffer);
+
+        // Probe exact video duration and stream info
+        const probeData: any = await new Promise((resolve) => {
+          ffmpeg.ffprobe(tempInputPath, (err, metadata) => {
+            if (err) resolve(null);
+            else resolve(metadata);
+          });
+        });
+
+        const hasVideoStream = Array.isArray(probeData?.streams)
+          ? probeData.streams.some((s: any) => s.codec_type === "video")
+          : true;
+        if (!hasVideoStream) {
+          return res.status(400).json({
+            error: "Le fichier importé ne contient pas de flux vidéo à analyser.",
+          });
+        }
+
+        const probedDur = Number(probeData?.format?.duration);
+        if (Number.isFinite(probedDur) && probedDur > 0) {
+          durationSec = Math.max(1, probedDur);
+        }
+
+        // Adaptive evenly-spaced keyframe sampling (4 to 14 frames)
+        const frameCount = Math.max(4, Math.min(14, Math.round(durationSec / 2.5) + 1));
+        const timestamps: number[] = [];
+        for (let i = 0; i < frameCount; i++) {
+          const rawT =
+            frameCount === 1
+              ? durationSec * 0.2
+              : (i / (frameCount - 1)) * Math.max(0.2, durationSec - 0.15);
+          timestamps.push(Number(rawT.toFixed(2)));
+        }
+
+        for (let i = 0; i < timestamps.length; i++) {
+          const tSec = timestamps[i];
+          const frameFile = path.join(tempDir, `frame-${String(i).padStart(2, "0")}.jpg`);
+          try {
+            await new Promise<void>((resolve, reject) => {
+              ffmpeg(tempInputPath)
+                .seekInput(Math.max(0, tSec))
+                .frames(1)
+                .outputOptions(["-vf", "scale='min(512,iw)':-2", "-q:v", "6"])
+                .on("end", () => resolve())
+                .on("error", reject)
+                .save(frameFile);
+            });
+            if (fs.existsSync(frameFile)) {
+              const buf = fs.readFileSync(frameFile);
+              if (buf.length > 0) {
+                extractedFrames.push({ tSec, base64: buf.toString("base64") });
+              }
+            }
+          } catch (frameErr: any) {
+            console.warn(`Skipping frame at ${tSec}s:`, frameErr?.message || frameErr);
+          }
+        }
+      }
+
+      if (extractedFrames.length === 0) {
+        return res.status(500).json({
+          error: "Impossible d'extraire des images de cette vidéo pour l'analyse visuelle.",
+        });
+      }
+
+      const effectiveAi = getEffectiveAi(effectiveKey);
+      const serverEnvKey = (process.env.GEMINI_API_KEY || process.env.API_KEY || "").trim();
+      const canFallbackToServerEnv = !!(
+        serverEnvKey &&
+        isValidGeminiKey(serverEnvKey) &&
+        effectiveKey !== serverEnvKey
+      );
+
+      const languageGuidance = targetLanguage.toLowerCase().includes("wolof")
+        ? "Écris en wolof sénégalais naturel et fluide (orthographe claire : ë, ñ, é, à, etc.) ; si le mode est bilingue, intègre naturellement les formules wolof et françaises."
+        : `Écris dans un ${targetLanguage} naturel, oral, fluide et incarné.`;
+
+      const systemInstruction = `Tu es un directeur artistique, scénariste et réalisateur voix off spécialisé en montage vidéo court et documentaire (dont le patrimoine et la création contemporaine sénégalaise/africaine lorsque les images s'y prêtent).
+Analyse attentivement la séquence d'images horodatées extraites de la vidéo (durée totale : ${durationSec.toFixed(1)} secondes).
+Rédige un script de voix off parfaitement synchronisé avec ce qui apparaît à l'écran à chaque instant.
+
+Paramètres demandés :
+- Langue : ${targetLanguage} (${languageGuidance})
+- Ton / Style : ${targetTone}
+${userInstructions ? `- Consigne de l'auteur : ${userInstructions}` : ""}
+
+RÈGLES STRICTES :
+1. Décris et raconte ce qui correspond réellement aux images visibles (lieux, actions, objets, expressions, ambiance, transitions) sans inventer d'éléments absents.
+2. Découpe le script en segments chronologiques NON chevauchants qui couvrent harmonieusement de 0.0 à ${durationSec.toFixed(1)} secondes.
+3. Adapte la longueur de chaque phrase au temps disponible (environ 2,2 à 2,6 mots par seconde maximum) pour que la voix off se cale confortablement sur chaque plan.
+4. N'inclus AUCUN crochet [pause], AUCUNE parenthèse d'indication, AUCUN astérisque ni emoji dans le champ "text" : chaque "text" doit être directement prêt à être lu par une voix de synthèse et affiché en sous-titres.
+5. "visualNote" contient une brève note descriptive en français (1 ligne max) de ce qu'on voit sur le plan.
+6. "title" est un titre court accrocheur (max 60 caractères) et "summary" résume la vidéo en 1 phrase.`;
+
+      const schema = {
+        type: "object",
+        properties: {
+          title: { type: "string" },
+          summary: { type: "string" },
+          segments: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                startSec: { type: "number" },
+                endSec: { type: "number" },
+                visualNote: { type: "string" },
+                text: { type: "string" },
+              },
+              required: ["startSec", "endSec", "visualNote", "text"],
+            },
+          },
+        },
+        required: ["title", "summary", "segments"],
+      };
+
+      const inputBlocks: any[] = [
+        {
+          type: "text",
+          text: `Voici ${extractedFrames.length} images clés extraites chronologiquement d'une vidéo de ${durationSec.toFixed(1)} secondes. Génère le script de voix off synchronisé.`,
+        },
+      ];
+      for (const fr of extractedFrames) {
+        inputBlocks.push({
+          type: "text",
+          text: `[Plan à ${formatLabelTime(fr.tSec)} — t=${fr.tSec.toFixed(1)}s]`,
+        });
+        inputBlocks.push({
+          type: "image",
+          mime_type: "image/jpeg",
+          data: fr.base64,
+        });
+      }
+
+      const modelsChain = ["gemini-3.5-flash-lite", "gemini-helium"];
+      let parsed: {
+        title: string;
+        summary: string;
+        segments: Array<{ startSec: number; endSec: number; visualNote: string; text: string }>;
+      } | null = null;
+      let lastErr: any = null;
+
+      const runAnalyze = async (client: GoogleGenAI, modelName: string) =>
+        client.interactions.create({
+          model: modelName,
+          system_instruction: systemInstruction,
+          input: inputBlocks,
+          store: false,
+          generation_config: {
+            thinking_level: modelName === "gemini-3.5-flash-lite" ? "minimal" : "low",
+          },
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema,
+          },
+        });
+
+      for (const m of modelsChain) {
+        try {
+          let interaction;
+          try {
+            interaction = await runAnalyze(effectiveAi, m);
+          } catch (innerErr: any) {
+            const innerMsg = innerErr?.message || String(innerErr || "");
+            const isBadKey = innerMsg.includes("API key not valid") || innerMsg.includes("API_KEY_INVALID");
+            if (isBadKey && canFallbackToServerEnv) {
+              interaction = await runAnalyze(serverAi, m);
+            } else {
+              throw innerErr;
+            }
+          }
+          const rawJson = (interaction?.output_text || "").trim();
+          if (!rawJson) continue;
+          const candidate = JSON.parse(rawJson);
+          if (Array.isArray(candidate?.segments) && candidate.segments.length > 0) {
+            parsed = {
+              title: String(candidate.title || "Script voix off vidéo").trim(),
+              summary: String(candidate.summary || "").trim(),
+              segments: candidate.segments,
+            };
+            break;
+          }
+        } catch (e: any) {
+          lastErr = e;
+          console.warn(`Video script analysis failed with model ${m}:`, e?.message || e);
+        }
+      }
+
+      if (!parsed || parsed.segments.length === 0) {
+        throw lastErr || new Error("Aucun script synchronisé n'a été généré.");
+      }
+
+      // Normalize, sort, clamp to [0, durationSec], prevent overlaps, and sanitize spoken text
+      const normalized = parsed.segments
+        .map((s) => ({
+          start: Math.max(0, Math.min(durationSec - 0.1, Number(s.startSec) || 0)),
+          end: Math.max(0.2, Math.min(durationSec, Number(s.endSec) || durationSec)),
+          visualNote: String(s.visualNote || "").trim(),
+          text: cleanTextForSpeech(String(s.text || "").replace(/\r?\n/g, " ").trim()),
+        }))
+        .filter((s) => s.text.length > 0)
+        .sort((a, b) => a.start - b.start);
+
+      const cleanSegments: Array<{ start: number; end: number; visualNote: string; text: string }> = [];
+      let prevEnd = 0;
+      for (let i = 0; i < normalized.length; i++) {
+        const cur = normalized[i];
+        const start = Number(Math.max(prevEnd, cur.start).toFixed(2));
+        if (start >= durationSec - 0.25) continue;
+        const fallbackEnd = Math.min(durationSec, start + 2.5);
+        const rawEnd = cur.end > start + 0.3 ? cur.end : fallbackEnd;
+        const end = Number(Math.min(durationSec, Math.max(start + 0.25, rawEnd)).toFixed(2));
+        cleanSegments.push({ start, end, visualNote: cur.visualNote, text: cur.text });
+        prevEnd = end;
+      }
+
+      if (cleanSegments.length === 0) {
+        throw new Error("Les segments générés étaient vides après nettoyage.");
+      }
+
+      const rawText = cleanSegments.map((s) => s.text).join(" ");
+      const srtContent = cleanSegments
+        .map(
+          (s, idx) =>
+            `${idx + 1}\n${formatSrtTime(s.start)} --> ${formatSrtTime(s.end)}\n${s.text}`
+        )
+        .join("\n\n");
+
+      return res.json({
+        title: parsed.title,
+        summary: parsed.summary,
+        durationSec: Number(durationSec.toFixed(2)),
+        framesAnalyzed: extractedFrames.length,
+        language: targetLanguage,
+        tone: targetTone,
+        segments: cleanSegments,
+        rawText,
+        srtContent,
+      });
+    } catch (err: any) {
+      console.error("Analyze video script error:", err);
+      const msg = err?.message || "";
+      if (err?.status === 429 || msg.includes("RESOURCE_EXHAUSTED") || msg.includes("quota")) {
+        return res.status(429).json({
+          error: "Quota Gemini temporairement atteint. Réessayez dans un instant.",
+        });
+      }
+      if (msg.includes("API_KEY_INVALID") || msg.includes("API key not valid") || msg.includes("PERMISSION_DENIED")) {
+        return res.status(401).json({
+          error: "Clé API Gemini invalide ou expirée. Vérifiez vos Réglages.",
+        });
+      }
+      return res.status(500).json({
+        error: msg || "Erreur lors de l'analyse de la vidéo.",
+      });
+    } finally {
+      try {
+        if (fs.existsSync(tempDir)) {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+      } catch {
+        // ignore temp cleanup errors
+      }
     }
   });
 

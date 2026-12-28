@@ -1185,13 +1185,23 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
   const handleInstallKemanStarterPack = async () => {
     setIsInstallingPack(true);
     try {
-      const existingTitles = new Set(chunks.map(c => c.title.trim().toLowerCase()));
-      const toInstall = KEMAN_STARTER_KNOWLEDGE_PACK.filter(
-        docItem => !existingTitles.has(docItem.title.trim().toLowerCase())
+      const existingByTitle = new Map(
+        chunks.map(c => [c.title.trim().toLowerCase(), c])
       );
+      const toInstall = KEMAN_STARTER_KNOWLEDGE_PACK.filter(
+        docItem => !existingByTitle.has(docItem.title.trim().toLowerCase())
+      );
+      const toUpdate = KEMAN_STARTER_KNOWLEDGE_PACK.filter(docItem => {
+        const existing = existingByTitle.get(docItem.title.trim().toLowerCase());
+        return (
+          existing &&
+          existing.source === 'starter_pack' &&
+          existing.content.trim() !== docItem.content.trim()
+        );
+      });
 
-      if (toInstall.length === 0) {
-        addToast(`Le Pack de démarrage Keman AI (${KEMAN_STARTER_KNOWLEDGE_PACK.length} fiches) est déjà installé dans ta base.`, "info");
+      if (toInstall.length === 0 && toUpdate.length === 0) {
+        addToast(`Le Pack de démarrage Keman AI (${KEMAN_STARTER_KNOWLEDGE_PACK.length} fiches) est déjà à jour dans ta base.`, "info");
         return;
       }
 
@@ -1202,9 +1212,10 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
       }
 
       const installedItems: KnowledgeChunkItem[] = [];
+      const updatedMap = new Map<string, KnowledgeChunkItem>();
       let cloudSavedCount = 0;
 
-      for (const item of toInstall) {
+      const embedText = async (content: string) => {
         let embedding: number[] = new Array(768).fill(0.1);
         if (effectiveKey) {
           try {
@@ -1212,7 +1223,7 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
-                text: item.content.substring(0, 2000),
+                text: content.substring(0, 2000),
                 apiKey: effectiveKey
               })
             }, effectiveKey);
@@ -1226,7 +1237,11 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
             // Keep fallback vector when offline or rate-limited
           }
         }
+        return embedding;
+      };
 
+      for (const item of toInstall) {
+        const embedding = await embedText(item.content);
         const nowIso = new Date().toISOString();
         const inferredMeta = inferKnowledgeMetadataHeuristic({
           title: item.title,
@@ -1272,10 +1287,53 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
         });
       }
 
-      setChunks(prev => dedupeById([...installedItems, ...prev]));
+      for (const item of toUpdate) {
+        const existing = existingByTitle.get(item.title.trim().toLowerCase());
+        if (!existing) continue;
+        const embedding = await embedText(item.content);
+        const inferredMeta = inferKnowledgeMetadataHeuristic({
+          title: item.title,
+          content: item.content,
+          category: item.category,
+        });
+        if (cloudReady && isAdmin && !existing.id.startsWith('keman-pack-')) {
+          try {
+            await updateDoc(doc(db, 'knowledge_chunks', existing.id), {
+              category: item.category,
+              instrument: inferredMeta.instrument,
+              etape_protocole: inferredMeta.etape_protocole,
+              content: item.content,
+              embedding,
+              status: 'indexed',
+            });
+            cloudSavedCount += 1;
+          } catch {
+            // Keep local update if Firestore fails
+          }
+        }
+        updatedMap.set(existing.id, {
+          ...existing,
+          category: item.category,
+          instrument: inferredMeta.instrument,
+          etape_protocole: inferredMeta.etape_protocole,
+          content: item.content,
+          embedding,
+          status: 'indexed',
+        });
+      }
+
+      setChunks(prev =>
+        dedupeById([
+          ...installedItems,
+          ...prev.map(c => updatedMap.get(c.id) || c),
+        ])
+      );
       invalidateKnowledgeCache();
+      const parts: string[] = [];
+      if (installedItems.length > 0) parts.push(`${installedItems.length} ajoutée(s)`);
+      if (updatedMap.size > 0) parts.push(`${updatedMap.size} mise(s) à jour`);
       addToast(
-        `Pack Keman AI installé : ${installedItems.length} fiche(s) ajoutée(s)${cloudSavedCount > 0 ? ' et synchronisée(s)' : ''} !`,
+        `Pack Keman AI : ${parts.join(', ')}${cloudSavedCount > 0 ? ' et synchronisée(s)' : ''} !`,
         'success'
       );
     } catch (err: any) {
@@ -1486,10 +1544,12 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({ apiK
   }, [uniqueSubmissions, submissionStatusFilter]);
 
   const missingStarterCount = useMemo(() => {
-    const existingTitles = new Set(chunks.map(c => c.title.trim().toLowerCase()));
-    return KEMAN_STARTER_KNOWLEDGE_PACK.filter(
-      docItem => !existingTitles.has(docItem.title.trim().toLowerCase())
-    ).length;
+    const existingByTitle = new Map(chunks.map(c => [c.title.trim().toLowerCase(), c]));
+    return KEMAN_STARTER_KNOWLEDGE_PACK.filter(docItem => {
+      const existing = existingByTitle.get(docItem.title.trim().toLowerCase());
+      if (!existing) return true;
+      return existing.source === 'starter_pack' && existing.content.trim() !== docItem.content.trim();
+    }).length;
   }, [chunks]);
 
   const filteredChunks = useMemo(() => {
