@@ -6971,6 +6971,129 @@ ${item.text}`;
             }}
             onSaveImageToGallery={handleSaveImageToGallery}
             onOpenProjectVideoStudio={handleOpenProjectVideoStudio}
+            onSaveCameraCapture={({
+              projectName,
+              imageName,
+              imageDataUrl,
+              analysisTitle,
+              analysisText,
+              saveAnalysisAsText,
+              openInStudioAfter,
+            }) => {
+              const target = (projectName || 'Captures Caméra').trim();
+              const updatedLib = { ...library };
+              const prevProj = updatedLib[target] || {
+                audios: [],
+                texts: [],
+                videos: [],
+                images: [],
+              };
+              const nowIso = new Date().toISOString();
+              const baseId = Date.now() + Math.floor(Math.random() * 1000);
+              const nextImages = [
+                ...(prevProj.images || []),
+                {
+                  id: baseId,
+                  name: imageName,
+                  data: imageDataUrl,
+                  subCategory: 'photo' as MediaSubCategory,
+                  createdAt: nowIso,
+                },
+              ];
+              const nextTexts = [...(prevProj.texts || [])];
+              const analysisName = `${analysisTitle || imageName.replace(/\.[^/.]+$/, '')} (Analyse)`;
+              if (saveAnalysisAsText && analysisText) {
+                nextTexts.push({
+                  id: baseId + 1,
+                  name: analysisName,
+                  content: analysisText,
+                  subCategory: 'prompt' as MediaSubCategory,
+                  createdAt: nowIso,
+                });
+              }
+              updatedLib[target] = {
+                ...prevProj,
+                images: nextImages,
+                texts: nextTexts,
+                updatedAt: nowIso,
+              };
+              void saveLibraryToStorage(updatedLib);
+              void autoExportLibraryItemIfEnabled(target, 'images', imageName, imageDataUrl);
+              if (saveAnalysisAsText && analysisText) {
+                void autoExportLibraryItemIfEnabled(target, 'texts', analysisName, analysisText);
+              }
+              showToast(
+                saveAnalysisAsText && analysisText
+                  ? `Photo et analyse enregistrées dans « ${target} » !`
+                  : `Photo enregistrée dans « ${target} » !`,
+                'success'
+              );
+              if (openInStudioAfter && analysisText) {
+                handleUseScriptInStudio(analysisText);
+              }
+            }}
+            onSaveQuickMemo={({ projectName, name, audioDataUrl, noteText }) => {
+              const target = (projectName || 'Idées').trim();
+              const updatedLib = { ...library };
+              const prevProj = updatedLib[target] || {
+                audios: [],
+                texts: [],
+                videos: [],
+                images: [],
+              };
+              const nowIso = new Date().toISOString();
+              const baseId = Date.now() + Math.floor(Math.random() * 1000);
+              const nextAudios = [
+                ...(prevProj.audios || []),
+                {
+                  id: baseId,
+                  name,
+                  data: audioDataUrl,
+                  subCategory: 'voix_off' as MediaSubCategory,
+                  createdAt: nowIso,
+                },
+              ];
+              const nextTexts = [...(prevProj.texts || [])];
+              if (noteText) {
+                nextTexts.push({
+                  id: baseId + 1,
+                  name: `${name} (Note)`,
+                  content: noteText,
+                  subCategory: 'script' as MediaSubCategory,
+                  createdAt: nowIso,
+                });
+              }
+              updatedLib[target] = {
+                ...prevProj,
+                audios: nextAudios,
+                texts: nextTexts,
+                updatedAt: nowIso,
+              };
+              void saveLibraryToStorage(updatedLib);
+              void autoExportLibraryItemIfEnabled(target, 'audios', name, audioDataUrl);
+              showToast(`Mémo vocal enregistré dans « ${target} » !`, 'success');
+            }}
+            onSaveTeleprompterRecording={({ projectName, name, dataUrl }) => {
+              const target = (projectName || 'Idées').trim();
+              handleSaveAnyToLibrary(target, 'audios', name, dataUrl, 'voix_off');
+              showToast(`Prise scène enregistrée dans « ${target} » !`, 'success');
+            }}
+            onUpdateTextContent={(projectName, textId, newContent, newTitle) => {
+              const updatedLib = { ...library };
+              const proj = updatedLib[projectName];
+              if (!proj?.texts) return;
+              updatedLib[projectName] = {
+                ...proj,
+                texts: proj.texts.map((t) =>
+                  String(t.id) === String(textId)
+                    ? { ...t, name: newTitle || t.name, content: newContent }
+                    : t
+                ),
+                updatedAt: new Date().toISOString(),
+              };
+              void saveLibraryToStorage(updatedLib);
+              showToast('Version enregistrée avec succès.', 'success');
+            }}
           />
         )}
 

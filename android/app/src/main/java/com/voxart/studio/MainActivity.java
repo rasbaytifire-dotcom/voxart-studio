@@ -1607,6 +1607,7 @@ public class MainActivity extends AppCompatActivity {
         List<String> needed = new ArrayList<>();
         needed.add(Manifest.permission.RECORD_AUDIO);
         needed.add(Manifest.permission.MODIFY_AUDIO_SETTINGS);
+        needed.add(Manifest.permission.CAMERA);
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
             needed.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
         }

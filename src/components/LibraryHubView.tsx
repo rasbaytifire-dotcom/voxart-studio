@@ -1,16 +1,21 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  BookOpen,
+  Briefcase,
+  Camera,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
   Disc,
   Download,
+  FileDown,
   FileText,
   Film,
   Folder,
   FolderPlus,
+  History,
   Image as ImageIcon,
   LayoutGrid,
   List,
@@ -27,6 +32,7 @@ import {
   Subtitles,
   Mic,
   Trash2,
+  Tv,
   Upload,
   Volume2,
   X,
@@ -56,6 +62,14 @@ import {
 import { LibraryExportDialogTarget, LibraryExportModal } from './LibraryExportModal';
 import { ResolvedImage } from './ResolvedMedia';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { CameraCaptureModal, CameraSavePayload } from './CameraCaptureModal';
+import { PdfExportPickerModal } from './PdfExportPickerModal';
+import { PdfTextDocumentItem, exportTextsToStructuredPdf } from '../utils/pdfExport';
+import { TeleprompterModal } from './TeleprompterModal';
+import { QuickMemoSavePayload, QuickVoiceMemoModal } from './QuickVoiceMemoModal';
+import { TextVersionHistoryModal } from './TextVersionHistoryModal';
+import { LexiconNotebookModal } from './LexiconNotebookModal';
+import { exportProjectDeliverablePack } from '../utils/projectPackExport';
 
 export type {
   LibraryAudioItem,
@@ -210,6 +224,19 @@ interface LibraryHubViewProps {
   onCreateFolder?: (folderPath: string, parentPath?: string) => void;
   onDeleteFolder?: (folderPath: string) => void;
   onMoveProjectToFolder?: (projectName: string, folderPath: string) => void;
+  onSaveCameraCapture?: (payload: CameraSavePayload) => void;
+  onSaveQuickMemo?: (payload: QuickMemoSavePayload) => void;
+  onSaveTeleprompterRecording?: (payload: {
+    projectName: string;
+    name: string;
+    dataUrl: string;
+  }) => void;
+  onUpdateTextContent?: (
+    projectName: string,
+    textId: string | number,
+    newContent: string,
+    newTitle: string
+  ) => void;
 }
 
 export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
@@ -254,6 +281,10 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
   onCreateFolder,
   onDeleteFolder,
   onMoveProjectToFolder,
+  onSaveCameraCapture,
+  onSaveQuickMemo,
+  onSaveTeleprompterRecording,
+  onUpdateTextContent,
 }) => {
   const projectNames = useMemo(() => Object.keys(library), [library]);
 
@@ -488,6 +519,23 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
   const [previewImageItem, setPreviewImageItem] = useState<{ item: LibraryImageItem; idx: number } | null>(null);
   const [exportingAudioId, setExportingAudioId] = useState<number | null>(null);
   const [exportDialogTarget, setExportDialogTarget] = useState<LibraryExportDialogTarget | null>(null);
+  const [showCameraModal, setShowCameraModal] = useState(false);
+  const [showPdfPickerModal, setShowPdfPickerModal] = useState(false);
+  const [pdfPickerInitialProject, setPdfPickerInitialProject] = useState<string>('all');
+  const [showQuickMemoModal, setShowQuickMemoModal] = useState(false);
+  const [showLexiconModal, setShowLexiconModal] = useState(false);
+  const [teleprompterTarget, setTeleprompterTarget] = useState<{
+    projectName: string;
+    title: string;
+    content: string;
+  } | null>(null);
+  const [versionHistoryTarget, setVersionHistoryTarget] = useState<{
+    projectName: string;
+    textId: string | number;
+    title: string;
+    content: string;
+  } | null>(null);
+  const [packingProject, setPackingProject] = useState<string | null>(null);
 
   const jsonInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
@@ -2047,7 +2095,7 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                   <span>Partager</span>
                 </button>
 
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-3 gap-2">
                   <button
                     type="button"
                     onClick={() => {
@@ -2057,7 +2105,7 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                       void triggerSafeDownload(blob, `${activeText.name}.txt`);
                       setSelectedTextIdx(null);
                     }}
-                    className="min-h-[48px] px-3 rounded-xl bg-[#181825] border border-[#313244] flex items-center justify-center gap-2 text-xs font-semibold text-[#89b4fa] cursor-pointer"
+                    className="min-h-[48px] px-2 rounded-xl bg-[#181825] border border-[#313244] flex items-center justify-center gap-1.5 text-xs font-semibold text-[#89b4fa] cursor-pointer"
                   >
                     <Download className="w-4 h-4" />
                     <span>TXT</span>
@@ -2069,10 +2117,68 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                       onDownloadTextSrt(activeText.content, activeText.name, selectedProject);
                       setSelectedTextIdx(null);
                     }}
-                    className="min-h-[48px] px-3 rounded-xl bg-[#181825] border border-[#313244] flex items-center justify-center gap-2 text-xs font-semibold text-[#fab387] cursor-pointer"
+                    className="min-h-[48px] px-2 rounded-xl bg-[#181825] border border-[#313244] flex items-center justify-center gap-1.5 text-xs font-semibold text-[#fab387] cursor-pointer"
                   >
                     <Download className="w-4 h-4" />
                     <span>SRT</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void exportTextsToStructuredPdf({
+                        documentTitle: activeText.name,
+                        items: [
+                          {
+                            id: activeText.id,
+                            title: activeText.name,
+                            content: activeText.content,
+                            projectName: selectedProject,
+                            createdAt: activeText.createdAt,
+                          },
+                        ],
+                        includeToc: false,
+                      });
+                      setSelectedTextIdx(null);
+                    }}
+                    className="min-h-[48px] px-2 rounded-xl bg-[#f59e0b]/15 border border-[#f59e0b]/40 flex items-center justify-center gap-1.5 text-xs font-bold text-[#fbbf24] cursor-pointer"
+                  >
+                    <FileDown className="w-4 h-4" />
+                    <span>PDF</span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTeleprompterTarget({
+                        projectName: selectedProject,
+                        title: activeText.name,
+                        content: activeText.content,
+                      });
+                      setSelectedTextIdx(null);
+                    }}
+                    className="min-h-[44px] px-3 rounded-xl bg-[#181825] border border-[#313244] hover:border-[#f59e0b]/60 flex items-center justify-center gap-1.5 text-xs font-semibold text-[#fbbf24] cursor-pointer"
+                  >
+                    <Tv className="w-4 h-4" />
+                    <span>Mode Scène</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setVersionHistoryTarget({
+                        projectName: selectedProject,
+                        textId: activeText.id,
+                        title: activeText.name,
+                        content: activeText.content,
+                      });
+                      setSelectedTextIdx(null);
+                    }}
+                    className="min-h-[44px] px-3 rounded-xl bg-[#181825] border border-[#313244] hover:border-[#cba6f7]/60 flex items-center justify-center gap-1.5 text-xs font-semibold text-[#cba6f7] cursor-pointer"
+                  >
+                    <History className="w-4 h-4" />
+                    <span>Versions</span>
                   </button>
                 </div>
 
@@ -2336,6 +2442,34 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
           onClose={() => setExportDialogTarget(null)}
           onExportSingleAudio={handleExportSingleAudioFromDialog}
         />
+
+        <TeleprompterModal
+          isOpen={Boolean(teleprompterTarget)}
+          onClose={() => setTeleprompterTarget(null)}
+          title={teleprompterTarget?.title || ''}
+          content={teleprompterTarget?.content || ''}
+          projectName={teleprompterTarget?.projectName || selectedProject}
+          onSaveRecording={onSaveTeleprompterRecording}
+        />
+
+        <TextVersionHistoryModal
+          isOpen={Boolean(versionHistoryTarget)}
+          onClose={() => setVersionHistoryTarget(null)}
+          projectName={versionHistoryTarget?.projectName || selectedProject}
+          textId={versionHistoryTarget?.textId || ''}
+          currentTitle={versionHistoryTarget?.title || ''}
+          currentContent={versionHistoryTarget?.content || ''}
+          onRestoreContent={(newContent, newTitle) => {
+            if (versionHistoryTarget && onUpdateTextContent) {
+              onUpdateTextContent(
+                versionHistoryTarget.projectName,
+                versionHistoryTarget.textId,
+                newContent,
+                newTitle
+              );
+            }
+          }}
+        />
       </div>
     );
   }
@@ -2386,6 +2520,16 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                 }`}
               />
             </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowQuickMemoModal(true)}
+            title="Mémo éclair vocal hors-ligne"
+            aria-label="Mémo éclair vocal hors-ligne"
+            className="min-h-[46px] min-w-[46px] rounded-xl bg-red-500/15 hover:bg-red-500/25 border border-red-500/40 text-red-400 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+          >
+            <Mic className="w-4 h-4" />
           </button>
 
           {activeFolderPath !== 'all' && (
@@ -2458,6 +2602,51 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                 >
                   <Download className="w-4 h-4 shrink-0" />
                   <span>Sauvegarder (JSON)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsManagePanelOpen(false);
+                    setShowCameraModal(true);
+                  }}
+                  className="min-h-[44px] px-3 py-2 rounded-xl bg-[#f59e0b]/15 border border-[#f59e0b]/45 hover:bg-[#f59e0b]/25 text-[#fbbf24] text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Camera className="w-4 h-4 shrink-0" />
+                  <span>Caméra &amp; Analyse</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPdfPickerInitialProject('all');
+                    setIsManagePanelOpen(false);
+                    setShowPdfPickerModal(true);
+                  }}
+                  className="min-h-[44px] px-3 py-2 rounded-xl bg-[#89b4fa]/15 border border-[#89b4fa]/45 hover:bg-[#89b4fa]/25 text-[#89b4fa] text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <FileDown className="w-4 h-4 shrink-0" />
+                  <span>Textes en PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsManagePanelOpen(false);
+                    setShowLexiconModal(true);
+                  }}
+                  className="min-h-[44px] px-3 py-2 rounded-xl bg-[#cba6f7]/15 border border-[#cba6f7]/45 hover:bg-[#cba6f7]/25 text-[#cba6f7] text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <BookOpen className="w-4 h-4 shrink-0" />
+                  <span>Carnet &amp; Rimes</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsManagePanelOpen(false);
+                    setShowQuickMemoModal(true);
+                  }}
+                  className="min-h-[44px] px-3 py-2 rounded-xl bg-red-500/15 border border-red-500/40 hover:bg-red-500/25 text-red-400 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Mic className="w-4 h-4 shrink-0" />
+                  <span>Mémo éclair</span>
                 </button>
               </div>
             </div>
@@ -2536,6 +2725,26 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                   >
                     <Package className="w-3.5 h-3.5 shrink-0" />
                     <span>ZIP</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={packingProject === effectiveManagedProject}
+                    onClick={async () => {
+                      setPackingProject(effectiveManagedProject);
+                      try {
+                        await exportProjectDeliverablePack(
+                          effectiveManagedProject,
+                          effectiveManagedData
+                        );
+                      } finally {
+                        setPackingProject(null);
+                      }
+                    }}
+                    title="Pack Projet complet : PDF RidiaLArt-Vision + Audios + SRT + Visuels"
+                    className="min-h-[40px] px-2 rounded-xl bg-[#f59e0b]/15 border border-[#f59e0b]/45 hover:bg-[#f59e0b]/25 text-[#fbbf24] text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors disabled:opacity-50"
+                  >
+                    <Briefcase className="w-3.5 h-3.5 shrink-0" />
+                    <span>{packingProject === effectiveManagedProject ? '...' : 'Pack'}</span>
                   </button>
                   <button
                     type="button"
@@ -3745,7 +3954,7 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                 </div>
 
                 {(file.kind === 'text' || file.kind === 'srt') && (
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="grid grid-cols-3 gap-2">
                     <button
                       type="button"
                       onClick={() => {
@@ -3755,7 +3964,7 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                         void triggerSafeDownload(blob, `${file.name}.txt`);
                         setSelectedFlatFile(null);
                       }}
-                      className="min-h-[44px] px-3 rounded-xl bg-[#181825] border border-[#313244] flex items-center justify-center gap-2 text-xs font-semibold text-[#89b4fa] cursor-pointer"
+                      className="min-h-[44px] px-2 rounded-xl bg-[#181825] border border-[#313244] flex items-center justify-center gap-1.5 text-xs font-semibold text-[#89b4fa] cursor-pointer"
                     >
                       <Download className="w-4 h-4" />
                       <span>TXT</span>
@@ -3774,10 +3983,70 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                         }
                         setSelectedFlatFile(null);
                       }}
-                      className="min-h-[44px] px-3 rounded-xl bg-[#181825] border border-[#313244] flex items-center justify-center gap-2 text-xs font-semibold text-[#fab387] cursor-pointer"
+                      className="min-h-[44px] px-2 rounded-xl bg-[#181825] border border-[#313244] flex items-center justify-center gap-1.5 text-xs font-semibold text-[#fab387] cursor-pointer"
                     >
                       <Download className="w-4 h-4" />
                       <span>SRT</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void exportTextsToStructuredPdf({
+                          documentTitle: file.name,
+                          items: [
+                            {
+                              id: file.item.id,
+                              title: file.name,
+                              content: file.item.content,
+                              projectName: file.projectName,
+                              typeLabel: file.kind === 'srt' ? 'Sous-titres SRT' : undefined,
+                              createdAt: file.item.createdAt,
+                            },
+                          ],
+                          includeToc: false,
+                        });
+                        setSelectedFlatFile(null);
+                      }}
+                      className="min-h-[44px] px-2 rounded-xl bg-[#f59e0b]/15 border border-[#f59e0b]/40 flex items-center justify-center gap-1.5 text-xs font-bold text-[#fbbf24] cursor-pointer"
+                    >
+                      <FileDown className="w-4 h-4" />
+                      <span>PDF</span>
+                    </button>
+                  </div>
+                )}
+
+                {(file.kind === 'text' || file.kind === 'srt') && (
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTeleprompterTarget({
+                          projectName: file.projectName,
+                          title: file.name,
+                          content: file.item.content,
+                        });
+                        setSelectedFlatFile(null);
+                      }}
+                      className="min-h-[44px] px-3 rounded-xl bg-[#181825] border border-[#313244] hover:border-[#f59e0b]/60 flex items-center justify-center gap-1.5 text-xs font-semibold text-[#fbbf24] cursor-pointer"
+                    >
+                      <Tv className="w-4 h-4" />
+                      <span>Mode Scène</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVersionHistoryTarget({
+                          projectName: file.projectName,
+                          textId: file.item.id,
+                          title: file.name,
+                          content: file.item.content,
+                        });
+                        setSelectedFlatFile(null);
+                      }}
+                      className="min-h-[44px] px-3 rounded-xl bg-[#181825] border border-[#313244] hover:border-[#cba6f7]/60 flex items-center justify-center gap-1.5 text-xs font-semibold text-[#cba6f7] cursor-pointer"
+                    >
+                      <History className="w-4 h-4" />
+                      <span>Versions</span>
                     </button>
                   </div>
                 )}
@@ -3973,6 +4242,74 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
         target={exportDialogTarget}
         onClose={() => setExportDialogTarget(null)}
         onExportSingleAudio={handleExportSingleAudioFromDialog}
+      />
+
+      <CameraCaptureModal
+        isOpen={showCameraModal}
+        onClose={() => setShowCameraModal(false)}
+        projectNames={projectNames}
+        defaultProjectName={selectedProject || effectiveManagedProject || projectNames[0]}
+        onSaveToProject={(payload) => {
+          onSaveCameraCapture?.(payload);
+        }}
+      />
+
+      <PdfExportPickerModal
+        isOpen={showPdfPickerModal}
+        onClose={() => setShowPdfPickerModal(false)}
+        initialProjectFilter={pdfPickerInitialProject}
+        availableItems={allFlatFiles
+          .filter((f): f is Extract<FlatLibraryItem, { kind: 'text' | 'srt' }> => f.kind === 'text' || f.kind === 'srt')
+          .map((f): PdfTextDocumentItem => ({
+            id: f.item.id,
+            title: f.name,
+            content: f.item.content,
+            projectName: f.projectName,
+            typeLabel: f.kind === 'srt' ? 'Sous-titres SRT' : undefined,
+            createdAt: f.item.createdAt,
+          }))}
+      />
+
+      <QuickVoiceMemoModal
+        isOpen={showQuickMemoModal}
+        onClose={() => setShowQuickMemoModal(false)}
+        projectNames={projectNames}
+        onSaveMemo={(payload) => {
+          onSaveQuickMemo?.(payload);
+        }}
+      />
+
+      <LexiconNotebookModal
+        isOpen={showLexiconModal}
+        onClose={() => setShowLexiconModal(false)}
+      />
+
+      <TeleprompterModal
+        isOpen={Boolean(teleprompterTarget)}
+        onClose={() => setTeleprompterTarget(null)}
+        title={teleprompterTarget?.title || ''}
+        content={teleprompterTarget?.content || ''}
+        projectName={teleprompterTarget?.projectName || projectNames[0] || 'Idées'}
+        onSaveRecording={onSaveTeleprompterRecording}
+      />
+
+      <TextVersionHistoryModal
+        isOpen={Boolean(versionHistoryTarget)}
+        onClose={() => setVersionHistoryTarget(null)}
+        projectName={versionHistoryTarget?.projectName || ''}
+        textId={versionHistoryTarget?.textId || ''}
+        currentTitle={versionHistoryTarget?.title || ''}
+        currentContent={versionHistoryTarget?.content || ''}
+        onRestoreContent={(newContent, newTitle) => {
+          if (versionHistoryTarget && onUpdateTextContent) {
+            onUpdateTextContent(
+              versionHistoryTarget.projectName,
+              versionHistoryTarget.textId,
+              newContent,
+              newTitle
+            );
+          }
+        }}
       />
     </div>
   );
