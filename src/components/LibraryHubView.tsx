@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Check,
+  ChevronDown,
   ChevronRight,
   Copy,
   Disc,
@@ -11,6 +12,8 @@ import {
   Folder,
   FolderPlus,
   Image as ImageIcon,
+  LayoutGrid,
+  List,
   MoreHorizontal,
   Music,
   Package,
@@ -25,6 +28,7 @@ import {
   Mic,
   Trash2,
   Upload,
+  Volume2,
   X,
 } from 'lucide-react';
 import {
@@ -33,6 +37,7 @@ import {
   exportAudioDataAsM4a,
   exportAudioDataAsMp3,
   exportAudioDataAsWav,
+  readSourceUrlToArrayBuffer,
   saveImageToPhoneGallery,
   triggerSafeDownload,
   triggerUrlSourceDownload,
@@ -50,6 +55,7 @@ import {
 } from '../types/media';
 import { LibraryExportDialogTarget, LibraryExportModal } from './LibraryExportModal';
 import { ResolvedImage } from './ResolvedMedia';
+import { copyTextToClipboard } from '../utils/clipboard';
 
 export type {
   LibraryAudioItem,
@@ -60,6 +66,93 @@ export type {
 };
 
 export type MediaCategoryTab = 'all' | 'audios' | 'texts' | 'videos' | 'images';
+
+const SRT_TIMESTAMP_RE = /\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}/;
+
+function isSrtTextItem(item: LibraryTextItem): boolean {
+  const name = item.name || '';
+  return (
+    item.subCategory === 'sous_titres' ||
+    /\.(srt|vtt)$/i.test(name) ||
+    /srt|sous-titre|subtitle/i.test(name) ||
+    SRT_TIMESTAMP_RE.test(item.content || '')
+  );
+}
+
+function formatShortDate(iso?: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  try {
+    return d.toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' });
+  } catch {
+    return '';
+  }
+}
+
+type FlatLibraryItem =
+  | {
+      uid: string;
+      kind: 'audio';
+      name: string;
+      projectName: string;
+      folderPath: string;
+      pathLabel: string;
+      subCat: MediaSubCategory;
+      createdAt?: string;
+      idx: number;
+      item: LibraryAudioItem;
+    }
+  | {
+      uid: string;
+      kind: 'video';
+      name: string;
+      projectName: string;
+      folderPath: string;
+      pathLabel: string;
+      subCat: MediaSubCategory;
+      createdAt?: string;
+      idx: number;
+      item: LibraryVideoItem;
+    }
+  | {
+      uid: string;
+      kind: 'text' | 'srt';
+      name: string;
+      projectName: string;
+      folderPath: string;
+      pathLabel: string;
+      subCat: MediaSubCategory;
+      createdAt?: string;
+      idx: number;
+      item: LibraryTextItem;
+    }
+  | {
+      uid: string;
+      kind: 'image';
+      name: string;
+      projectName: string;
+      folderPath: string;
+      pathLabel: string;
+      subCat: MediaSubCategory;
+      createdAt?: string;
+      idx: number;
+      item: LibraryImageItem;
+    };
+
+type LibraryRubriqueId =
+  | 'musique'
+  | 'voix_off'
+  | 'fond_sonore'
+  | 'mix'
+  | 'script'
+  | 'srt'
+  | 'video'
+  | 'photo'
+  | 'projects'
+  | 'all_files'
+  | 'all_audios'
+  | 'all_texts';
 
 interface LibraryHubViewProps {
   library: Record<string, LibraryProjectData>;
@@ -176,6 +269,9 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
   const [folderModalParent, setFolderModalParent] = useState<string>('Racine');
   const [newFolderName, setNewFolderName] = useState<string>('');
   const [dragOverFolder, setDragOverFolder] = useState<string | null>(null);
+  const [isManagePanelOpen, setIsManagePanelOpen] = useState<boolean>(false);
+  const [managedProjectName, setManagedProjectName] = useState<string>('');
+  const [copiedProjectAction, setCopiedProjectAction] = useState<boolean>(false);
 
   const normalizeFolderPath = (raw: string): string => {
     const cleaned = (raw || '')
@@ -261,24 +357,126 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
     setShowCreateFolderModal(true);
   };
 
+  const [hubDisplayMode, setHubDisplayMode] = useState<'auto' | 'projects' | 'files'>('auto');
+  const [isSrtQuickFilter, setIsSrtQuickFilter] = useState(false);
+  const [activeRubrique, setActiveRubrique] = useState<LibraryRubriqueId | null>(null);
+  const [isSearchFocused, setIsSearchFocused] = useState(false);
+  const [selectedFlatFile, setSelectedFlatFile] = useState<FlatLibraryItem | null>(null);
+  const [previewFlatText, setPreviewFlatText] = useState<FlatLibraryItem | null>(null);
+  const [previewFlatImage, setPreviewFlatImage] = useState<{ item: LibraryImageItem; projectName: string } | null>(null);
+
   useEffect(() => {
     setHubCategoryFilter(defaultCategoryFilter);
     setActiveTab(defaultCategoryFilter);
     setSubCategoryFilter('all');
+    setIsSrtQuickFilter(false);
+    if (defaultCategoryFilter === 'audios') setActiveRubrique('all_audios');
+    else if (defaultCategoryFilter === 'texts') setActiveRubrique('all_texts');
+    else if (defaultCategoryFilter === 'videos') setActiveRubrique('video');
+    else if (defaultCategoryFilter === 'images') setActiveRubrique('photo');
+    else setActiveRubrique(null);
   }, [defaultCategoryFilter]);
 
-  const handleSelectHubCategory = (cat: MediaCategoryTab) => {
-    setHubCategoryFilter(cat);
-    setActiveTab(cat);
-    if (cat !== 'all') {
-      setSubCategoryFilter((prev) => {
-        if (prev === 'all') return 'all';
-        const meta = getSubCategoryMeta(prev);
-        return meta.macroType === cat ? prev : 'all';
-      });
+  const handleOpenRubrique = (rubrique: LibraryRubriqueId) => {
+    setActiveRubrique(rubrique);
+    setIsSearchFocused(false);
+    if (rubrique === 'projects') {
+      setHubDisplayMode('projects');
+      setIsSrtQuickFilter(false);
+      setHubCategoryFilter('all');
+      setSubCategoryFilter('all');
+      return;
     }
-    onCategoryFilterChange?.(cat);
+    setHubDisplayMode('files');
+    if (rubrique === 'all_files') {
+      setIsSrtQuickFilter(false);
+      setHubCategoryFilter('all');
+      setSubCategoryFilter('all');
+    } else if (rubrique === 'all_audios') {
+      setIsSrtQuickFilter(false);
+      setHubCategoryFilter('audios');
+      setSubCategoryFilter('all');
+    } else if (rubrique === 'all_texts') {
+      setIsSrtQuickFilter(false);
+      setHubCategoryFilter('texts');
+      setSubCategoryFilter('all');
+    } else if (rubrique === 'srt') {
+      setIsSrtQuickFilter(true);
+      setHubCategoryFilter('texts');
+      setSubCategoryFilter('all');
+    } else if (rubrique === 'video') {
+      setIsSrtQuickFilter(false);
+      setHubCategoryFilter('videos');
+      setSubCategoryFilter('all');
+    } else if (rubrique === 'photo') {
+      setIsSrtQuickFilter(false);
+      setHubCategoryFilter('images');
+      setSubCategoryFilter('all');
+    } else if (rubrique === 'script') {
+      setIsSrtQuickFilter(false);
+      setHubCategoryFilter('texts');
+      setSubCategoryFilter('script');
+    } else {
+      // musique | voix_off | fond_sonore | mix
+      setIsSrtQuickFilter(false);
+      setHubCategoryFilter('audios');
+      setSubCategoryFilter(rubrique);
+    }
   };
+
+  const handleBackToRubriques = () => {
+    setActiveRubrique(null);
+    setHubSearchQuery('');
+    setIsSrtQuickFilter(false);
+    setHubCategoryFilter('all');
+    setSubCategoryFilter('all');
+    setHubDisplayMode('auto');
+  };
+
+  const handleSelectHubCategory = (cat: MediaCategoryTab) => {
+    if (cat === 'all') handleOpenRubrique('all_files');
+    else if (cat === 'audios') handleOpenRubrique('all_audios');
+    else if (cat === 'texts') handleOpenRubrique('all_texts');
+    else if (cat === 'videos') handleOpenRubrique('video');
+    else if (cat === 'images') handleOpenRubrique('photo');
+  };
+
+  const shareMediaSource = async (
+    dataUrl: string,
+    filename: string,
+    fallbackExt: string,
+    fallbackMime: string
+  ) => {
+    const safeBase = (filename || 'media_voxart')
+      .trim()
+      .replace(/\.[^/.]+$/, '')
+      .replace(/[\\/:*?"<>|]+/g, '_');
+    const outName = `${safeBase}.${fallbackExt}`;
+    try {
+      const { buffer, mimeType } = await readSourceUrlToArrayBuffer(dataUrl);
+      const blob = new Blob([buffer], { type: mimeType || fallbackMime });
+      const file = new File([blob], outName, { type: mimeType || fallbackMime });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({
+          files: [file],
+          title: safeBase,
+          text: `VoxArt Studio - ${safeBase}`,
+        });
+        return;
+      }
+    } catch (err: unknown) {
+      const errorObj = err as { name?: string; message?: string } | null;
+      if (
+        errorObj?.name === 'AbortError' ||
+        errorObj?.message?.toLowerCase().includes('cancel') ||
+        errorObj?.message?.toLowerCase().includes('abort')
+      ) {
+        return;
+      }
+    }
+    void triggerUrlSourceDownload(dataUrl, outName);
+  };
+
   const [showCreateSheet, setShowCreateSheet] = useState(false);
   const [showBackupSheet, setShowBackupSheet] = useState(false);
   const [showProjectActionsSheet, setShowProjectActionsSheet] = useState(false);
@@ -301,34 +499,254 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
     return MEDIA_SUBCATEGORY_LIST.filter((s) => s.macroType === activeMacro);
   }, [selectedProject, activeTab, hubCategoryFilter]);
 
-  const categoryTotals = useMemo(() => {
-    let withAudios = 0;
-    let withTexts = 0;
-    let withVideos = 0;
-    let withImages = 0;
+  const allFlatFiles = useMemo<FlatLibraryItem[]>(() => {
+    const items: FlatLibraryItem[] = [];
     projectNames.forEach((proj) => {
-      const p = library[proj];
-      if ((p?.audios?.length || 0) > 0) withAudios++;
-      if ((p?.texts?.length || 0) > 0) withTexts++;
-      if ((p?.videos?.length || 0) > 0) withVideos++;
-      if ((p?.images?.length || 0) > 0) withImages++;
+      const pData = library[proj];
+      if (!pData) return;
+      const folderPath = normalizeFolderPath(pData.folderPath || 'Racine');
+      const folderDisplay = formatFolderDisplay(folderPath);
+      const pathLabel = `${folderDisplay} › ${proj}`;
+
+      if (activeFolderPath !== 'all') {
+        const activeNorm = normalizeFolderPath(activeFolderPath);
+        if (activeNorm === 'Racine') {
+          if (folderPath !== 'Racine') return;
+        } else if (folderPath !== activeNorm && !folderPath.startsWith(`${activeNorm}/`)) {
+          return;
+        }
+      }
+
+      (pData.audios || []).forEach((item, idx) => {
+        const subCat = inferMediaSubCategory('audios', item.name, item.subCategory);
+        items.push({
+          uid: `audio-${proj}-${item.id}-${idx}`,
+          kind: 'audio',
+          name: item.name,
+          projectName: proj,
+          folderPath,
+          pathLabel,
+          subCat,
+          createdAt: item.createdAt || pData.updatedAt || pData.createdAt,
+          idx,
+          item,
+        });
+      });
+
+      (pData.videos || []).forEach((item, idx) => {
+        const subCat = inferMediaSubCategory('videos', item.name, item.subCategory);
+        items.push({
+          uid: `video-${proj}-${item.id}-${idx}`,
+          kind: 'video',
+          name: item.name,
+          projectName: proj,
+          folderPath,
+          pathLabel,
+          subCat,
+          createdAt: item.createdAt || pData.updatedAt || pData.createdAt,
+          idx,
+          item,
+        });
+      });
+
+      (pData.texts || []).forEach((item, idx) => {
+        const isSrt = isSrtTextItem(item);
+        const subCat: MediaSubCategory = isSrt
+          ? 'sous_titres'
+          : inferMediaSubCategory('texts', item.name, item.subCategory);
+        items.push({
+          uid: `text-${proj}-${item.id}-${idx}`,
+          kind: isSrt ? 'srt' : 'text',
+          name: item.name,
+          projectName: proj,
+          folderPath,
+          pathLabel,
+          subCat,
+          createdAt: item.createdAt || pData.updatedAt || pData.createdAt,
+          idx,
+          item,
+        });
+      });
+
+      (pData.images || []).forEach((item, idx) => {
+        const subCat = inferMediaSubCategory('images', item.name, item.subCategory);
+        items.push({
+          uid: `image-${proj}-${item.id}-${idx}`,
+          kind: 'image',
+          name: item.name,
+          projectName: proj,
+          folderPath,
+          pathLabel,
+          subCat,
+          createdAt: item.createdAt || pData.updatedAt || pData.createdAt,
+          idx,
+          item,
+        });
+      });
+    });
+
+    items.sort((a, b) => {
+      const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+      const tB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+      if (tB !== tA) return tB - tA;
+      return a.name.localeCompare(b.name, 'fr');
+    });
+
+    return items;
+  }, [library, projectNames, activeFolderPath]);
+
+  const rubriqueTiles = useMemo(() => {
+    const counts = {
+      musique: 0,
+      voix_off: 0,
+      fond_sonore: 0,
+      mix: 0,
+      script: 0,
+      srt: 0,
+      video: 0,
+      photo: 0,
+    };
+    allFlatFiles.forEach((f) => {
+      if (f.kind === 'video') counts.video++;
+      else if (f.kind === 'image') counts.photo++;
+      else if (f.kind === 'srt') counts.srt++;
+      else if (f.kind === 'text') counts.script++;
+      else if (f.kind === 'audio') {
+        if (f.subCat === 'musique') counts.musique++;
+        else if (f.subCat === 'fond_sonore') counts.fond_sonore++;
+        else if (f.subCat === 'mix') counts.mix++;
+        else counts.voix_off++;
+      }
+    });
+
+    const folderProjectsCount = projectNames.filter((p) => {
+      if (activeFolderPath === 'all') return true;
+      const pf = normalizeFolderPath(library[p]?.folderPath || 'Racine');
+      const activeNorm = normalizeFolderPath(activeFolderPath);
+      if (activeNorm === 'Racine') return pf === 'Racine';
+      return pf === activeNorm || pf.startsWith(`${activeNorm}/`);
+    }).length;
+
+    return [
+      { id: 'musique' as const, label: 'Musique', subtitle: `${counts.musique} piste${counts.musique > 1 ? 's' : ''}`, count: counts.musique, accent: '#fbbf24', icon: Disc },
+      { id: 'voix_off' as const, label: 'Voix Off', subtitle: `${counts.voix_off} audio${counts.voix_off > 1 ? 's' : ''}`, count: counts.voix_off, accent: '#89b4fa', icon: Mic },
+      { id: 'fond_sonore' as const, label: 'Fond sonore', subtitle: `${counts.fond_sonore} ambiance${counts.fond_sonore > 1 ? 's' : ''}`, count: counts.fond_sonore, accent: '#94e2d5', icon: Volume2 },
+      { id: 'mix' as const, label: 'Mix', subtitle: `${counts.mix} mix`, count: counts.mix, accent: '#a6e3a1', icon: Sliders },
+      { id: 'script' as const, label: 'Scripts', subtitle: `${counts.script} texte${counts.script > 1 ? 's' : ''}`, count: counts.script, accent: '#cba6f7', icon: FileText },
+      { id: 'srt' as const, label: 'SRT', subtitle: `${counts.srt} sous-titre${counts.srt > 1 ? 's' : ''}`, count: counts.srt, accent: '#74c7ec', icon: Subtitles },
+      { id: 'video' as const, label: 'Vidéos', subtitle: `${counts.video} vidéo${counts.video > 1 ? 's' : ''}`, count: counts.video, accent: '#f38ba8', icon: Film },
+      { id: 'photo' as const, label: 'Photos', subtitle: `${counts.photo} visuel${counts.photo > 1 ? 's' : ''}`, count: counts.photo, accent: '#fab387', icon: ImageIcon },
+      { id: 'projects' as const, label: 'Projets', subtitle: `${folderProjectsCount} projet${folderProjectsCount > 1 ? 's' : ''}`, count: folderProjectsCount, accent: '#89b4fa', icon: Folder },
+      { id: 'all_files' as const, label: 'Tous les fichiers', subtitle: `${allFlatFiles.length} élément${allFlatFiles.length > 1 ? 's' : ''}`, count: allFlatFiles.length, accent: '#cdd6f4', icon: List },
+    ];
+  }, [allFlatFiles, projectNames, library, activeFolderPath]);
+
+  const searchSuggestions = useMemo(() => {
+    const q = hubSearchQuery.trim().toLowerCase();
+    const matchedRubriques = rubriqueTiles.filter(
+      (r) => !q || r.label.toLowerCase().includes(q)
+    );
+    const matchedFiles = q
+      ? allFlatFiles
+          .filter(
+            (f) =>
+              f.name.toLowerCase().includes(q) ||
+              f.pathLabel.toLowerCase().includes(q) ||
+              getSubCategoryMeta(f.subCat).label.toLowerCase().includes(q)
+          )
+          .slice(0, 5)
+      : allFlatFiles.slice(0, 4);
+    const matchedProjects = projectNames
+      .filter((p) => !q || p.toLowerCase().includes(q))
+      .slice(0, q ? 4 : 3);
+    return { matchedRubriques, matchedFiles, matchedProjects };
+  }, [hubSearchQuery, rubriqueTiles, allFlatFiles, projectNames]);
+
+  const activeRubriqueMeta = useMemo(() => {
+    if (!activeRubrique) return null;
+    if (activeRubrique === 'all_audios') {
+      return { id: 'all_audios' as const, label: 'Tous les Audios', accent: '#89b4fa', icon: Music };
+    }
+    if (activeRubrique === 'all_texts') {
+      return { id: 'all_texts' as const, label: 'Tous les Textes & SRT', accent: '#cba6f7', icon: FileText };
+    }
+    return rubriqueTiles.find((r) => r.id === activeRubrique) || null;
+  }, [activeRubrique, rubriqueTiles]);
+
+  const categoryTotals = useMemo(() => {
+    let audios = 0;
+    let texts = 0;
+    let srt = 0;
+    let videos = 0;
+    let images = 0;
+    allFlatFiles.forEach((f) => {
+      if (f.kind === 'audio') audios++;
+      else if (f.kind === 'srt') srt++;
+      else if (f.kind === 'text') texts++;
+      else if (f.kind === 'video') videos++;
+      else if (f.kind === 'image') images++;
     });
     return {
-      all: projectNames.length,
-      audios: withAudios,
-      texts: withTexts,
-      videos: withVideos,
-      images: withImages,
+      all: allFlatFiles.length,
+      audios,
+      texts: texts + srt,
+      srt,
+      videos,
+      images,
     };
-  }, [library, projectNames]);
+  }, [allFlatFiles]);
+
+  const filteredFlatFiles = useMemo(() => {
+    const q = hubSearchQuery.trim().toLowerCase();
+    return allFlatFiles.filter((f) => {
+      if (isSrtQuickFilter) {
+        if (f.kind !== 'srt') return false;
+      } else if (hubCategoryFilter === 'audios' && f.kind !== 'audio') {
+        return false;
+      } else if (hubCategoryFilter === 'texts' && f.kind !== 'text' && f.kind !== 'srt') {
+        return false;
+      } else if (hubCategoryFilter === 'videos' && f.kind !== 'video') {
+        return false;
+      } else if (hubCategoryFilter === 'images' && f.kind !== 'image') {
+        return false;
+      }
+
+      if (subCategoryFilter !== 'all') {
+        if (subCategoryFilter === 'script') {
+          if (f.kind !== 'text') return false;
+        } else if (f.subCat !== subCategoryFilter) {
+          return false;
+        }
+      }
+
+      if (!q) return true;
+      const meta = getSubCategoryMeta(f.subCat);
+      const matchName = f.name.toLowerCase().includes(q);
+      const matchPath = f.pathLabel.toLowerCase().includes(q);
+      const matchMeta = meta.label.toLowerCase().includes(q);
+      const matchTags = (f.item.tags || []).some((tag) => tag.toLowerCase().includes(q));
+      const matchContent =
+        (f.kind === 'text' || f.kind === 'srt') && f.item.content.toLowerCase().includes(q);
+      return matchName || matchPath || matchMeta || matchTags || matchContent;
+    });
+  }, [allFlatFiles, hubCategoryFilter, isSrtQuickFilter, subCategoryFilter, hubSearchQuery]);
+
+  const hasActiveSearch = hubSearchQuery.trim() !== '';
+  const showRubriquesHomeGrid = !activeRubrique && !hasActiveSearch;
+  const showFlatFilesView = !showRubriquesHomeGrid && activeRubrique !== 'projects';
 
   const filteredHubProjects = useMemo(() => {
     const q = hubSearchQuery.trim().toLowerCase();
     return projectNames
       .filter((proj) => {
         if (activeFolderPath !== 'all') {
-          const pFolder = library[proj]?.folderPath || 'Racine';
-          if (pFolder !== activeFolderPath && !pFolder.startsWith(activeFolderPath + '/')) return false;
+          const pFolder = normalizeFolderPath(library[proj]?.folderPath || 'Racine');
+          const activeNorm = normalizeFolderPath(activeFolderPath);
+          if (activeNorm === 'Racine') {
+            if (pFolder !== 'Racine') return false;
+          } else if (pFolder !== activeNorm && !pFolder.startsWith(activeNorm + '/')) {
+            return false;
+          }
         }
         return true;
       })
@@ -351,7 +769,11 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
           );
         });
         const matchingTexts = texts.filter((t) => {
-          const sub = inferMediaSubCategory('texts', t.name, t.subCategory);
+          const isSrt = isSrtTextItem(t);
+          if (isSrtQuickFilter && !isSrt) return false;
+          const sub: MediaSubCategory = isSrt
+            ? 'sous_titres'
+            : inferMediaSubCategory('texts', t.name, t.subCategory);
           if (subCategoryFilter !== 'all' && sub !== subCategoryFilter) return false;
           if (!q) return true;
           const meta = getSubCategoryMeta(sub);
@@ -421,7 +843,7 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
         (entry): entry is { proj: string; pData: LibraryProjectData; matchCount: number } =>
           entry !== null
       );
-  }, [library, projectNames, hubSearchQuery, hubCategoryFilter, subCategoryFilter]);
+  }, [library, projectNames, activeFolderPath, hubSearchQuery, hubCategoryFilter, isSrtQuickFilter, subCategoryFilter]);
 
   const handleExportSingleAudioFromDialog = async ({
     audioData,
@@ -1919,114 +2341,243 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
   }
 
   // Vue Niveau 1 : Grille Hub des Projets
+  const activeFolderLabel =
+    activeFolderPath === 'all' ? 'Tous les dossiers' : formatFolderDisplay(activeFolderPath);
+  const folderCountExcludingRoot = allNormalizedFolders.filter((f) => f !== 'Racine').length;
+  const effectiveManagedProject =
+    managedProjectName && library[managedProjectName]
+      ? managedProjectName
+      : filteredHubProjects[0]?.proj || projectNames[0] || '';
+  const effectiveManagedData = effectiveManagedProject ? library[effectiveManagedProject] : null;
+
   return (
-    <div className="w-full max-w-4xl mx-auto space-y-4">
-      {/* Barre d'actions épurée (2 boutons max) */}
-      <div className="flex items-center justify-between gap-3">
-        <button
-          type="button"
-          onClick={() => setShowCreateSheet(true)}
-          className="flex-1 min-h-[48px] px-4 py-2.5 rounded-xl bg-[#89b4fa] hover:bg-[#b4befe] text-[#11111b] font-bold text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer transition-colors"
-        >
-          <FolderPlus className="w-4 h-4" />
-          <span>Nouveau projet</span>
-        </button>
+    <div className="w-full max-w-4xl mx-auto space-y-3.5">
+      {/* Entrée masquable : toute la gestion avant la barre de recherche */}
+      <div className="bg-[#1e1e2e] border border-[#313244] rounded-2xl overflow-hidden">
+        <div className="flex items-center gap-2 p-2">
+          <button
+            type="button"
+            onClick={() => setIsManagePanelOpen((prev) => !prev)}
+            aria-expanded={isManagePanelOpen}
+            className="flex-1 min-w-0 min-h-[46px] px-3 py-2 rounded-xl bg-[#181825] hover:bg-[#232433] border border-[#313244] hover:border-[#89b4fa]/50 flex items-center justify-between gap-2.5 text-left transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+              <span className="w-8 h-8 rounded-lg bg-[#89b4fa]/15 text-[#89b4fa] flex items-center justify-center shrink-0">
+                <Folder className="w-4 h-4" />
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="text-xs sm:text-sm font-bold text-[#cdd6f4] truncate">
+                  Gérer &amp; Dossiers
+                </div>
+                <div className="text-[11px] text-[#a6adc8] truncate tabular-nums">
+                  {activeFolderLabel} · {projectNames.length} projet{projectNames.length > 1 ? 's' : ''}
+                  {folderCountExcludingRoot > 0
+                    ? ` · ${folderCountExcludingRoot} dossier${folderCountExcludingRoot > 1 ? 's' : ''}`
+                    : ''}
+                </div>
+              </div>
+            </div>
 
-        <button
-          type="button"
-          onClick={() => setShowBackupSheet(true)}
-          className="min-h-[48px] px-4 py-2.5 rounded-xl bg-[#1e1e2e] border border-[#313244] hover:border-[#89b4fa]/60 text-[#cdd6f4] font-semibold text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer transition-colors"
-        >
-          <Upload className="w-4 h-4 text-[#a6adc8]" />
-          <span>Sauvegarde</span>
-        </button>
-      </div>
+            <span className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#313244]/70 text-[11px] font-semibold text-[#89b4fa]">
+              <span>{isManagePanelOpen ? 'Masquer' : 'Options'}</span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 transition-transform duration-200 ${
+                  isManagePanelOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </span>
+          </button>
 
-      {/* GESTIONNAIRE DE DOSSIERS & HIÉRARCHIE IMBRIQUÉE */}
-      <div className="bg-[#1e1e2e] border border-[#313244] rounded-2xl p-3.5 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Folder className="w-4 h-4 text-[#89b4fa]" />
-            <span className="text-xs font-bold text-[#cdd6f4]">Dossiers &amp; Organisation</span>
-          </div>
-          <div className="flex flex-wrap items-center gap-1.5">
+          {activeFolderPath !== 'all' && (
             <button
               type="button"
-              onClick={() => openCreateFolderDialog('folder')}
-              className="min-h-[36px] px-2.5 py-1 rounded-xl bg-[#89b4fa]/15 hover:bg-[#89b4fa]/25 text-[#89b4fa] border border-[#89b4fa]/30 text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors"
+              onClick={() => setActiveFolderPath('all')}
+              title="Revenir à tous les dossiers"
+              aria-label="Revenir à tous les dossiers"
+              className="min-h-[46px] min-w-[42px] rounded-xl bg-[#181825] border border-[#fbbf24]/40 text-[#fbbf24] hover:bg-[#fbbf24]/15 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
             >
-              <FolderPlus className="w-3.5 h-3.5" />
-              <span>Nouveau dossier</span>
+              <X className="w-4 h-4" />
             </button>
-            <button
-              type="button"
-              onClick={() => openCreateFolderDialog('subfolder')}
-              className="min-h-[36px] px-2.5 py-1 rounded-xl bg-[#f59e0b]/15 hover:bg-[#f59e0b]/25 text-[#fbbf24] border border-[#f59e0b]/40 text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors"
-              title="Créer un sous-dossier imbriqué (ex: Slam > 2026 > Janvier)"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Créer sous-dossier</span>
-            </button>
-          </div>
+          )}
         </div>
 
-        {/* Fil d'Ariane hiérarchique (cliquable et cible de glisser-déposer) */}
-        <div className="flex items-center gap-1 overflow-x-auto pb-1 text-xs">
-          <button
-            type="button"
-            onClick={() => setActiveFolderPath('all')}
-            className={`shrink-0 px-2.5 py-1.5 rounded-xl font-semibold border transition-colors cursor-pointer flex items-center gap-1.5 ${
-              activeFolderPath === 'all'
-                ? 'bg-[#89b4fa] text-[#11111b] border-[#89b4fa]'
-                : 'bg-[#181825] text-[#a6adc8] border-[#313244] hover:text-[#cdd6f4]'
-            }`}
-          >
-            <Folder className="w-3.5 h-3.5" />
-            <span>Tous ({projectNames.length})</span>
-          </button>
-
-          <ChevronRight className="w-3.5 h-3.5 text-[#585b70] shrink-0" />
-
-          <button
-            type="button"
-            onClick={() => setActiveFolderPath('Racine')}
-            onDragOver={(e) => {
-              e.preventDefault();
-              setDragOverFolder('Racine');
-            }}
-            onDragLeave={() => setDragOverFolder(null)}
-            onDrop={(e) => {
-              e.preventDefault();
-              setDragOverFolder(null);
-              const proj = e.dataTransfer.getData('text/plain');
-              if (proj && onMoveProjectToFolder) {
-                onMoveProjectToFolder(proj, 'Racine');
-              }
-            }}
-            className={`shrink-0 px-2.5 py-1.5 rounded-xl font-semibold border transition-all cursor-pointer flex items-center gap-1 ${
-              dragOverFolder === 'Racine'
-                ? 'ring-2 ring-[#89b4fa] bg-[#89b4fa]/20 text-[#cdd6f4] border-[#89b4fa]'
-                : activeFolderPath === 'Racine'
-                ? 'bg-[#f59e0b] text-[#11111b] border-[#f59e0b]'
-                : 'bg-[#181825] text-[#a6adc8] border-[#313244] hover:text-[#cdd6f4]'
-            }`}
-            title="Glissez un projet ici pour le remettre à la Racine"
-          >
-            <span>Racine ({countProjectsInFolderTree('Racine')})</span>
-          </button>
-
-          {activeBreadcrumbSegments.map((seg, idx) => {
-            const isLast = idx === activeBreadcrumbSegments.length - 1;
-            const isOver = dragOverFolder === seg.path;
-            return (
-              <React.Fragment key={seg.path}>
-                <ChevronRight className="w-3.5 h-3.5 text-[#585b70] shrink-0" />
+        {isManagePanelOpen && (
+          <div className="border-t border-[#313244] p-3.5 space-y-4 bg-[#181825]/55">
+            {/* 1. Créer */}
+            <div className="space-y-2">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-[#a6adc8]">
+                Créer
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 <button
                   type="button"
-                  onClick={() => setActiveFolderPath(seg.path)}
+                  onClick={() => setShowCreateSheet(true)}
+                  className="min-h-[44px] px-3 py-2 rounded-xl bg-[#89b4fa] hover:bg-[#b4befe] text-[#11111b] font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <FolderPlus className="w-4 h-4 shrink-0" />
+                  <span>Nouveau projet</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openCreateFolderDialog('folder')}
+                  className="min-h-[44px] px-3 py-2 rounded-xl bg-[#89b4fa]/15 hover:bg-[#89b4fa]/25 text-[#89b4fa] border border-[#89b4fa]/30 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <FolderPlus className="w-4 h-4 shrink-0" />
+                  <span>Nouveau dossier</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openCreateFolderDialog('subfolder')}
+                  className="min-h-[44px] px-3 py-2 rounded-xl bg-[#f59e0b]/15 hover:bg-[#f59e0b]/25 text-[#fbbf24] border border-[#f59e0b]/40 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                  title="Créer un sous-dossier imbriqué (ex: Slam > 2026 > Janvier)"
+                >
+                  <Plus className="w-4 h-4 shrink-0" />
+                  <span>Sous-dossier</span>
+                </button>
+              </div>
+            </div>
+
+            {/* 2. Importer & Sauvegarder */}
+            <div className="space-y-2">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-[#a6adc8]">
+                Importer &amp; Sauvegarder
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => jsonInputRef.current?.click()}
+                  className="min-h-[44px] px-3 py-2 rounded-xl bg-[#1e1e2e] border border-[#313244] hover:border-[#fab387]/60 text-[#fab387] text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Upload className="w-4 h-4 shrink-0" />
+                  <span>Importer (.json)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onExportAllDatabaseJson()}
+                  className="min-h-[44px] px-3 py-2 rounded-xl bg-[#1e1e2e] border border-[#313244] hover:border-[#a6e3a1]/60 text-[#a6e3a1] text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Download className="w-4 h-4 shrink-0" />
+                  <span>Sauvegarder (JSON)</span>
+                </button>
+              </div>
+            </div>
+
+            {/* 3. Actions sur un projet (Renommer, Partager, Copier, ZIP, Supprimer) */}
+            {effectiveManagedProject && effectiveManagedData && (
+              <div className="space-y-2">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-[#a6adc8]">
+                  Actions sur un projet
+                </div>
+                <select
+                  aria-label="Choisir un projet à gérer"
+                  value={effectiveManagedProject}
+                  onChange={(e) => setManagedProjectName(e.target.value)}
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#1e1e2e] border border-[#313244] focus:border-[#89b4fa] focus:outline-none text-xs font-semibold text-[#cdd6f4] cursor-pointer"
+                >
+                  {projectNames.map((p) => (
+                    <option key={p} value={p}>
+                      {p} ({formatFolderDisplay(library[p]?.folderPath || 'Racine')})
+                    </option>
+                  ))}
+                </select>
+
+                <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onRenameProject(effectiveManagedProject)}
+                    className="min-h-[40px] px-2 rounded-xl bg-[#1e1e2e] border border-[#313244] hover:border-[#89b4fa]/60 text-[#cdd6f4] text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                  >
+                    <Pencil className="w-3.5 h-3.5 text-[#89b4fa] shrink-0" />
+                    <span>Renommer</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onExportProjectJson(effectiveManagedProject, effectiveManagedData)}
+                    className="min-h-[40px] px-2 rounded-xl bg-[#1e1e2e] border border-[#313244] hover:border-[#f9e2af]/60 text-[#f9e2af] text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                  >
+                    <Share2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>Partager</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const summaryParts = [
+                        `Projet : ${effectiveManagedProject}`,
+                        `Chemin : ${formatFolderDisplay(effectiveManagedData.folderPath || 'Racine')}`,
+                        effectiveManagedData.audios?.length
+                          ? `Audios (${effectiveManagedData.audios.length}) : ${effectiveManagedData.audios.map((a) => a.name).join(', ')}`
+                          : '',
+                        effectiveManagedData.texts?.length
+                          ? `Textes (${effectiveManagedData.texts.length}) : ${effectiveManagedData.texts.map((t) => t.name).join(', ')}`
+                          : '',
+                        effectiveManagedData.videos?.length
+                          ? `Vidéos (${effectiveManagedData.videos.length}) : ${effectiveManagedData.videos.map((v) => v.name).join(', ')}`
+                          : '',
+                      ].filter(Boolean);
+                      const ok = await copyTextToClipboard(summaryParts.join('\n'));
+                      if (ok) {
+                        setCopiedProjectAction(true);
+                        setTimeout(() => setCopiedProjectAction(false), 1800);
+                      }
+                    }}
+                    className="min-h-[40px] px-2 rounded-xl bg-[#1e1e2e] border border-[#313244] hover:border-[#89b4fa]/60 text-[#cdd6f4] text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                  >
+                    {copiedProjectAction ? (
+                      <Check className="w-3.5 h-3.5 text-[#a6e3a1] shrink-0" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5 text-[#89b4fa] shrink-0" />
+                    )}
+                    <span>{copiedProjectAction ? 'Copié' : 'Copier'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openProjectZipExportDialog(effectiveManagedProject, effectiveManagedData)}
+                    className="min-h-[40px] px-2 rounded-xl bg-[#1e1e2e] border border-[#313244] hover:border-[#a6e3a1]/60 text-[#a6e3a1] text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                  >
+                    <Package className="w-3.5 h-3.5 shrink-0" />
+                    <span>ZIP</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDeleteProject(effectiveManagedProject)}
+                    className="min-h-[40px] px-2 rounded-xl bg-red-500/10 border border-red-500/30 hover:bg-red-500/20 text-red-400 text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer transition-colors col-span-2 sm:col-span-1"
+                  >
+                    <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>Supprimer</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* 4. Dossiers & Hiérarchie imbriquée */}
+            <div className="space-y-2.5 pt-2 border-t border-[#313244]">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-[#a6adc8]">
+                Navigation des dossiers
+              </div>
+
+              {/* Fil d'Ariane hiérarchique (cliquable et cible de glisser-déposer) */}
+              <div className="flex items-center gap-1 overflow-x-auto pb-1 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setActiveFolderPath('all')}
+                  className={`shrink-0 px-2.5 py-1.5 rounded-xl font-semibold border transition-colors cursor-pointer flex items-center gap-1.5 ${
+                    activeFolderPath === 'all'
+                      ? 'bg-[#89b4fa] text-[#11111b] border-[#89b4fa]'
+                      : 'bg-[#1e1e2e] text-[#a6adc8] border-[#313244] hover:text-[#cdd6f4]'
+                  }`}
+                >
+                  <Folder className="w-3.5 h-3.5" />
+                  <span>Tous ({projectNames.length})</span>
+                </button>
+
+                <ChevronRight className="w-3.5 h-3.5 text-[#585b70] shrink-0" />
+
+                <button
+                  type="button"
+                  onClick={() => setActiveFolderPath('Racine')}
                   onDragOver={(e) => {
                     e.preventDefault();
-                    setDragOverFolder(seg.path);
+                    setDragOverFolder('Racine');
                   }}
                   onDragLeave={() => setDragOverFolder(null)}
                   onDrop={(e) => {
@@ -2034,224 +2585,491 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                     setDragOverFolder(null);
                     const proj = e.dataTransfer.getData('text/plain');
                     if (proj && onMoveProjectToFolder) {
-                      onMoveProjectToFolder(proj, seg.path);
+                      onMoveProjectToFolder(proj, 'Racine');
                     }
                   }}
                   className={`shrink-0 px-2.5 py-1.5 rounded-xl font-semibold border transition-all cursor-pointer flex items-center gap-1 ${
-                    isOver
+                    dragOverFolder === 'Racine'
                       ? 'ring-2 ring-[#89b4fa] bg-[#89b4fa]/20 text-[#cdd6f4] border-[#89b4fa]'
-                      : isLast
+                      : activeFolderPath === 'Racine'
                       ? 'bg-[#f59e0b] text-[#11111b] border-[#f59e0b]'
-                      : 'bg-[#181825] text-[#a6adc8] border-[#313244] hover:text-[#cdd6f4]'
+                      : 'bg-[#1e1e2e] text-[#a6adc8] border-[#313244] hover:text-[#cdd6f4]'
                   }`}
-                  title={`Ouvrir ou déposer dans ${formatFolderDisplay(seg.path)}`}
+                  title="Glissez un projet ici pour le remettre à la Racine"
                 >
-                  <span>{seg.label}</span>
-                  <span className="opacity-75 tabular-nums">({countProjectsInFolderTree(seg.path)})</span>
+                  <span>Racine ({countProjectsInFolderTree('Racine')})</span>
                 </button>
-              </React.Fragment>
-            );
-          })}
-        </div>
 
-        {/* Sous-dossiers du niveau courant (cibles de glisser-déposer) */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          {activeFolderPath !== 'all' && activeFolderPath !== 'Racine' && (
-            <button
-              type="button"
-              onClick={() => {
-                const parts = normalizeFolderPath(activeFolderPath).split('/');
-                if (parts.length <= 1) {
-                  setActiveFolderPath('all');
-                } else {
-                  setActiveFolderPath(parts.slice(0, -1).join('/'));
-                }
-              }}
-              className="px-2.5 py-1.5 rounded-xl bg-[#181825] border border-[#313244] hover:border-[#89b4fa]/50 text-xs font-semibold text-[#a6adc8] hover:text-[#cdd6f4] flex items-center gap-1 cursor-pointer"
-              title="Remonter d'un niveau"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              <span>Parent</span>
-            </button>
-          )}
+                {activeBreadcrumbSegments.map((seg, idx) => {
+                  const isLast = idx === activeBreadcrumbSegments.length - 1;
+                  const isOver = dragOverFolder === seg.path;
+                  return (
+                    <React.Fragment key={seg.path}>
+                      <ChevronRight className="w-3.5 h-3.5 text-[#585b70] shrink-0" />
+                      <button
+                        type="button"
+                        onClick={() => setActiveFolderPath(seg.path)}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          setDragOverFolder(seg.path);
+                        }}
+                        onDragLeave={() => setDragOverFolder(null)}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          setDragOverFolder(null);
+                          const proj = e.dataTransfer.getData('text/plain');
+                          if (proj && onMoveProjectToFolder) {
+                            onMoveProjectToFolder(proj, seg.path);
+                          }
+                        }}
+                        className={`shrink-0 px-2.5 py-1.5 rounded-xl font-semibold border transition-all cursor-pointer flex items-center gap-1 ${
+                          isOver
+                            ? 'ring-2 ring-[#89b4fa] bg-[#89b4fa]/20 text-[#cdd6f4] border-[#89b4fa]'
+                            : isLast
+                            ? 'bg-[#f59e0b] text-[#11111b] border-[#f59e0b]'
+                            : 'bg-[#1e1e2e] text-[#a6adc8] border-[#313244] hover:text-[#cdd6f4]'
+                        }`}
+                        title={`Ouvrir ou déposer dans ${formatFolderDisplay(seg.path)}`}
+                      >
+                        <span>{seg.label}</span>
+                        <span className="opacity-75 tabular-nums">({countProjectsInFolderTree(seg.path)})</span>
+                      </button>
+                    </React.Fragment>
+                  );
+                })}
+              </div>
 
-          {displayedChildFolders.map((folder) => {
-            const shortName = folder.split('/').pop() || folder;
-            const count = countProjectsInFolderTree(folder);
-            const subCount = allNormalizedFolders.filter(
-              (f) => f.startsWith(`${folder}/`) && !f.slice(folder.length + 1).includes('/')
-            ).length;
-            const isOver = dragOverFolder === folder;
-            return (
-              <div
-                key={folder}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setDragOverFolder(folder);
-                }}
-                onDragLeave={() => setDragOverFolder(null)}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  setDragOverFolder(null);
-                  const proj = e.dataTransfer.getData('text/plain');
-                  if (proj && onMoveProjectToFolder) {
-                    onMoveProjectToFolder(proj, folder);
-                  }
-                }}
-                onClick={() => setActiveFolderPath(folder)}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all cursor-pointer ${
-                  isOver
-                    ? 'ring-2 ring-[#89b4fa] bg-[#89b4fa]/20 text-[#cdd6f4] border-[#89b4fa]'
-                    : 'bg-[#181825] text-[#cdd6f4] border-[#313244] hover:border-[#89b4fa]/60'
-                }`}
-                title={`Ouvrir ${formatFolderDisplay(folder)} ou y glisser un projet`}
-              >
-                <Folder className="w-3.5 h-3.5 text-[#fbbf24]" />
-                <span>{shortName}</span>
-                <span className="text-[#a6adc8] tabular-nums">({count})</span>
-                {subCount > 0 && (
-                  <span className="text-[10px] text-[#89b4fa] tabular-nums">
-                    · {subCount} sous-dossier{subCount > 1 ? 's' : ''}
-                  </span>
-                )}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setFolderModalMode('subfolder');
-                    setFolderModalParent(folder);
-                    setNewFolderName('');
-                    setShowCreateFolderModal(true);
-                  }}
-                  className="ml-0.5 p-0.5 rounded hover:bg-[#313244] text-[#89b4fa]"
-                  title={`Créer un sous-dossier dans ${formatFolderDisplay(folder)}`}
-                >
-                  <Plus className="w-3 h-3" />
-                </button>
-                {onDeleteFolder && (
+              {/* Sous-dossiers du niveau courant (cibles de glisser-déposer) */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {activeFolderPath !== 'all' && activeFolderPath !== 'Racine' && (
                   <button
                     type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (activeFolderPath === folder || activeFolderPath.startsWith(`${folder}/`)) {
-                        const parts = folder.split('/');
-                        setActiveFolderPath(parts.length > 1 ? parts.slice(0, -1).join('/') : 'all');
+                    onClick={() => {
+                      const parts = normalizeFolderPath(activeFolderPath).split('/');
+                      if (parts.length <= 1) {
+                        setActiveFolderPath('all');
+                      } else {
+                        setActiveFolderPath(parts.slice(0, -1).join('/'));
                       }
-                      onDeleteFolder(folder);
                     }}
-                    className="p-0.5 rounded hover:bg-black/20 text-red-400"
-                    title="Supprimer ce dossier et ses sous-dossiers"
+                    className="px-2.5 py-1.5 rounded-xl bg-[#1e1e2e] border border-[#313244] hover:border-[#89b4fa]/50 text-xs font-semibold text-[#a6adc8] hover:text-[#cdd6f4] flex items-center gap-1 cursor-pointer"
+                    title="Remonter d'un niveau"
                   >
-                    <X className="w-3 h-3" />
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    <span>Parent</span>
                   </button>
                 )}
-              </div>
-            );
-          })}
 
-          {displayedChildFolders.length === 0 && activeFolderPath !== 'all' && (
-            <span className="text-[11px] text-[#6c7086] italic px-1">
-              Aucun sous-dossier ici — utilisez « Créer sous-dossier » pour imbriquer.
-            </span>
-          )}
-        </div>
+                {displayedChildFolders.map((folder) => {
+                  const shortName = folder.split('/').pop() || folder;
+                  const count = countProjectsInFolderTree(folder);
+                  const subCount = allNormalizedFolders.filter(
+                    (f) => f.startsWith(`${folder}/`) && !f.slice(folder.length + 1).includes('/')
+                  ).length;
+                  const isOver = dragOverFolder === folder;
+                  return (
+                    <div
+                      key={folder}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        setDragOverFolder(folder);
+                      }}
+                      onDragLeave={() => setDragOverFolder(null)}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        setDragOverFolder(null);
+                        const proj = e.dataTransfer.getData('text/plain');
+                        if (proj && onMoveProjectToFolder) {
+                          onMoveProjectToFolder(proj, folder);
+                        }
+                      }}
+                      onClick={() => setActiveFolderPath(folder)}
+                      className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all cursor-pointer ${
+                        isOver
+                          ? 'ring-2 ring-[#89b4fa] bg-[#89b4fa]/20 text-[#cdd6f4] border-[#89b4fa]'
+                          : 'bg-[#1e1e2e] text-[#cdd6f4] border-[#313244] hover:border-[#89b4fa]/60'
+                      }`}
+                      title={`Ouvrir ${formatFolderDisplay(folder)} ou y glisser un projet`}
+                    >
+                      <Folder className="w-3.5 h-3.5 text-[#fbbf24]" />
+                      <span>{shortName}</span>
+                      <span className="text-[#a6adc8] tabular-nums">({count})</span>
+                      {subCount > 0 && (
+                        <span className="text-[10px] text-[#89b4fa] tabular-nums">
+                          · {subCount} sous-dossier{subCount > 1 ? 's' : ''}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setFolderModalMode('subfolder');
+                          setFolderModalParent(folder);
+                          setNewFolderName('');
+                          setShowCreateFolderModal(true);
+                        }}
+                        className="ml-0.5 p-0.5 rounded hover:bg-[#313244] text-[#89b4fa]"
+                        title={`Créer un sous-dossier dans ${formatFolderDisplay(folder)}`}
+                      >
+                        <Plus className="w-3 h-3" />
+                      </button>
+                      {onDeleteFolder && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (activeFolderPath === folder || activeFolderPath.startsWith(`${folder}/`)) {
+                              const parts = folder.split('/');
+                              setActiveFolderPath(parts.length > 1 ? parts.slice(0, -1).join('/') : 'all');
+                            }
+                            onDeleteFolder(folder);
+                          }}
+                          className="p-0.5 rounded hover:bg-black/20 text-red-400"
+                          title="Supprimer ce dossier et ses sous-dossiers"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {displayedChildFolders.length === 0 && activeFolderPath !== 'all' && (
+                  <span className="text-[11px] text-[#6c7086] italic px-1">
+                    Aucun sous-dossier ici — utilisez « Sous-dossier » pour imbriquer.
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* Barre de recherche et filtres de catégorie */}
+      {/* Input JSON toujours monté pour import direct en 1 clic */}
+      <input
+        ref={jsonInputRef}
+        type="file"
+        accept=".json"
+        onChange={(e) => {
+          onImportProjectJson(e);
+          e.target.value = '';
+          setShowBackupSheet(false);
+        }}
+        className="hidden"
+      />
+
+      {/* Barre de recherche intelligente avec suggestions (rubriques & contenus présents) */}
       {projectNames.length > 0 && (
-        <div className="bg-[#1e1e2e] border border-[#313244] rounded-2xl p-3 space-y-2.5">
+        <div className="relative z-20">
           <div className="relative">
             <Search className="w-4 h-4 text-[#a6adc8] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={hubSearchQuery}
-              onChange={(e) => setHubSearchQuery(e.target.value)}
-              placeholder="Rechercher un projet, audio, script ou vidéo..."
+              onFocus={() => setIsSearchFocused(true)}
+              onBlur={() => setIsSearchFocused(false)}
+              onChange={(e) => {
+                setHubSearchQuery(e.target.value);
+                setIsSearchFocused(true);
+              }}
+              placeholder="Rechercher une rubrique, musique, vidéo, SRT, projet..."
               aria-label="Rechercher dans la bibliothèque"
-              className="w-full min-h-[44px] pl-10 pr-10 py-2 rounded-xl bg-[#181825] border border-[#313244] focus:border-[#89b4fa] focus:outline-none text-xs sm:text-sm text-[#cdd6f4] placeholder:text-[#6c7086]"
+              className="w-full min-h-[46px] pl-10 pr-10 py-2 rounded-2xl bg-[#1e1e2e] border border-[#313244] focus:border-[#89b4fa] focus:outline-none text-xs sm:text-sm text-[#cdd6f4] placeholder:text-[#6c7086]"
             />
             {hubSearchQuery && (
               <button
                 type="button"
                 onClick={() => setHubSearchQuery('')}
                 aria-label="Effacer la recherche"
-                className="absolute right-2 top-1/2 -translate-y-1/2 min-h-[32px] min-w-[32px] rounded-lg flex items-center justify-center text-[#a6adc8] hover:text-white cursor-pointer"
+                className="absolute right-2 top-1/2 -translate-y-1/2 min-h-[34px] min-w-[34px] rounded-xl flex items-center justify-center text-[#a6adc8] hover:text-white cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             )}
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
-            {(
-              [
-                { id: 'all', label: 'Tous', count: categoryTotals.all, icon: null },
-                { id: 'audios', label: 'Audio', count: categoryTotals.audios, icon: Music },
-                { id: 'texts', label: 'Script', count: categoryTotals.texts, icon: FileText },
-                { id: 'images', label: 'Photo', count: categoryTotals.images, icon: ImageIcon },
-                { id: 'videos', label: 'Vidéo', count: categoryTotals.videos, icon: Film },
-              ] as const
-            ).map((cat) => {
-              const Icon = cat.icon;
-              const isSelected = hubCategoryFilter === cat.id;
-              return (
-                <button
-                  key={cat.id}
-                  type="button"
-                  onClick={() => handleSelectHubCategory(cat.id)}
-                  className={`min-h-[38px] px-2.5 py-1.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap border ${
-                    isSelected
-                      ? 'bg-[#89b4fa] text-[#11111b] border-[#89b4fa]'
-                      : 'bg-[#181825] text-[#a6adc8] border-[#313244] hover:text-[#cdd6f4] hover:border-[#45475a]'
-                  }`}
-                >
-                  {Icon && <Icon className="w-3.5 h-3.5 shrink-0" />}
-                  <span>{cat.label}</span>
-                  <span className="tabular-nums opacity-80">({cat.count})</span>
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-            <button
-              type="button"
-              onClick={() => setSubCategoryFilter('all')}
-              className={`shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
-                subCategoryFilter === 'all'
-                  ? 'bg-[#cdd6f4] text-[#11111b] border-[#cdd6f4]'
-                  : 'bg-[#181825] text-[#a6adc8] border-[#313244] hover:text-[#cdd6f4]'
-              }`}
-            >
-              Toutes catégories
-            </button>
-            {visibleSubCategories.map((sub) => (
-              <button
-                key={sub.id}
-                type="button"
-                onClick={() => setSubCategoryFilter((prev) => (prev === sub.id ? 'all' : sub.id))}
-                className={`shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
-                  subCategoryFilter === sub.id
-                    ? 'bg-[#89b4fa] text-[#11111b] border-[#89b4fa]'
-                    : 'bg-[#181825] text-[#a6adc8] border-[#313244] hover:text-[#cdd6f4]'
-                }`}
+          {isSearchFocused &&
+            (searchSuggestions.matchedRubriques.length > 0 ||
+              searchSuggestions.matchedFiles.length > 0 ||
+              searchSuggestions.matchedProjects.length > 0) && (
+              <div
+                onMouseDown={(e) => e.preventDefault()}
+                className="mt-1.5 w-full rounded-2xl bg-[#1e1e2e] border border-[#45475a] shadow-2xl overflow-hidden max-h-[60vh] overflow-y-auto divide-y divide-[#313244]"
               >
-                {sub.shortLabel}
-              </button>
-            ))}
+                {searchSuggestions.matchedRubriques.length > 0 && (
+                  <div className="p-2 space-y-1">
+                    <div className="px-2 pt-0.5 text-[10px] font-bold uppercase tracking-wider text-[#a6adc8]">
+                      Rubriques
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 px-1 pb-1">
+                      {searchSuggestions.matchedRubriques.map((rub) => {
+                        const RIcon = rub.icon;
+                        return (
+                          <button
+                            key={rub.id}
+                            type="button"
+                            onClick={() => {
+                              setHubSearchQuery('');
+                              handleOpenRubrique(rub.id);
+                            }}
+                            className="min-h-[36px] px-2.5 py-1 rounded-xl bg-[#181825] hover:bg-[#313244] border border-[#313244] hover:border-[#89b4fa]/50 text-xs font-semibold text-[#cdd6f4] flex items-center gap-1.5 cursor-pointer transition-colors"
+                          >
+                            <RIcon className="w-3.5 h-3.5 shrink-0" style={{ color: rub.accent }} />
+                            <span>{rub.label}</span>
+                            <span className="text-[10px] text-[#a6adc8] tabular-nums">
+                              ({rub.count})
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {searchSuggestions.matchedProjects.length > 0 && (
+                  <div className="p-2 space-y-1">
+                    <div className="px-2 pt-0.5 text-[10px] font-bold uppercase tracking-wider text-[#a6adc8]">
+                      Projets
+                    </div>
+                    {searchSuggestions.matchedProjects.map((proj) => (
+                      <button
+                        key={proj}
+                        type="button"
+                        onClick={() => {
+                          setIsSearchFocused(false);
+                          openProject(proj);
+                        }}
+                        className="w-full min-h-[40px] px-2.5 py-1.5 rounded-xl hover:bg-[#232433] flex items-center gap-2.5 text-left text-xs text-[#cdd6f4] cursor-pointer"
+                      >
+                        <Folder className="w-4 h-4 text-[#fbbf24] shrink-0" />
+                        <span className="font-semibold truncate flex-1">{proj}</span>
+                        <span className="text-[10px] text-[#a6adc8] shrink-0 truncate max-w-[120px]">
+                          {formatFolderDisplay(library[proj]?.folderPath || 'Racine')}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {searchSuggestions.matchedFiles.length > 0 && (
+                  <div className="p-2 space-y-1">
+                    <div className="px-2 pt-0.5 text-[10px] font-bold uppercase tracking-wider text-[#a6adc8]">
+                      Contenus présents
+                    </div>
+                    {searchSuggestions.matchedFiles.map((entry) => (
+                      <button
+                        key={entry.uid}
+                        type="button"
+                        onClick={() => {
+                          setIsSearchFocused(false);
+                          setSelectedFlatFile(entry);
+                        }}
+                        className="w-full min-h-[42px] px-2.5 py-1.5 rounded-xl hover:bg-[#232433] flex items-center justify-between gap-2 text-left cursor-pointer"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-medium text-[#cdd6f4] truncate">
+                            {entry.name}
+                          </div>
+                          <div className="text-[10px] text-[#a6adc8] truncate">
+                            {entry.pathLabel}
+                          </div>
+                        </div>
+                        <ChevronRight className="w-3.5 h-3.5 text-[#6c7086] shrink-0" />
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+        </div>
+      )}
+
+      {/* En-tête de retour lorsque l'on est dans une rubrique ouverte ou en recherche */}
+      {projectNames.length > 0 && !showRubriquesHomeGrid && (
+        <div className="flex items-center justify-between gap-2 bg-[#1e1e2e] border border-[#313244] rounded-2xl p-2">
+          <button
+            type="button"
+            onClick={handleBackToRubriques}
+            className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#181825] border border-[#313244] hover:border-[#89b4fa]/60 text-xs font-semibold text-[#cdd6f4] flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+          >
+            <ArrowLeft className="w-3.5 h-3.5 text-[#89b4fa]" />
+            <span>Rubriques</span>
+          </button>
+
+          <div className="flex items-center gap-2 min-w-0 flex-1 justify-end pr-2">
+            {activeRubriqueMeta ? (
+              <>
+                <activeRubriqueMeta.icon
+                  className="w-4 h-4 shrink-0"
+                  style={{ color: activeRubriqueMeta.accent }}
+                />
+                <span className="text-xs sm:text-sm font-bold text-[#cdd6f4] truncate">
+                  {activeRubriqueMeta.label}
+                </span>
+              </>
+            ) : (
+              <span className="text-xs sm:text-sm font-bold text-[#cdd6f4] truncate">
+                Résultats de recherche
+              </span>
+            )}
+            <span className="text-[11px] text-[#a6adc8] tabular-nums shrink-0">
+              ({activeRubrique === 'projects' ? filteredHubProjects.length : filteredFlatFiles.length})
+            </span>
           </div>
         </div>
       )}
 
-      {/* Grille des projets (format cohérent avec HomeHubView) */}
+      {/* Grille des rubriques (style Accueil) OU Liste des fichiers / Projets */}
       {projectNames.length === 0 ? (
         <div className="bg-[#1e1e2e] border border-[#313244] rounded-2xl p-8 text-center space-y-2">
           <Folder className="w-8 h-8 text-[#6c7086] mx-auto" />
           <p className="text-sm font-medium text-[#cdd6f4]">Aucun projet enregistré</p>
           <p className="text-xs text-[#a6adc8]">
-            Créez votre premier projet ou enregistrez une piste depuis le studio.
+            Ouvrez « Gérer &amp; Dossiers » ci-dessus pour créer votre premier projet.
           </p>
         </div>
+      ) : showRubriquesHomeGrid ? (
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+          {rubriqueTiles.map((rub) => {
+            const Icon = rub.icon;
+            const isEmpty = rub.count === 0;
+            return (
+              <button
+                key={rub.id}
+                type="button"
+                onClick={() => handleOpenRubrique(rub.id)}
+                className={`group text-left p-3.5 sm:p-4 rounded-2xl bg-[#1e1e2e] border border-[#313244] hover:border-[#89b4fa]/60 active:scale-[0.98] transition-all flex flex-col justify-between min-h-[104px] sm:min-h-[112px] cursor-pointer focus-visible:outline-2 focus-visible:outline-[#89b4fa] ${
+                  isEmpty ? 'opacity-65 hover:opacity-100' : ''
+                }`}
+              >
+                <div className="flex items-start justify-between w-full gap-2">
+                  <div
+                    className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
+                    style={{
+                      backgroundColor: `${rub.accent}1a`,
+                      color: rub.accent,
+                    }}
+                  >
+                    <Icon className="w-5 h-5" />
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-[#6c7086] group-hover:text-[#cdd6f4] transition-colors shrink-0 mt-1" />
+                </div>
+
+                <div className="mt-2.5 min-w-0">
+                  <div className="text-sm font-semibold text-[#cdd6f4] truncate">{rub.label}</div>
+                  <div className="text-[11px] text-[#a6adc8] tabular-nums truncate mt-0.5">
+                    {rub.subtitle}
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      ) : showFlatFilesView ? (
+        filteredFlatFiles.length === 0 ? (
+          <div className="bg-[#1e1e2e] border border-[#313244] rounded-2xl p-8 text-center space-y-3">
+            <Search className="w-8 h-8 text-[#6c7086] mx-auto" />
+            <p className="text-sm font-medium text-[#cdd6f4]">Aucun fichier trouvé</p>
+            <p className="text-xs text-[#a6adc8]">
+              Essayez un autre mot-clé ou revenez aux rubriques.
+            </p>
+            <button
+              type="button"
+              onClick={handleBackToRubriques}
+              className="min-h-[40px] px-4 py-2 rounded-xl bg-[#313244] hover:bg-[#45475a] text-[#89b4fa] text-xs font-semibold cursor-pointer"
+            >
+              Retour aux rubriques
+            </button>
+          </div>
+        ) : (
+          <div className="bg-[#1e1e2e] border border-[#313244] rounded-2xl overflow-hidden">
+            <div className="px-4 py-2.5 border-b border-[#313244] flex items-center justify-between gap-2 bg-[#181825]/60">
+              <span className="text-xs font-semibold text-[#cdd6f4] tabular-nums">
+                {filteredFlatFiles.length} fichier{filteredFlatFiles.length > 1 ? 's' : ''}
+              </span>
+              <span className="text-[11px] text-[#a6adc8]">
+                Touchez un fichier pour les options
+              </span>
+            </div>
+
+            <div className="divide-y divide-[#313244]">
+              {filteredFlatFiles.map((entry) => {
+                const subMeta = getSubCategoryMeta(entry.subCat);
+                const shortDate = formatShortDate(entry.createdAt);
+                const isRhythm =
+                  entry.kind === 'audio' &&
+                  (entry.name.includes('[Rythme]') || entry.subCat === 'musique');
+
+                return (
+                  <button
+                    key={entry.uid}
+                    type="button"
+                    onClick={() => setSelectedFlatFile(entry)}
+                    className="w-full min-h-[60px] px-3.5 py-2.5 flex items-center gap-3 text-left hover:bg-[#232433] active:bg-[#2a2b3c] transition-colors cursor-pointer group"
+                  >
+                    {entry.kind === 'image' ? (
+                      <div className="w-10 h-10 rounded-xl overflow-hidden bg-black/50 shrink-0 border border-[#313244]">
+                        <ResolvedImage
+                          src={entry.item.thumbnail || entry.item.data}
+                          alt={entry.name}
+                          className="w-full h-full object-cover"
+                        />
+                      </div>
+                    ) : (
+                      <div
+                        className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                          entry.kind === 'audio'
+                            ? isRhythm
+                              ? 'bg-[#fbbf24]/15 text-[#fbbf24]'
+                              : 'bg-[#89b4fa]/15 text-[#89b4fa]'
+                            : entry.kind === 'video'
+                              ? 'bg-[#f38ba8]/15 text-[#f38ba8]'
+                              : entry.kind === 'srt'
+                                ? 'bg-[#74c7ec]/15 text-[#74c7ec]'
+                                : 'bg-[#cba6f7]/15 text-[#cba6f7]'
+                        }`}
+                      >
+                        {entry.kind === 'audio' ? (
+                          isRhythm ? <Disc className="w-5 h-5" /> : <Music className="w-5 h-5" />
+                        ) : entry.kind === 'video' ? (
+                          <Film className="w-5 h-5" />
+                        ) : entry.kind === 'srt' ? (
+                          <Subtitles className="w-5 h-5" />
+                        ) : (
+                          <FileText className="w-5 h-5" />
+                        )}
+                      </div>
+                    )}
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="text-sm font-semibold text-[#cdd6f4] group-hover:text-[#89b4fa] truncate transition-colors">
+                          {entry.name}
+                        </span>
+                        <span
+                          className={`shrink-0 px-1.5 py-0.5 rounded border text-[10px] font-semibold ${subMeta.badgeClass}`}
+                        >
+                          {entry.kind === 'srt' ? 'SRT' : subMeta.shortLabel}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 text-[11px] text-[#a6adc8] mt-0.5 min-w-0">
+                        <Folder className="w-3 h-3 text-[#fbbf24]/85 shrink-0" />
+                        <span className="truncate">{entry.pathLabel}</span>
+                        {shortDate && (
+                          <span className="shrink-0 text-[#6c7086]">· {shortDate}</span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="w-9 h-9 rounded-xl bg-[#181825] border border-[#313244] group-hover:border-[#89b4fa]/50 flex items-center justify-center text-[#a6adc8] group-hover:text-[#cdd6f4] shrink-0 transition-colors">
+                      <MoreHorizontal className="w-4 h-4" />
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )
       ) : filteredHubProjects.length === 0 ? (
         <div className="bg-[#1e1e2e] border border-[#313244] rounded-2xl p-8 text-center space-y-3">
           <Search className="w-8 h-8 text-[#6c7086] mx-auto" />
@@ -2264,6 +3082,7 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
             onClick={() => {
               setHubSearchQuery('');
               setSubCategoryFilter('all');
+              setIsSrtQuickFilter(false);
               handleSelectHubCategory('all');
             }}
             className="min-h-[40px] px-4 py-2 rounded-xl bg-[#313244] hover:bg-[#45475a] text-[#89b4fa] text-xs font-semibold cursor-pointer"
@@ -2537,21 +3356,624 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
               <Upload className="w-4 h-4" />
               <span>Importer un projet (.json)</span>
             </button>
-
-            <input
-              ref={jsonInputRef}
-              type="file"
-              accept=".json"
-              onChange={(e) => {
-                onImportProjectJson(e);
-                e.target.value = '';
-                setShowBackupSheet(false);
-              }}
-              className="hidden"
-            />
           </div>
         </div>
       )}
+
+      {/* Tiroir Options d'un fichier (Lire, Partager, Télécharger, Ouvrir dans) */}
+      {selectedFlatFile && (() => {
+        const file = selectedFlatFile;
+        const projData = library[file.projectName];
+        const subMeta = getSubCategoryMeta(file.subCat);
+        const isRhythm =
+          file.kind === 'audio' && (file.name.includes('[Rythme]') || file.subCat === 'musique');
+        const excerpt =
+          file.kind === 'text' || file.kind === 'srt'
+            ? (
+                file.item.content.includes('----------------------------------------\n\n')
+                  ? file.item.content.split('----------------------------------------\n\n')[1]
+                  : file.item.content
+              )
+                .trim()
+                .slice(0, 140)
+            : '';
+
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-4"
+            onClick={() => setSelectedFlatFile(null)}
+          >
+            <div
+              className="w-full sm:max-w-md max-h-[88vh] overflow-y-auto bg-[#1e1e2e] border-t sm:border border-[#313244] rounded-t-3xl sm:rounded-2xl p-5 space-y-4 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="w-10 h-1 bg-[#45475a] rounded-full mx-auto sm:hidden" />
+
+              {/* En-tête fichier + chemin */}
+              <div className="flex items-start justify-between gap-2.5">
+                <div className="flex items-start gap-3 min-w-0 flex-1">
+                  <div
+                    className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                      file.kind === 'audio'
+                        ? isRhythm
+                          ? 'bg-[#fbbf24]/15 text-[#fbbf24]'
+                          : 'bg-[#89b4fa]/15 text-[#89b4fa]'
+                        : file.kind === 'video'
+                          ? 'bg-[#f38ba8]/15 text-[#f38ba8]'
+                          : file.kind === 'srt'
+                            ? 'bg-[#74c7ec]/15 text-[#74c7ec]'
+                            : file.kind === 'image'
+                              ? 'bg-[#fab387]/15 text-[#fab387]'
+                              : 'bg-[#cba6f7]/15 text-[#cba6f7]'
+                    }`}
+                  >
+                    {file.kind === 'audio' ? (
+                      isRhythm ? <Disc className="w-5 h-5" /> : <Music className="w-5 h-5" />
+                    ) : file.kind === 'video' ? (
+                      <Film className="w-5 h-5" />
+                    ) : file.kind === 'srt' ? (
+                      <Subtitles className="w-5 h-5" />
+                    ) : file.kind === 'image' ? (
+                      <ImageIcon className="w-5 h-5" />
+                    ) : (
+                      <FileText className="w-5 h-5" />
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <h3 className="text-sm font-bold text-[#cdd6f4] break-words leading-snug">
+                      {file.name}
+                    </h3>
+                    <div className="flex items-center gap-1.5 flex-wrap mt-1">
+                      <span
+                        className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${subMeta.badgeClass}`}
+                      >
+                        {file.kind === 'srt' ? 'SRT' : subMeta.shortLabel}
+                      </span>
+                      <span className="inline-flex items-center gap-1 text-[11px] text-[#a6adc8] min-w-0">
+                        <Folder className="w-3 h-3 text-[#fbbf24]/85 shrink-0" />
+                        <span className="truncate">{file.pathLabel}</span>
+                      </span>
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedFlatFile(null)}
+                  className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-[#a6adc8] hover:text-white hover:bg-[#313244] cursor-pointer shrink-0"
+                  aria-label="Fermer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {excerpt && (
+                <div className="px-3 py-2 rounded-xl bg-[#181825] border border-[#313244] text-xs text-[#a6adc8] italic line-clamp-3">
+                  {excerpt}
+                </div>
+              )}
+
+              {/* 1. Action principale : Lire / Aperçu */}
+              <div className="space-y-2">
+                {file.kind === 'audio' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedFlatFile(null);
+                      void onPlayAudio(file.item.data);
+                    }}
+                    className="w-full min-h-[48px] px-4 rounded-xl bg-[#89b4fa] text-[#11111b] flex items-center gap-3 text-sm font-bold cursor-pointer"
+                  >
+                    <Play className="w-4 h-4 fill-current" />
+                    <span>Lire / Écouter</span>
+                  </button>
+                )}
+
+                {file.kind === 'video' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedFlatFile(null);
+                      onWatchVideo(file.item.data, file.name);
+                    }}
+                    className="w-full min-h-[48px] px-4 rounded-xl bg-[#89b4fa] text-[#11111b] flex items-center gap-3 text-sm font-bold cursor-pointer"
+                  >
+                    <Play className="w-4 h-4 fill-current" />
+                    <span>Lire en format 9:16</span>
+                  </button>
+                )}
+
+                {(file.kind === 'text' || file.kind === 'srt') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedFlatFile(null);
+                      setPreviewFlatText(file);
+                    }}
+                    className="w-full min-h-[48px] px-4 rounded-xl bg-[#89b4fa] text-[#11111b] flex items-center gap-3 text-sm font-bold cursor-pointer"
+                  >
+                    <FileText className="w-4 h-4" />
+                    <span>{file.kind === 'srt' ? 'Lire les sous-titres' : 'Lire le texte'}</span>
+                  </button>
+                )}
+
+                {file.kind === 'image' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedFlatFile(null);
+                      setPreviewFlatImage({ item: file.item, projectName: file.projectName });
+                    }}
+                    className="w-full min-h-[48px] px-4 rounded-xl bg-[#89b4fa] text-[#11111b] flex items-center gap-3 text-sm font-bold cursor-pointer"
+                  >
+                    <ImageIcon className="w-4 h-4" />
+                    <span>Afficher en grand</span>
+                  </button>
+                )}
+              </div>
+
+              {/* 2. Ouvrir dans (rubriques compatibles) */}
+              <div className="space-y-2">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-[#a6adc8]">
+                  Ouvrir dans
+                </div>
+
+                {file.kind === 'audio' && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedFlatFile(null);
+                        onUseAudioAsBackingTrack(file.item.data, file.name);
+                      }}
+                      className="w-full min-h-[46px] px-4 rounded-xl bg-[#181825] border border-[#fab387]/35 hover:border-[#fab387] flex items-center gap-3 text-sm font-medium text-[#fab387] cursor-pointer"
+                    >
+                      <Mic className="w-4 h-4 shrink-0" />
+                      <span>Studio Vocal (Fond sonore)</span>
+                    </button>
+
+                    {onOpenProjectVideoStudio && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedFlatFile(null);
+                          onOpenProjectVideoStudio({
+                            projectName: file.projectName,
+                            videoItem: projData?.videos?.[0] || null,
+                            audioItem: file.item,
+                            focusSection: 'voiceover',
+                          });
+                        }}
+                        className="w-full min-h-[46px] px-4 rounded-xl bg-[#181825] border border-[#a6e3a1]/35 hover:border-[#a6e3a1] flex items-center gap-3 text-sm font-medium text-[#a6e3a1] cursor-pointer"
+                      >
+                        <Film className="w-4 h-4 shrink-0" />
+                        <span>Studio Vidéo (Voix off / Mixage)</span>
+                      </button>
+                    )}
+
+                    {isRhythm && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedFlatFile(null);
+                          onEditRhythm(file.name);
+                        }}
+                        className="w-full min-h-[46px] px-4 rounded-xl bg-[#181825] border border-[#fbbf24]/35 hover:border-[#fbbf24] flex items-center gap-3 text-sm font-medium text-[#fbbf24] cursor-pointer"
+                      >
+                        <Sliders className="w-4 h-4 shrink-0" />
+                        <span>Atelier de Rythmes</span>
+                      </button>
+                    )}
+                  </>
+                )}
+
+                {file.kind === 'video' && onOpenProjectVideoStudio && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedFlatFile(null);
+                      onOpenProjectVideoStudio({
+                        projectName: file.projectName,
+                        videoItem: file.item,
+                        textItem: projData?.texts?.[0] || null,
+                        focusSection: 'subtitles',
+                      });
+                    }}
+                    className="w-full min-h-[46px] px-4 rounded-xl bg-[#181825] border border-[#f9e2af]/40 hover:border-[#f9e2af] flex items-center gap-3 text-sm font-medium text-[#f9e2af] cursor-pointer"
+                  >
+                    <Sliders className="w-4 h-4 shrink-0" />
+                    <span>Studio Vidéo (Voix off &amp; Sous-titres)</span>
+                  </button>
+                )}
+
+                {(file.kind === 'text' || file.kind === 'srt') && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedFlatFile(null);
+                        onUseScriptInStudio(file.item.content);
+                      }}
+                      className="w-full min-h-[46px] px-4 rounded-xl bg-[#181825] border border-[#89b4fa]/35 hover:border-[#89b4fa] flex items-center gap-3 text-sm font-medium text-[#89b4fa] cursor-pointer"
+                    >
+                      <Mic className="w-4 h-4 shrink-0" />
+                      <span>Studio Vocal</span>
+                    </button>
+
+                    {onOpenProjectVideoStudio && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedFlatFile(null);
+                          onOpenProjectVideoStudio({
+                            projectName: file.projectName,
+                            videoItem: projData?.videos?.[0] || null,
+                            textItem: file.item,
+                            focusSection: 'subtitles',
+                          });
+                        }}
+                        className="w-full min-h-[46px] px-4 rounded-xl bg-[#181825] border border-[#cba6f7]/35 hover:border-[#cba6f7] flex items-center gap-3 text-sm font-medium text-[#cba6f7] cursor-pointer"
+                      >
+                        <Subtitles className="w-4 h-4 shrink-0" />
+                        <span>
+                          {file.kind === 'srt'
+                            ? 'Studio Vidéo (Sous-titres)'
+                            : 'Studio Vidéo (Sous-titres & Voix off)'}
+                        </span>
+                      </button>
+                    )}
+                  </>
+                )}
+
+                {file.kind === 'image' && onOpenProjectVideoStudio && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedFlatFile(null);
+                      onOpenProjectVideoStudio({
+                        projectName: file.projectName,
+                        videoItem: projData?.videos?.[0] || null,
+                        focusSection: 'voiceover',
+                      });
+                    }}
+                    className="w-full min-h-[46px] px-4 rounded-xl bg-[#181825] border border-[#fab387]/35 hover:border-[#fab387] flex items-center gap-3 text-sm font-medium text-[#fab387] cursor-pointer"
+                  >
+                    <Film className="w-4 h-4 shrink-0" />
+                    <span>Studio Vidéo du projet</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const targetProj = file.projectName;
+                    setSelectedFlatFile(null);
+                    openProject(targetProj);
+                  }}
+                  className="w-full min-h-[46px] px-4 rounded-xl bg-[#181825] border border-[#313244] hover:border-[#89b4fa]/50 flex items-center gap-3 text-sm font-medium text-[#cdd6f4] cursor-pointer"
+                >
+                  <Folder className="w-4 h-4 text-[#fbbf24] shrink-0" />
+                  <span className="truncate">Ouvrir le projet « {file.projectName} »</span>
+                </button>
+              </div>
+
+              {/* 3. Partager & Exporter */}
+              <div className="space-y-2">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-[#a6adc8]">
+                  Partager &amp; Exporter
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedFlatFile(null);
+                      if (file.kind === 'audio') {
+                        void onShareAudio(file.item.data, file.name);
+                      } else if (file.kind === 'text' || file.kind === 'srt') {
+                        void onShareText(file.item.content, file.name);
+                      } else if (file.kind === 'video') {
+                        void shareMediaSource(file.item.data, file.name, 'mp4', 'video/mp4');
+                      } else if (file.kind === 'image') {
+                        void shareMediaSource(file.item.data, file.name, 'png', 'image/png');
+                      }
+                    }}
+                    className="min-h-[46px] px-3 rounded-xl bg-[#181825] border border-[#313244] hover:border-[#f9e2af]/60 flex items-center justify-center gap-2 text-xs font-semibold text-[#f9e2af] cursor-pointer"
+                  >
+                    <Share2 className="w-4 h-4" />
+                    <span>Partager</span>
+                  </button>
+
+                  {file.kind === 'audio' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedFlatFile(null);
+                        openAudioExportDialog(file.item, file.projectName);
+                      }}
+                      className="min-h-[46px] px-3 rounded-xl bg-[#181825] border border-[#313244] hover:border-[#a6e3a1]/60 flex items-center justify-center gap-2 text-xs font-semibold text-[#a6e3a1] cursor-pointer"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>Exporter</span>
+                    </button>
+                  )}
+
+                  {file.kind === 'video' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedFlatFile(null);
+                        void triggerUrlSourceDownload(file.item.data, `${file.name || 'video'}.mp4`);
+                      }}
+                      className="min-h-[46px] px-3 rounded-xl bg-[#181825] border border-[#313244] hover:border-[#a6e3a1]/60 flex items-center justify-center gap-2 text-xs font-semibold text-[#a6e3a1] cursor-pointer"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>Télécharger</span>
+                    </button>
+                  )}
+
+                  {file.kind === 'image' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedFlatFile(null);
+                        if (onSaveImageToGallery) {
+                          void onSaveImageToGallery(file.item.data, file.name, file.projectName);
+                        } else {
+                          void saveImageToPhoneGallery(file.item.data, file.name, file.projectName);
+                        }
+                      }}
+                      className="min-h-[46px] px-3 rounded-xl bg-[#181825] border border-[#313244] hover:border-[#a6e3a1]/60 flex items-center justify-center gap-2 text-xs font-semibold text-[#a6e3a1] cursor-pointer"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>Galerie</span>
+                    </button>
+                  )}
+
+                  {(file.kind === 'text' || file.kind === 'srt') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void onCopyScript(file.item.content, file.item.id);
+                        setSelectedFlatFile(null);
+                      }}
+                      className="min-h-[46px] px-3 rounded-xl bg-[#181825] border border-[#313244] hover:border-[#89b4fa]/60 flex items-center justify-center gap-2 text-xs font-semibold text-[#89b4fa] cursor-pointer"
+                    >
+                      <Copy className="w-4 h-4" />
+                      <span>Copier</span>
+                    </button>
+                  )}
+                </div>
+
+                {(file.kind === 'text' || file.kind === 'srt') && (
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const blob = new Blob([file.item.content], {
+                          type: 'text/plain;charset=utf-8',
+                        });
+                        void triggerSafeDownload(blob, `${file.name}.txt`);
+                        setSelectedFlatFile(null);
+                      }}
+                      className="min-h-[44px] px-3 rounded-xl bg-[#181825] border border-[#313244] flex items-center justify-center gap-2 text-xs font-semibold text-[#89b4fa] cursor-pointer"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>TXT</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (file.kind === 'srt' && SRT_TIMESTAMP_RE.test(file.item.content)) {
+                          const blob = new Blob([file.item.content], {
+                            type: 'application/x-subrip;charset=utf-8',
+                          });
+                          const outName = /\.srt$/i.test(file.name) ? file.name : `${file.name}.srt`;
+                          void triggerSafeDownload(blob, outName);
+                        } else {
+                          onDownloadTextSrt(file.item.content, file.name);
+                        }
+                        setSelectedFlatFile(null);
+                      }}
+                      className="min-h-[44px] px-3 rounded-xl bg-[#181825] border border-[#313244] flex items-center justify-center gap-2 text-xs font-semibold text-[#fab387] cursor-pointer"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>SRT</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* 4. Gestion */}
+              <div className="pt-2 border-t border-[#313244] flex items-center gap-2">
+                {(file.kind === 'audio' ||
+                  file.kind === 'text' ||
+                  file.kind === 'srt' ||
+                  (file.kind === 'image' && onRenameImage)) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedFlatFile(null);
+                      if (file.kind === 'audio') {
+                        onRenameAudio(file.projectName, file.idx);
+                      } else if (file.kind === 'text' || file.kind === 'srt') {
+                        onRenameText(file.projectName, file.idx);
+                      } else if (file.kind === 'image' && onRenameImage) {
+                        onRenameImage(file.projectName, file.idx);
+                      }
+                    }}
+                    className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#181825] border border-[#313244] hover:border-[#89b4fa]/50 flex items-center justify-center gap-2 text-xs font-semibold text-[#cdd6f4] cursor-pointer"
+                  >
+                    <Pencil className="w-3.5 h-3.5 text-[#89b4fa]" />
+                    <span>Renommer</span>
+                  </button>
+                )}
+
+                {(file.kind !== 'image' || onDeleteImage) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedFlatFile(null);
+                      if (file.kind === 'audio') {
+                        onDeleteAudio(file.projectName, file.idx);
+                      } else if (file.kind === 'text' || file.kind === 'srt') {
+                        onDeleteText(file.projectName, file.idx);
+                      } else if (file.kind === 'video') {
+                        onDeleteVideo(file.projectName, file.idx);
+                      } else if (file.kind === 'image' && onDeleteImage) {
+                        onDeleteImage(file.projectName, file.idx);
+                      }
+                    }}
+                    className="flex-1 min-h-[44px] px-3 rounded-xl bg-red-500/10 border border-red-500/30 hover:bg-red-500/20 flex items-center justify-center gap-2 text-xs font-semibold text-red-400 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Supprimer</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Aperçu complet Texte / SRT depuis la liste plate */}
+      {previewFlatText && (previewFlatText.kind === 'text' || previewFlatText.kind === 'srt') && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4"
+          onClick={() => setPreviewFlatText(null)}
+        >
+          <div
+            className="w-full max-w-lg max-h-[85vh] flex flex-col rounded-2xl bg-[#1e1e2e] border border-[#313244] p-5 gap-3 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-[#cdd6f4] truncate">
+                  {previewFlatText.name}
+                </h3>
+                <p className="text-[11px] text-[#a6adc8] truncate">{previewFlatText.pathLabel}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewFlatText(null)}
+                className="min-h-[36px] min-w-[36px] rounded-xl flex items-center justify-center text-[#a6adc8] hover:text-white hover:bg-[#313244] cursor-pointer shrink-0"
+                aria-label="Fermer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <pre className="flex-1 overflow-y-auto whitespace-pre-wrap break-words rounded-xl bg-[#181825] border border-[#313244] p-3.5 text-xs text-[#cdd6f4] font-sans leading-relaxed">
+              {previewFlatText.item.content}
+            </pre>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const content = previewFlatText.item.content;
+                  setPreviewFlatText(null);
+                  onUseScriptInStudio(content);
+                }}
+                className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#89b4fa] text-[#11111b] font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Mic className="w-4 h-4" />
+                <span>Studio Vocal</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void onCopyScript(previewFlatText.item.content, previewFlatText.item.id);
+                }}
+                className="min-h-[44px] px-3.5 rounded-xl bg-[#313244] hover:bg-[#45475a] text-[#cdd6f4] font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Copy className="w-4 h-4" />
+                <span>Copier</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void onShareText(previewFlatText.item.content, previewFlatText.name);
+                }}
+                className="min-h-[44px] px-3.5 rounded-xl bg-[#313244] hover:bg-[#45475a] text-[#f9e2af] font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Share2 className="w-4 h-4" />
+                <span>Partager</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Aperçu Photo Plein Écran depuis la liste plate */}
+      {previewFlatImage && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-md p-4"
+          onClick={() => setPreviewFlatImage(null)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl bg-[#1e1e2e] border border-[#313244] p-4 space-y-3 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-[#cdd6f4] truncate">
+                {previewFlatImage.item.name}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPreviewFlatImage(null)}
+                className="min-h-[36px] min-w-[36px] rounded-xl flex items-center justify-center text-[#a6adc8] hover:text-white hover:bg-[#313244] cursor-pointer"
+                aria-label="Fermer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="w-full max-h-[65vh] rounded-xl overflow-hidden bg-black flex items-center justify-center">
+              <ResolvedImage
+                src={previewFlatImage.item.data}
+                alt={previewFlatImage.item.name}
+                className="max-h-[65vh] w-auto object-contain"
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  if (onSaveImageToGallery) {
+                    void onSaveImageToGallery(
+                      previewFlatImage.item.data,
+                      previewFlatImage.item.name,
+                      previewFlatImage.projectName
+                    );
+                  } else {
+                    void saveImageToPhoneGallery(
+                      previewFlatImage.item.data,
+                      previewFlatImage.item.name,
+                      previewFlatImage.projectName
+                    );
+                  }
+                }}
+                className="flex-1 min-h-[44px] px-4 rounded-xl bg-[#a6e3a1] text-[#11111b] font-bold text-xs flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                <span>Enregistrer dans la Galerie</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewFlatImage(null)}
+                className="min-h-[44px] px-4 rounded-xl bg-[#313244] text-[#cdd6f4] font-semibold text-xs cursor-pointer"
+              >
+                Fermer
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <LibraryExportModal
+        target={exportDialogTarget}
+        onClose={() => setExportDialogTarget(null)}
+        onExportSingleAudio={handleExportSingleAudioFromDialog}
+      />
     </div>
   );
 };
