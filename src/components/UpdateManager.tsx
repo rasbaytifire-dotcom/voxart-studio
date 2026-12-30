@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { RefreshCw, CheckCircle2, ArrowDownCircle, Sparkles, Smartphone, RotateCcw } from 'lucide-react';
 import { safeJsonResponse } from '../services/apiAuth';
 
-export const APP_VERSION = "3.0.0";
+export const APP_VERSION = "3.1.0";
 
 const VERSION_STORAGE_KEY = 'voxart_client_version';
 const BUILD_ID_STORAGE_KEY = 'voxart_client_build_id';
@@ -228,11 +228,25 @@ export const UpdateSettingsSection: React.FC<{
   hasUpdate: boolean;
   lastChecked: Date | null;
   serverVersion: string | null;
+  serverBuildId?: string | null;
   message: string | null;
   onCheck: () => void;
   onApply: () => void;
-}> = ({ isChecking, hasUpdate, lastChecked, serverVersion, message, onCheck, onApply }) => {
+}> = ({ isChecking, hasUpdate, lastChecked, serverVersion, serverBuildId, message, onCheck, onApply }) => {
   const displayVersion = serverVersion || APP_VERSION;
+  const formattedBuildDate = (() => {
+    const ms = serverBuildId ? Number(serverBuildId) : NaN;
+    if (!Number.isFinite(ms) || ms <= 0) return null;
+    try {
+      return new Date(ms).toLocaleDateString('fr-FR', {
+        day: '2-digit',
+        month: '2-digit',
+        year: '2-digit',
+      });
+    } catch {
+      return null;
+    }
+  })();
 
   return (
     <div className="p-4 bg-[#1e1e2e] rounded-xl border border-[#313244] space-y-3">
@@ -248,7 +262,7 @@ export const UpdateSettingsSection: React.FC<{
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
           <span className="text-[10px] bg-[#313244] text-[#89b4fa] font-mono px-2 py-0.5 rounded-full border border-[#45475a]">
-            v{displayVersion}
+            v{displayVersion}{formattedBuildDate ? ` · ${formattedBuildDate}` : ''}
           </span>
           {hasUpdate && (
             <span className="text-[10px] bg-emerald-500/20 text-emerald-400 font-semibold px-2 py-0.5 rounded-full border border-emerald-500/40 animate-pulse">

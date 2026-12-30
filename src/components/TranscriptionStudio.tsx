@@ -87,6 +87,8 @@ import { InlineVisualStudioDrawer } from './InlineVisualStudioDrawer';
 import { SlideDurationEditorBar } from './SlideDurationEditorBar';
 import { VoiceoverWaveformTimeline } from './VoiceoverWaveformTimeline';
 import { AudioTransductionPanel } from './AudioTransductionPanel';
+import { AudioInputControl } from './AudioInputControl';
+import type { AudioAsset } from '../utils/audioInputHelpers';
 
 export interface ProjectStudioLaunchContext {
   projectName: string;
@@ -601,6 +603,8 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   const [customMusicName, setCustomMusicName] = useState<string | null>(null);
   const [musicDuration, setMusicDuration] = useState<number>(0);
   const [isAdaptingVoiceover, setIsAdaptingVoiceover] = useState<boolean>(false);
+  const [voInputAsset, setVoInputAsset] = useState<AudioAsset | null>(null);
+  const [bgMusicInputAsset, setBgMusicInputAsset] = useState<AudioAsset | null>(null);
 
   // Cover Visual / Artwork & Output Aspect Ratio State (for Audio + Voiceover + Image + Subtitles Video)
   const [coverImageUrl, setCoverImageUrl] = useState<string | null>(null);
@@ -3058,6 +3062,50 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
     addToast(`Piste de voix off "${uploaded.name}" chargée !`, 'success');
   };
 
+  const handleVoiceoverAssetChange = async (asset: AudioAsset | null) => {
+    setVoInputAsset(asset);
+    if (!asset) {
+      if (voiceoverAudioRef.current) voiceoverAudioRef.current.pause();
+      if (voiceoverAudioUrl) URL.revokeObjectURL(voiceoverAudioUrl);
+      setVoiceoverAudioBlob(null);
+      setVoiceoverAudioUrl(null);
+      setVoiceoverLabel('');
+      setVoiceoverDuration(0);
+      return;
+    }
+
+    const url = URL.createObjectURL(asset.blob);
+    if (voiceoverAudioUrl) URL.revokeObjectURL(voiceoverAudioUrl);
+    setVoiceoverAudioBlob(asset.blob);
+    setVoiceoverAudioUrl(url);
+    setVoiceoverLabel(asset.filename);
+
+    const speechProfile = await analyzeVoiceSpeechEnvelope(asset.blob);
+    if (speechProfile) setVoiceSpeechProfile(speechProfile);
+    const resolvedDur = speechProfile?.durationSec || asset.durationSec;
+    if (resolvedDur > 0) {
+      setVoiceoverDuration(resolvedDur);
+      if (autoSyncSrtWithVoice && rawText.trim() && !looksLikeSRT(rawText)) {
+        const { segments: synced, metrics } = buildVoiceSynchronizedSRT(
+          rawText,
+          resolvedDur,
+          voiceDelaySeconds + syncOffsetSec,
+          speechProfile
+        );
+        if (synced.length > 0) {
+          setSegments(synced);
+          setLastVoiceSyncMetrics(metrics);
+          addToast(
+            `Voix "${asset.filename}" (${resolvedDur.toFixed(1)}s) chargée et ${synced.length} sous-titres .SRT synchronisés !`,
+            'success'
+          );
+          return;
+        }
+      }
+    }
+    addToast(`Piste de voix off "${asset.filename}" chargée !`, 'success');
+  };
+
   const handleSaveVoiceoverToProject = async () => {
     if (!voiceoverAudioBlob || !onSaveAssetToProject) {
       addToast('Enregistrez, importez ou générez une voix off d’abord.', 'info');
@@ -3343,6 +3391,27 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
     setSelectedMusicId('__CUSTOM__');
     setCustomMusicName(musicF.name);
     addToast(`Musique "${musicF.name}" chargée !`, 'success');
+  };
+
+  const handleBgMusicAssetChange = (asset: AudioAsset | null) => {
+    setBgMusicInputAsset(asset);
+    if (!asset) {
+      if (musicAudioRef.current) musicAudioRef.current.pause();
+      if (musicAudioUrl && !activeBackingTrack?.url) {
+        URL.revokeObjectURL(musicAudioUrl);
+      }
+      setSelectedMusicId('__NONE__');
+      setMusicAudioBlob(null);
+      setMusicAudioUrl(null);
+      setCustomMusicName(null);
+      return;
+    }
+    const url = URL.createObjectURL(asset.blob);
+    setMusicAudioBlob(asset.blob);
+    setMusicAudioUrl(url);
+    setSelectedMusicId('__CUSTOM__');
+    setCustomMusicName(asset.filename);
+    addToast(`Musique "${asset.filename}" définie comme fond sonore !`, 'success');
   };
 
   const targetTrackDurationSec = duration > 1.5 ? duration : musicDuration;
@@ -5673,22 +5742,17 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
           </div>
         )}
 
-        {/* Source Tab 3 : Bibliothèque / Fichier audio local */}
+        {/* Source Tab 3 : Bibliothèque / Options audio */}
         {voiceoverSourceTab === 'library' && (
           <div className="bg-[#11111b] p-4 rounded-xl border border-[#313244] space-y-2.5">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-[#cdd6f4]">
-                Poser une piste audio existante en voix off
-              </span>
-              <button
-                type="button"
-                onClick={() => voiceoverFileInputRef.current?.click()}
-                className="min-h-[38px] px-3 py-1.5 rounded-lg bg-[#313244] hover:bg-[#45475a] text-[#89b4fa] font-semibold text-xs border border-[#89b4fa]/40 transition-all flex items-center gap-1.5 cursor-pointer"
-              >
-                <Upload className="w-3.5 h-3.5" />
-                <span>Importer un fichier (.mp3 / .wav)</span>
-              </button>
-            </div>
+            <span className="text-xs font-semibold text-[#cdd6f4] block">
+              Poser une piste audio existante en voix off
+            </span>
+            <AudioInputControl
+              value={voInputAsset}
+              onChange={(asset) => void handleVoiceoverAssetChange(asset)}
+              flowPromptSuggestion="Voix off narrative chaleureuse et claire, ou chœur doux pour doublage vidéo."
+            />
 
             {library && Object.keys(library).length > 0 && (
               <select
@@ -5985,6 +6049,12 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
                 </button>
               </div>
             )}
+
+            <AudioInputControl
+              value={bgMusicInputAsset}
+              onChange={handleBgMusicAssetChange}
+              flowPromptSuggestion="Ambiance musicale douce et cinématographique (instrumentale, sans paroles), tempo calme pour doublage et narration vidéo."
+            />
           </div>
         </div>
 

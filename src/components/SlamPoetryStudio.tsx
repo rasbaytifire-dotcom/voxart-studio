@@ -36,6 +36,8 @@ import {
   Copy,
 } from 'lucide-react';
 import { TextToneBadge } from './TextToneBadge';
+import { AudioInputControl } from './AudioInputControl';
+import type { AudioAsset } from '../utils/audioInputHelpers';
 import { detectTextToneRealTime } from '../utils/textToneDetector';
 import { CustomVoiceProfile } from '../types/voiceProfile';
 import { SoundscapeId } from '../types/rhythm';
@@ -582,6 +584,9 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     return null;
   });
 
+  const [slamVoiceInputAsset, setSlamVoiceInputAsset] = useState<AudioAsset | null>(null);
+  const [slamBgInputAsset, setSlamBgInputAsset] = useState<AudioAsset | null>(null);
+
   // Reusable Cross-Project Picker Modal State
   const [pickerConfig, setPickerConfig] = useState<{
     isOpen: boolean;
@@ -702,10 +707,8 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
   const voiceAudioRef = useRef<HTMLAudioElement | null>(null);
   const musicAudioRef = useRef<HTMLAudioElement | null>(null);
   const bgVideoRef = useRef<HTMLVideoElement | null>(null);
-  const bgFileInputRef = useRef<HTMLInputElement | null>(null);
   const imageFileInputRef = useRef<HTMLInputElement | null>(null);
   const textFileInputRef = useRef<HTMLInputElement | null>(null);
-  const voiceFileInputRef = useRef<HTMLInputElement | null>(null);
   const bgVideoFileInputRef = useRef<HTMLInputElement | null>(null);
   const multiMediaFileInputRef = useRef<HTMLInputElement | null>(null);
   const animFrameRef = useRef<number | null>(null);
@@ -1414,18 +1417,22 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     }
   };
 
-  const handleUploadVoiceFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const rawFile = e.target.files?.[0];
-    e.target.value = '';
-    if (!rawFile) return;
-    if (!rawFile.type.startsWith('audio/') && !/\.(mp3|wav|m4a|ogg|aac|webm)$/i.test(rawFile.name)) {
-      addToast('Veuillez sélectionner un fichier audio valide (.mp3, .wav, .m4a, .ogg).', 'error');
+  const handleSlamVoiceAssetChange = async (asset: AudioAsset | null) => {
+    setSlamVoiceInputAsset(asset);
+    if (!asset) {
+      if (voiceAudioRef.current) voiceAudioRef.current.pause();
+      if (voiceAudioUrl?.startsWith('blob:')) URL.revokeObjectURL(voiceAudioUrl);
+      setVoiceAudioUrl(null);
+      setVoiceBlob(null);
+      setVoiceSourceLabel('');
+      setVoiceSpeechProfile(null);
+      setMeasuredVoiceDuration(0);
+      clearPreviousMix();
       return;
     }
-    const file = await materializeFileSafely(rawFile);
-    const cleanName = file.name.replace(/\.[^/.]+$/, '');
-    await applyVoiceBlob(file, `Import : ${cleanName}`);
-    addToast(`Voix off « ${cleanName} » importée et synchronisée !`, 'success');
+    const cleanName = asset.filename.replace(/\.[^/.]+$/, '');
+    await applyVoiceBlob(asset.blob, `Import : ${cleanName}`);
+    addToast(`Voix off « ${cleanName} » prête et synchronisée !`, 'success');
   };
 
   // Parse .txt / .srt / .md file imported from phone
@@ -1614,24 +1621,21 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
     }
   };
 
-  // Import local background music file (MP3, WAV, M4A, OGG...)
-  const handleUploadBgMusicFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const rawFile = e.target.files?.[0];
-    e.target.value = '';
-    if (!rawFile) return;
-    if (!rawFile.type.startsWith('audio/') && !/\.(mp3|wav|m4a|ogg|aac|webm)$/i.test(rawFile.name)) {
-      addToast('Veuillez sélectionner un fichier audio valide (.mp3, .wav, .m4a, .ogg).', 'error');
+  // Apply audio selected via Options audio as background music
+  const handleSlamBgAssetChange = (asset: AudioAsset | null) => {
+    setSlamBgInputAsset(asset);
+    if (!asset) {
+      handleRemoveBgMusic();
       return;
     }
-    const file = await materializeFileSafely(rawFile);
-    const nextUrl = URL.createObjectURL(file);
-    const cleanName = file.name.replace(/\.[^/.]+$/, '');
+    const nextUrl = URL.createObjectURL(asset.blob);
+    const cleanName = asset.filename.replace(/\.[^/.]+$/, '');
     if (bgMusicUrl?.startsWith('blob:')) URL.revokeObjectURL(bgMusicUrl);
     setBgMusicUrl(nextUrl);
     setBgMusicTitle(`🎵 ${cleanName}`);
     setIsPreviewingBgOnly(false);
     clearPreviousMix();
-    addToast(`Musique "${cleanName}" importée comme fond !`, 'success');
+    addToast(`Musique "${cleanName}" définie comme fond sonore !`, 'success');
   };
 
   // Load backing music from Library
@@ -3233,21 +3237,11 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
 
               {voiceSourceTab === 'upload' && (
                 <div>
-                  <input
-                    ref={voiceFileInputRef}
-                    type="file"
-                    accept="audio/*"
-                    className="hidden"
-                    onChange={handleUploadVoiceFile}
+                  <AudioInputControl
+                    value={slamVoiceInputAsset}
+                    onChange={(asset) => void handleSlamVoiceAssetChange(asset)}
+                    flowPromptSuggestion="Voix parlée expressive ou chœur acoustique doux pour accompagner une lecture poétique / slam."
                   />
-                  <button
-                    type="button"
-                    onClick={() => voiceFileInputRef.current?.click()}
-                    className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#11111b] hover:bg-[#313244] border border-dashed border-[#f59e0b]/60 text-[#fbbf24] text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
-                  >
-                    <Upload className="w-4 h-4" />
-                    <span>Importer une Voix Off depuis le téléphone (.mp3, .wav, .m4a...)</span>
-                  </button>
                 </div>
               )}
 
@@ -3492,21 +3486,11 @@ export const SlamPoetryStudio: React.FC<SlamPoetryStudioProps> = ({
 
             {bgMusicSourceTab === 'upload' && (
               <div className="space-y-2">
-                <input
-                  ref={bgFileInputRef}
-                  type="file"
-                  accept="audio/*"
-                  className="hidden"
-                  onChange={handleUploadBgMusicFile}
+                <AudioInputControl
+                  value={slamBgInputAsset}
+                  onChange={handleSlamBgAssetChange}
+                  flowPromptSuggestion={`Ambiance musicale douce et cinématographique (instrumentale, sans paroles), kora acoustique chaleureuse, tempo calme pour « ${poemTitle || 'Slam & Poésie'} ».`}
                 />
-                <button
-                  type="button"
-                  onClick={() => bgFileInputRef.current?.click()}
-                  className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#11111b] hover:bg-[#313244] border border-dashed border-[#89b4fa]/60 text-[#89b4fa] text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  <Upload className="w-4 h-4" />
-                  <span>Importer une musique depuis votre appareil (.mp3, .wav, .m4a...)</span>
-                </button>
               </div>
             )}
 

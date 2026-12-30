@@ -7,11 +7,20 @@ import { TRADITIONAL_RHYTHM_PRESETS, renderCompositionToWav } from './africanAud
 import { audioBufferToWavBlob } from './audioExport';
 
 export type SongStylePresetId =
+  | 'conte_intime'
   | 'griotique'
   | 'berceuse'
   | 'choeur'
   | 'ballade_kora'
   | 'naturel';
+
+export interface DuckingConfig {
+  enabled: boolean;
+  depth: number; // 0..0.92 (e.g. 0.74 => -11.7 dB under voice)
+  thresholdDb?: number; // default -34 dB
+  attackMs?: number; // default 120 ms
+  releaseMs?: number; // default 520 ms
+}
 
 export interface SongVocalEffects {
   reverb: number; // 0..1
@@ -21,7 +30,12 @@ export interface SongVocalEffects {
   voiceVolume: number; // 0.3..1.6
   musicVolume: number; // 0..1.2
   harmonyShift: boolean; // subtle upper-fifth/octave choir whisper
-  introOutroPad: boolean; // gentle 1.8s music intro + 2.2s outro around vocal
+  introOutroPad: boolean; // gentle music intro + outro around vocal
+  storytellingMode?: boolean; // intimate front-and-center voiceover chain
+  ducking?: DuckingConfig;
+  introSec?: number;
+  outroSec?: number;
+  bedLowpassHz?: number;
 }
 
 export interface SongStylePreset {
@@ -33,6 +47,20 @@ export interface SongStylePreset {
 }
 
 export const SONG_STYLE_PRESETS: SongStylePreset[] = [
+  {
+    id: 'conte_intime',
+    label: 'Conte & Narration Posée',
+    description: 'Voix off intime et très présente au premier plan, sans chœur ni écho, fond feutré.',
+    defaultRhythmId: 'mystique_flute_peulh',
+    effects: {
+      reverb: 0.14,
+      choir: 0,
+      echo: 0,
+      warmth: 0.74,
+      harmonyShift: false,
+      storytellingMode: true,
+    },
+  },
   {
     id: 'griotique',
     label: 'Refrain Griotique',
@@ -186,41 +214,46 @@ function scheduleProcessedVocal(
   const dryBus = ctx.createGain();
   dryBus.gain.value = effects.voiceVolume;
 
-  // Warm vocal EQ chain
+  // Warm vocal EQ chain (close-mic narration clarity when storytellingMode is active)
+  const isStory = Boolean(effects.storytellingMode);
   const hp = ctx.createBiquadFilter();
   hp.type = 'highpass';
-  hp.frequency.value = 85;
+  hp.frequency.value = isStory ? 75 : 85;
   hp.Q.value = 0.7;
 
   const body = ctx.createBiquadFilter();
   body.type = 'peaking';
-  body.frequency.value = 260;
-  body.gain.value = 0.5 + effects.warmth * 2.5;
-  body.Q.value = 1.1;
+  body.frequency.value = isStory ? 210 : 260;
+  body.gain.value = (isStory ? 1.2 : 0.5) + effects.warmth * (isStory ? 2.1 : 2.5);
+  body.Q.value = isStory ? 0.95 : 1.1;
 
   const presence = ctx.createBiquadFilter();
   presence.type = 'peaking';
-  presence.frequency.value = 2800;
-  presence.gain.value = 1.0 + effects.warmth * 1.8;
-  presence.Q.value = 1.0;
+  presence.frequency.value = isStory ? 2950 : 2800;
+  presence.gain.value = (isStory ? 1.8 : 1.0) + effects.warmth * (isStory ? 2.0 : 1.8);
+  presence.Q.value = isStory ? 0.9 : 1.0;
 
   const air = ctx.createBiquadFilter();
   air.type = 'highshelf';
-  air.frequency.value = 7200;
-  air.gain.value = 0.8 + effects.warmth * 1.5;
+  air.frequency.value = isStory ? 7600 : 7200;
+  air.gain.value = (isStory ? 1.1 : 0.8) + effects.warmth * 1.4;
 
   const comp = ctx.createDynamicsCompressor();
-  comp.threshold.value = -20;
-  comp.knee.value = 18;
-  comp.ratio.value = 3.2;
-  comp.attack.value = 0.015;
-  comp.release.value = 0.22;
+  comp.threshold.value = isStory ? -23 : -20;
+  comp.knee.value = isStory ? 14 : 18;
+  comp.ratio.value = isStory ? 3.8 : 3.2;
+  comp.attack.value = isStory ? 0.01 : 0.015;
+  comp.release.value = isStory ? 0.18 : 0.22;
+
+  const postPresenceGain = ctx.createGain();
+  postPresenceGain.gain.value = isStory ? 1.15 : 1.0;
 
   hp.connect(body);
   body.connect(presence);
   presence.connect(air);
   air.connect(comp);
-  comp.connect(dryBus);
+  comp.connect(postPresenceGain);
+  postPresenceGain.connect(dryBus);
   dryBus.connect(destination);
 
   // Main vocal lead
@@ -321,31 +354,96 @@ function scheduleProcessedVocal(
 export interface RenderSongOptions {
   vocalBlob: Blob;
   rhythmPresetId: string | 'none';
+  customMusicBlob?: Blob | null;
   effects: SongVocalEffects;
 }
 
 export interface RenderSongResult {
   blob: Blob;
   durationSec: number;
+  appliedDuckingDb: number;
+  introSec: number;
+  outroSec: number;
 }
 
 /**
- * Renders a complete local sung sequence / song (processed vocal + optional traditional African accompaniment).
+ * Computes a smooth per-frame music gain envelope (0.08..1.0) driven by the RMS energy of the vocal track,
+ * so backing music gently ducks during speech and blooms back during storytelling pauses/breaths.
+ */
+function computeDynamicDuckingPoints(
+  vocalBuffer: AudioBuffer,
+  ducking: DuckingConfig
+): Array<{ timeOffsetSec: number; multiplier: number }> {
+  const stepSec = 0.03; // 30ms envelope resolution
+  const sr = vocalBuffer.sampleRate;
+  const totalFrames = vocalBuffer.length;
+  const ch0 = vocalBuffer.getChannelData(0);
+  const ch1 = vocalBuffer.numberOfChannels > 1 ? vocalBuffer.getChannelData(1) : null;
+
+  const thresholdDb = ducking.thresholdDb ?? -34;
+  const thresholdLin = Math.pow(10, thresholdDb / 20);
+  const depth = Math.max(0, Math.min(0.92, ducking.depth));
+  const minMultiplier = 1 - depth;
+
+  const attackSec = Math.max(0.03, (ducking.attackMs ?? 120) / 1000);
+  const releaseSec = Math.max(0.12, (ducking.releaseMs ?? 520) / 1000);
+  const attackCoeff = 1 - Math.exp(-stepSec / attackSec);
+  const releaseCoeff = 1 - Math.exp(-stepSec / releaseSec);
+
+  // Lookahead (~90ms) so the bed subtly yields just before a word begins
+  const lookaheadFrames = Math.floor(0.09 * sr);
+  const windowFrames = Math.max(1, Math.floor(stepSec * sr));
+
+  const points: Array<{ timeOffsetSec: number; multiplier: number }> = [];
+  let env = 1.0;
+
+  for (let frame = 0; frame < totalFrames; frame += windowFrames) {
+    const start = Math.min(totalFrames - 1, frame + lookaheadFrames);
+    const end = Math.min(totalFrames, start + windowFrames);
+    let sumSq = 0;
+    const count = Math.max(1, end - start);
+    for (let i = start; i < end; i++) {
+      const s = ch1 ? (ch0[i] + ch1[i]) * 0.5 : ch0[i];
+      sumSq += s * s;
+    }
+    const rms = Math.sqrt(sumSq / count);
+    // Smooth speech activity ramp above threshold
+    const over = Math.max(0, Math.min(1, (rms - thresholdLin) / (thresholdLin * 1.8)));
+    const targetMult = 1 - over * (1 - minMultiplier);
+
+    const coeff = targetMult < env ? attackCoeff : releaseCoeff;
+    env = env + (targetMult - env) * coeff;
+
+    points.push({
+      timeOffsetSec: frame / sr,
+      multiplier: Number(Math.max(minMultiplier, Math.min(1, env)).toFixed(4)),
+    });
+  }
+
+  return points;
+}
+
+/**
+ * Renders a complete local sung sequence / storytelling song (processed vocal + optional traditional accompaniment or Flow Music track).
  * 100% client-side, 100% free, zero paid API keys.
  */
 export async function renderSongSequence(options: RenderSongOptions): Promise<RenderSongResult> {
-  const { vocalBlob, rhythmPresetId, effects } = options;
+  const { vocalBlob, rhythmPresetId, customMusicBlob, effects } = options;
   const sampleRate = 44100;
   const vocalBuffer = await decodeBlobToAudioBuffer(vocalBlob);
 
-  const hasMusic = rhythmPresetId !== 'none';
-  const introSec = hasMusic && effects.introOutroPad ? 1.8 : 0.15;
-  const outroSec = hasMusic && effects.introOutroPad ? 2.4 : Math.max(0.8, effects.reverb * 1.8);
+  const hasMusic = Boolean(customMusicBlob) || rhythmPresetId !== 'none';
+  const defaultIntro = hasMusic && effects.introOutroPad ? (effects.storytellingMode ? 3.0 : 1.8) : 0.15;
+  const defaultOutro = hasMusic && effects.introOutroPad ? (effects.storytellingMode ? 3.4 : 2.4) : Math.max(0.8, effects.reverb * 1.8);
+  const introSec = hasMusic && typeof effects.introSec === 'number' ? Math.max(0, effects.introSec) : defaultIntro;
+  const outroSec = hasMusic && typeof effects.outroSec === 'number' ? Math.max(0.3, effects.outroSec) : defaultOutro;
   const totalDurationSec = Math.max(1.5, introSec + vocalBuffer.duration + outroSec);
   const totalFrames = Math.ceil(totalDurationSec * sampleRate);
 
   let musicBuffer: AudioBuffer | null = null;
-  if (hasMusic) {
+  if (customMusicBlob) {
+    musicBuffer = await decodeBlobToAudioBuffer(customMusicBlob);
+  } else if (rhythmPresetId !== 'none') {
     const preset = TRADITIONAL_RHYTHM_PRESETS.find((p) => p.id === rhythmPresetId);
     if (preset) {
       // Render enough loops to comfortably cover the full song length
@@ -363,30 +461,48 @@ export async function renderSongSequence(options: RenderSongOptions): Promise<Re
   masterGain.gain.value = 1.0;
   masterGain.connect(offlineCtx.destination);
 
-  // Schedule accompaniment bed (looped smoothly with fade-in & fade-out)
+  let appliedDuckingDb = 0;
+
+  // Schedule accompaniment bed (looped smoothly with fade-in, dynamic voice-triggered ducking, & fade-out)
   if (musicBuffer && effects.musicVolume > 0.01) {
     const musicGain = offlineCtx.createGain();
-    const targetMusicVol = Math.max(0, Math.min(1.2, effects.musicVolume * 0.65));
-    const fadeInEnd = Math.min(1.2, totalDurationSec * 0.15);
-    const fadeOutStart = Math.max(fadeInEnd + 0.2, totalDurationSec - 2.0);
+    const targetMusicVol = Math.max(
+      0,
+      Math.min(1.2, effects.musicVolume * (effects.storytellingMode ? 0.54 : 0.65))
+    );
+    const fadeInEnd = Math.min(effects.storytellingMode ? 1.8 : 1.2, Math.max(0.25, introSec * 0.65));
+    const fadeOutStart = Math.max(fadeInEnd + 0.25, totalDurationSec - Math.min(2.6, outroSec * 0.85));
 
     musicGain.gain.setValueAtTime(0.001, 0);
     musicGain.gain.linearRampToValueAtTime(targetMusicVol, fadeInEnd);
-    musicGain.gain.setValueAtTime(targetMusicVol, fadeOutStart);
-    musicGain.gain.linearRampToValueAtTime(0.001, totalDurationSec);
 
-    // Subtle vocal-pocket attenuation so Wolof lyrics stay crystal clear
-    const pocket = offlineCtx.createBiquadFilter();
-    pocket.type = 'peaking';
-    pocket.frequency.value = 2200;
-    pocket.gain.value = -2.8;
-    pocket.Q.value = 0.9;
+    const duckCfg: DuckingConfig = effects.ducking ?? {
+      enabled: true,
+      depth: effects.storytellingMode ? 0.72 : 0.35,
+      thresholdDb: -34,
+      attackMs: 120,
+      releaseMs: 500,
+    };
 
-    musicGain.connect(pocket);
-    pocket.connect(masterGain);
-
-    // Slight ducking while singing if music is present
-    if (introSec > 0.4) {
+    if (duckCfg.enabled && duckCfg.depth > 0.02) {
+      appliedDuckingDb = Math.round(20 * Math.log10(Math.max(0.08, 1 - duckCfg.depth)) * 10) / 10;
+      const curve = computeDynamicDuckingPoints(vocalBuffer, duckCfg);
+      musicGain.gain.setValueAtTime(targetMusicVol, Math.max(fadeInEnd, introSec - 0.12));
+      for (const pt of curve) {
+        const t = introSec + pt.timeOffsetSec;
+        if (t > fadeInEnd && t < fadeOutStart) {
+          musicGain.gain.linearRampToValueAtTime(
+            Math.max(0.005, targetMusicVol * pt.multiplier),
+            t
+          );
+        }
+      }
+      // Smooth bloom into outro once narration ends
+      const outroBloomTime = Math.min(fadeOutStart - 0.05, introSec + vocalBuffer.duration + 0.75);
+      if (outroBloomTime > introSec + vocalBuffer.duration) {
+        musicGain.gain.linearRampToValueAtTime(targetMusicVol * 0.92, outroBloomTime);
+      }
+    } else if (introSec > 0.4) {
       const sungLevel = targetMusicVol * 0.78;
       musicGain.gain.setValueAtTime(targetMusicVol, Math.max(0, introSec - 0.15));
       musicGain.gain.linearRampToValueAtTime(sungLevel, introSec + 0.25);
@@ -397,6 +513,25 @@ export async function renderSongSequence(options: RenderSongOptions): Promise<Re
       );
     }
 
+    musicGain.gain.setValueAtTime(targetMusicVol * 0.92, fadeOutStart);
+    musicGain.gain.linearRampToValueAtTime(0.001, totalDurationSec);
+
+    // Warm backing-bed shaping: gentle high-shelf/lowpass softening + deep vocal midrange pocket
+    const bedLp = offlineCtx.createBiquadFilter();
+    bedLp.type = 'lowpass';
+    bedLp.frequency.value = effects.bedLowpassHz ?? (effects.storytellingMode ? 4200 : 12000);
+    bedLp.Q.value = 0.6;
+
+    const pocket = offlineCtx.createBiquadFilter();
+    pocket.type = 'peaking';
+    pocket.frequency.value = effects.storytellingMode ? 2100 : 2200;
+    pocket.gain.value = effects.storytellingMode ? -4.5 : -2.8;
+    pocket.Q.value = 0.85;
+
+    musicGain.connect(bedLp);
+    bedLp.connect(pocket);
+    pocket.connect(masterGain);
+
     const src = offlineCtx.createBufferSource();
     src.buffer = musicBuffer;
     src.loop = true;
@@ -405,13 +540,19 @@ export async function renderSongSequence(options: RenderSongOptions): Promise<Re
     src.stop(totalDurationSec);
   }
 
-  // Schedule processed vocal / singing sequence
+  // Schedule processed vocal / storytelling narration sequence
   scheduleProcessedVocal(offlineCtx, vocalBuffer, introSec, effects, masterGain);
 
   const rendered = await offlineCtx.startRendering();
   normalizeBufferInPlace(rendered, 0.92);
   const blob = audioBufferToWavBlob(rendered);
-  return { blob, durationSec: rendered.duration };
+  return {
+    blob,
+    durationSec: rendered.duration,
+    appliedDuckingDb,
+    introSec,
+    outroSec,
+  };
 }
 
 /**

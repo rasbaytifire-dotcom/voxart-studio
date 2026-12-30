@@ -225,3 +225,105 @@ export function resolveVoicePayloadForTTS(
     style: defaultStyle,
   };
 }
+
+export interface FlowVoiceSignatureResult {
+  label: string;
+  isCustom: boolean;
+  signatureEn: string;
+}
+
+const TIMBRE_TAG_TO_EN: Record<string, string> = {
+  'Grave & Boisé': 'deep woody baritone warmth',
+  Chaleureux: 'warm inviting chest resonance',
+  'Posé & Serein': 'calm serene unhurried composure',
+  'Oralité Griot': 'authentic West African griot storytelling phrasing',
+  'Voix Off Cinéma': 'intimate close-mic cinema narrator presence',
+  Dynamique: 'expressive lively articulation',
+  Feutré: 'soft velvety hushed timbre',
+  Cristallin: 'clear articulate diction',
+  Narratif: 'measured narrative phrasing',
+  Intime: 'close bedside fireside intimacy',
+};
+
+const PACE_TO_EN: Record<VoicePace, string> = {
+  lent: 'unhurried contemplative pace (~105 WPM) with 1.5s breathing pauses',
+  pose: 'calm solemn griot storytelling pace (~112 WPM) with clear breathing pauses',
+  naturel: 'natural balanced conversational storytelling pace (~120 WPM)',
+  dynamique: 'engaged expressive narrative pace (~130 WPM)',
+  rapide: 'brisk rhythmic spoken cadence (~140 WPM)',
+};
+
+export function buildFlowVoiceSignature(
+  selectedVoiceName: string,
+  customVoices: CustomVoiceProfile[],
+  language = 'Français',
+  extraSignatureNote = ''
+): FlowVoiceSignatureResult {
+  const cleanNote = extraSignatureNote.trim();
+  const baseVoiceFallback = BASE_GEMINI_VOICES.find((b) => b.id === selectedVoiceName);
+
+  if (isCustomVoiceId(selectedVoiceName)) {
+    const profileId = extractCustomVoiceId(selectedVoiceName);
+    const profile = customVoices.find((v) => v.id === profileId);
+    if (profile) {
+      const baseMeta = BASE_GEMINI_VOICES.find((b) => b.id === profile.baseVoiceName);
+      const isFemale =
+        /femme|fém|female/i.test(profile.genderLabel || '') || baseMeta?.gender === 'Femme';
+      const genderEn = isFemale
+        ? 'warm expressive West African female storyteller voice'
+        : 'deep warm West African male griot narrator voice';
+
+      const pitchDesc =
+        profile.pitch <= 0.93
+          ? 'low grounded baritone register'
+          : profile.pitch >= 1.08
+          ? 'bright lifted clear register'
+          : 'rich natural midrange register';
+
+      const mappedTags = profile.timbreTags
+        .map((t) => TIMBRE_TAG_TO_EN[t] || t)
+        .filter(Boolean)
+        .join(', ');
+
+      const paceDesc = PACE_TO_EN[profile.pace] || PACE_TO_EN.pose;
+      const customStylePart = profile.customPromptStyle.trim()
+        ? `Delivery note: ${profile.customPromptStyle.trim()}`
+        : '';
+
+      const parts = [
+        `${genderEn} (${pitchDesc})`,
+        mappedTags || 'warm woody timbre, close dry studio mic presence',
+        paceDesc,
+        `Spoken clearly in ${language} with natural Senegalese Wolof/French diction`,
+        customStylePart,
+        cleanNote,
+      ].filter(Boolean);
+
+      return {
+        label: `${profile.name} (${profile.baseVoiceName})`,
+        isCustom: true,
+        signatureEn: parts.join(' · '),
+      };
+    }
+  }
+
+  const resolvedBase = baseVoiceFallback || BASE_GEMINI_VOICES[0];
+  const baseGenderEn =
+    resolvedBase.gender === 'Femme'
+      ? 'warm articulate West African female storyteller voice'
+      : 'deep grounded West African male griot narrator voice';
+
+  const parts = [
+    `${baseGenderEn} (inspired by ${resolvedBase.label}: ${resolvedBase.summary})`,
+    'close dry fireside studio mic presence, calm measured storytelling cadence (~112 WPM) with breathing pauses',
+    `Spoken clearly in ${language} with natural Senegalese French/Wolof diction`,
+    cleanNote,
+  ].filter(Boolean);
+
+  return {
+    label: resolvedBase.label,
+    isCustom: false,
+    signatureEn: parts.join(' · '),
+  };
+}
+

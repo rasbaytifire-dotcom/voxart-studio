@@ -38,7 +38,9 @@ import {
   toCustomVoiceOptionId,
 } from '../utils/customVoiceStorage';
 import { CustomVoiceProfile } from '../types/voiceProfile';
-import { materializeFileSafely, triggerSafeDownload } from '../utils/audioExport';
+import { triggerSafeDownload } from '../utils/audioExport';
+import { AudioInputControl } from './AudioInputControl';
+import type { AudioAsset } from '../utils/audioInputHelpers';
 
 interface SongSequenceStudioPanelProps {
   apiKey: string;
@@ -84,6 +86,7 @@ export const SongSequenceStudioPanel: React.FC<SongSequenceStudioPanelProps> = (
   const [rawVocalBlob, setRawVocalBlob] = useState<Blob | null>(null);
   const [rawVocalLabel, setRawVocalLabel] = useState<string>('');
   const [rawVocalUrl, setRawVocalUrl] = useState<string | null>(null);
+  const [importedAudioAsset, setImportedAudioAsset] = useState<AudioAsset | null>(null);
 
   // Microphone recording state
   const [isRecording, setIsRecording] = useState(false);
@@ -116,8 +119,6 @@ export const SongSequenceStudioPanel: React.FC<SongSequenceStudioPanelProps> = (
   const [renderedDuration, setRenderedDuration] = useState<number>(0);
   const [isPlayingRendered, setIsPlayingRendered] = useState(false);
   const renderedAudioRef = useRef<HTMLAudioElement | null>(null);
-
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const rawVocalUrlRef = useRef<string | null>(null);
   const renderedUrlRef = useRef<string | null>(null);
@@ -282,20 +283,6 @@ export const SongSequenceStudioPanel: React.FC<SongSequenceStudioPanelProps> = (
     }
   };
 
-  // Import existing sung clip from device
-  const handleImportSungAudio = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const rawFile = e.target.files?.[0];
-    e.target.value = '';
-    if (!rawFile) return;
-    if (!rawFile.type.startsWith('audio/') && !/\.(mp3|wav|m4a|ogg|aac|webm)$/i.test(rawFile.name)) {
-      addToast('Veuillez sélectionner un fichier audio valide (.mp3, .wav, .m4a, .ogg).', 'error');
-      return;
-    }
-    const file = await materializeFileSafely(rawFile);
-    const cleanName = file.name.replace(/\.[^/.]+$/, '');
-    setNewRawVocal(file, `Import : ${cleanName}`);
-    addToast(`Séquence « ${cleanName} » importée !`, 'success');
-  };
 
   // Pull a quick excerpt from the current poem editor into the refrain box
   const handleCopyExcerptFromPoem = () => {
@@ -623,23 +610,24 @@ export const SongSequenceStudioPanel: React.FC<SongSequenceStudioPanelProps> = (
           {sourceMode === 'import' && (
             <div className="p-3 rounded-xl bg-[#11111b] border border-[#313244] space-y-2.5">
               <p className="text-[11px] text-[#a6adc8]">
-                Importez un extrait chanté (.mp3, .wav, .m4a, .ogg) depuis votre téléphone ou créé ailleurs gratuitement, pour lui ajouter un habillage africain et le fondre dans votre conte.
+                Importez un extrait chanté ou vidéo (.mp3, .wav, .m4a, .ogg, .mp4), utilisez le micro ou créez une piste via Flow Music pour lui ajouter un habillage africain.
               </p>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="audio/*,.mp3,.wav,.m4a,.ogg,.aac,.webm"
-                onChange={handleImportSungAudio}
-                className="hidden"
+              <AudioInputControl
+                value={importedAudioAsset}
+                onChange={(asset) => {
+                  setImportedAudioAsset(asset);
+                  if (!asset) {
+                    if (rawVocalUrl) URL.revokeObjectURL(rawVocalUrl);
+                    setRawVocalBlob(null);
+                    setRawVocalLabel('');
+                    setRawVocalUrl(null);
+                    return;
+                  }
+                  setNewRawVocal(asset.blob, asset.filename);
+                  addToast(`Audio « ${asset.filename} » chargé. Cliquez sur « Créer la chanson ».`, 'success');
+                }}
+                flowPromptSuggestion={`Chant ou mélodie vocale africaine chaleureuse en ${ttsLanguage || 'Wolof / Français'}, tempo calme, pour « ${projectTitle || 'Chanson VoxArt'} ».`}
               />
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="px-4 py-2 rounded-lg bg-[#313244] hover:bg-[#45475a] text-[#cdd6f4] text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-              >
-                <Upload className="w-3.5 h-3.5" />
-                <span>Choisir un fichier audio chanté</span>
-              </button>
             </div>
           )}
 

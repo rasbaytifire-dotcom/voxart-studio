@@ -35,6 +35,8 @@ import {
 } from '../utils/customVoiceStorage';
 import { StudioThemeMode } from './ThemeModeSelector';
 import { authFetch, safeJsonResponse } from '../services/apiAuth';
+import { AudioInputControl } from './AudioInputControl';
+import type { AudioAsset } from '../utils/audioInputHelpers';
 
 interface CustomVoiceStudioProps {
   customVoices: CustomVoiceProfile[];
@@ -92,6 +94,7 @@ export const CustomVoiceStudio: React.FC<CustomVoiceStudioProps> = ({
   const [sampleBlob, setSampleBlob] = useState<Blob | null>(null);
   const [sampleUrl, setSampleUrl] = useState<string | null>(null);
   const [sampleFilename, setSampleFilename] = useState<string>('');
+  const [sampleInputAsset, setSampleInputAsset] = useState<AudioAsset | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
   const [micError, setMicError] = useState<string | null>(null);
 
@@ -104,7 +107,6 @@ export const CustomVoiceStudio: React.FC<CustomVoiceStudioProps> = ({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<BlobPart[]>([]);
   const timerRef = useRef<number | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
@@ -221,17 +223,22 @@ export const CustomVoiceStudio: React.FC<CustomVoiceStudioProps> = ({
     }
   };
 
-  const handleImportSampleFile = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+  const handleSampleAssetChange = (asset: AudioAsset | null) => {
+    setSampleInputAsset(asset);
+    if (!asset) {
+      if (sampleUrl) URL.revokeObjectURL(sampleUrl);
+      setSampleBlob(null);
+      setSampleUrl(null);
+      setSampleFilename('');
+      return;
+    }
     if (sampleUrl) URL.revokeObjectURL(sampleUrl);
-    const url = URL.createObjectURL(file);
-    setSampleBlob(file);
+    const url = URL.createObjectURL(asset.blob);
+    setSampleBlob(asset.blob);
     setSampleUrl(url);
-    setSampleFilename(file.name);
+    setSampleFilename(asset.filename);
     setMicError(null);
-    showToast(`Audio "${file.name}" chargé. Cliquez sur Analyser ma voix.`, 'info');
+    showToast(`Audio "${asset.filename}" chargé. Cliquez sur Analyser ma voix.`, 'info');
   };
 
   const handleAnalyzeSample = async () => {
@@ -464,22 +471,13 @@ export const CustomVoiceStudio: React.FC<CustomVoiceStudioProps> = ({
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="min-h-[44px] px-4 rounded-xl bg-[#181825] hover:bg-[#313244] border border-[#313244] text-[#cdd6f4] text-xs font-semibold flex items-center gap-2 cursor-pointer transition-colors"
-          >
-            <Upload className="w-4 h-4 text-[#89b4fa]" />
-            <span>Importer un audio</span>
-          </button>
-
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="audio/*,.mp3,.wav,.m4a,.ogg,.webm"
-            className="hidden"
-            onChange={handleImportSampleFile}
-          />
+          <div className="min-w-[240px] flex-1">
+            <AudioInputControl
+              value={sampleInputAsset}
+              onChange={handleSampleAssetChange}
+              flowPromptSuggestion="Extrait vocal ou mélodie parlée claire, voix chaleureuse sans bruit de fond, pour calibrer un timbre personnalisé."
+            />
+          </div>
 
           {sampleBlob && (
             <button

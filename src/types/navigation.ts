@@ -18,12 +18,14 @@ export type AppRouteId =
   | 'about_vision'
   | 'about_artist'
   | 'about_gallery'
-  | 'about_writings';
+  | 'about_writings'
+  | 'writings_book';
 
 export type HubCategoryId =
   | 'vocal'
   | 'video'
   | 'slam_poetry'
+  | 'writings_book'
   | 'music'
   | 'ai'
   | 'library'
@@ -42,7 +44,7 @@ export interface HubCategoryItem {
   title: string;
   subtitle: string;
   accent: string;
-  iconName: 'mic' | 'film' | 'music' | 'bot' | 'folder' | 'settings' | 'info';
+  iconName: 'mic' | 'film' | 'music' | 'bot' | 'folder' | 'settings' | 'info' | 'book';
   directRoute?: AppRouteId;
   subcategories?: SubCategoryItem[];
 }
@@ -66,6 +68,7 @@ export const ROUTE_HASH_MAP: Record<AppRouteId, string> = {
   about_artist: '#/a-propos/artiste',
   about_gallery: '#/a-propos/galerie',
   about_writings: '#/a-propos/ecrits',
+  writings_book: '#/livre-ecrits',
 };
 
 export const ROUTE_TITLES: Record<AppRouteId, string> = {
@@ -87,6 +90,7 @@ export const ROUTE_TITLES: Record<AppRouteId, string> = {
   about_artist: 'The RidiaLArt',
   about_gallery: 'Galerie d’Œuvres',
   about_writings: 'Écrits & Chroniques',
+  writings_book: 'Livre des Écrits & Flow',
 };
 
 export const HUB_CATEGORIES: HubCategoryItem[] = [
@@ -145,6 +149,14 @@ export const HUB_CATEGORIES: HubCategoryItem[] = [
     accent: '#f59e0b',
     iconName: 'mic',
     directRoute: 'slam_poetry',
+  },
+  {
+    id: 'writings_book',
+    title: 'Livre des Écrits',
+    subtitle: 'Recueil · Flow Music · Morceau',
+    accent: '#a6e3a1',
+    iconName: 'book',
+    directRoute: 'writings_book',
   },
   {
     id: 'music',

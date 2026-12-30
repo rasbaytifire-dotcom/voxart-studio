@@ -17,6 +17,7 @@ import {
   ArrowRight,
   FileUp,
   Smartphone,
+  BookOpen,
 } from 'lucide-react';
 import studioLogo from '../assets/images/voxart_logo_1791875178885.jpg';
 import {
@@ -56,6 +57,8 @@ const CategoryIcon: React.FC<{ name: HubCategoryItem['iconName']; className?: st
       return <Bot className={className} />;
     case 'folder':
       return <Folder className={className} />;
+    case 'book':
+      return <BookOpen className={className} />;
     case 'settings':
       return <Settings className={className} />;
     case 'info':

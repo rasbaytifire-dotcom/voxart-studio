@@ -20,6 +20,8 @@ import { audioBufferToWavBlob } from '../utils/audioExport';
 import { FrequencySpectrumAnalyzer } from './FrequencySpectrumAnalyzer';
 import { SoundscapeId } from '../types/rhythm';
 import { formatMinutesSeconds } from '../utils/slamMetrics';
+import { AudioInputControl } from './AudioInputControl';
+import type { AudioAsset } from '../utils/audioInputHelpers';
 
 export interface BackingTrackInfo {
   url: string;
@@ -110,6 +112,7 @@ export const BackgroundMusicStudio: React.FC<BackgroundMusicStudioProps> = ({
   const [isBackingPlaying, setIsBackingPlaying] = useState<boolean>(false);
   const [backingCurrentTime, setBackingCurrentTime] = useState<number>(0);
   const [backingDuration, setBackingDuration] = useState<number>(0);
+  const [uploadedAudioAsset, setUploadedAudioAsset] = useState<AudioAsset | null>(null);
 
   // Infinite Loop & Crossfade state with local storage fallback
   const [internalLoopEnabled, setInternalLoopEnabled] = useState<boolean>(() => {
@@ -173,7 +176,6 @@ export const BackgroundMusicStudio: React.FC<BackgroundMusicStudioProps> = ({
   const activeAudioChannelRef = useRef<'primary' | 'secondary'>('primary');
   const isCrossfadingLoopRef = useRef<boolean>(false);
   const presetAudioRef = useRef<HTMLAudioElement | null>(null);
-  const fileUploadInputRef = useRef<HTMLInputElement | null>(null);
 
   // Sync playing status of backing audio with safe [0, 1] volume clamp
   useEffect(() => {
@@ -336,28 +338,27 @@ export const BackgroundMusicStudio: React.FC<BackgroundMusicStudioProps> = ({
     }
   };
 
-  // Handle local user upload (MP3/WAV)
-  const handleUploadFile = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    if (!file.type.startsWith('audio/')) {
-      showToast("Veuillez sélectionner un fichier audio valide (.mp3, .wav, .m4a).", "error");
+  // Handle Options audio selection / removal
+  const handleUploadedAudioAssetChange = (asset: AudioAsset | null) => {
+    setUploadedAudioAsset(asset);
+    if (!asset) {
+      if (activeBackingTrack?.category === 'Options audio') {
+        setActiveBackingTrack(null);
+        setIsBackingPlaying(false);
+      }
       return;
     }
 
-    const audioUrl = URL.createObjectURL(file);
-    const cleanName = file.name.replace(/\.[^/.]+$/, "");
-    
+    const cleanName = asset.filename.replace(/\.[^/.]+$/, '');
+    const trackUrl = URL.createObjectURL(asset.blob);
     setActiveBackingTrack({
-      url: audioUrl,
-      title: `📁 ${cleanName}`,
-      category: 'Fichier Personnel',
-      icon: '📁'
+      url: trackUrl,
+      title: `🎵 ${cleanName}`,
+      category: 'Options audio',
+      icon: '🎵',
     });
     setIsBackingPlaying(false);
-    showToast(`Piste audio "${cleanName}" définie comme musique de fond !`, "success");
-    e.target.value = '';
+    showToast(`Piste audio "${cleanName}" définie comme musique de fond !`, 'success');
   };
 
   // Select audio from user's Library
@@ -914,35 +915,22 @@ export const BackgroundMusicStudio: React.FC<BackgroundMusicStudioProps> = ({
           </div>
         )}
 
-        {/* TAB 4: DIRECT FILE UPLOAD */}
+        {/* TAB 4: OPTIONS AUDIO (LOCAL FILE, MP4 EXTRACT, MIC, SYNTH, FLOW MUSIC) */}
         {activeTab === 'upload' && (
-          <div className="p-4 rounded-xl bg-[#181825] border border-dashed border-[#45475a] text-center space-y-3">
-            <input
-              ref={fileUploadInputRef}
-              type="file"
-              accept="audio/*,.mp3,.wav,.ogg,.m4a"
-              onChange={handleUploadFile}
-              className="hidden"
-            />
-            <div className="w-10 h-10 rounded-full bg-[#cba6f7]/20 text-[#cba6f7] flex items-center justify-center mx-auto">
-              <Upload className="w-5 h-5" />
-            </div>
+          <div className="p-4 rounded-xl bg-[#11111b]/80 border border-[#313244] space-y-3">
             <div>
               <h4 className="text-xs font-bold text-[#cdd6f4]">
-                Importer un fichier audio personnel
+                Options audio pour la musique de fond
               </h4>
               <p className="text-[11px] text-[#a6adc8]">
-                Formats supportés : MP3, WAV, OGG, M4A
+                Importez un fichier audio ou vidéo (.mp3, .wav, .m4a, .ogg, .webm, .mp4), enregistrez au micro, générez un fond local ou créez avec Flow Music.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => fileUploadInputRef.current?.click()}
-              className="py-2 px-4 rounded-xl bg-[#cba6f7] hover:bg-[#f5c2e7] text-[#11111b] font-bold text-xs shadow-md transition-all inline-flex items-center gap-1.5"
-            >
-              <Upload className="w-3.5 h-3.5" />
-              <span>Parcourir mes fichiers...</span>
-            </button>
+            <AudioInputControl
+              value={uploadedAudioAsset}
+              onChange={handleUploadedAudioAssetChange}
+              flowPromptSuggestion="Musique instrumentale chaleureuse (kora, percussions douces, nappes acoustiques), sans paroles, tempo calme adapté à une narration."
+            />
           </div>
         )}
       </div>

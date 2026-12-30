@@ -124,6 +124,7 @@ import { BackgroundMusicStudio } from './components/BackgroundMusicStudio';
 import { TranscriptionStudio, ProjectStudioLaunchContext } from './components/TranscriptionStudio';
 import { SlamPoetryStudio } from './components/SlamPoetryStudio';
 import { SlamPoetryEditor } from './components/SlamPoetryEditor';
+import { WritingsBookFlowStudio } from './components/WritingsBookFlowStudio';
 import { LiteraryExpertAssistant } from './components/LiteraryExpertAssistant';
 import { TextToneBadge } from './components/TextToneBadge';
 import { 
@@ -415,7 +416,7 @@ export default function App() {
     setSoundNotificationTone(tone);
     void playTaskCompletedSound({ force: true, toneOverride: tone, skipDedupe: true });
   };
-  const [currentView, setCurrentViewState] = useState<'home' | 'rhythm_studio' | 'library' | 'knowledge_base' | 'settings' | 'about' | 'custom_voice' | 'slam_poetry'>('home');
+  const [currentView, setCurrentViewState] = useState<'home' | 'rhythm_studio' | 'library' | 'knowledge_base' | 'settings' | 'about' | 'custom_voice' | 'slam_poetry' | 'writings_book'>('home');
   const [aboutClassicRoute, setAboutClassicRoute] = useState<AboutSubRouteId>('about');
   const [studioComposition, setStudioComposition] = useState<RhythmComposition | undefined>(undefined);
   const [activeBackingTrack, setActiveBackingTrack] = useState<BackingTrackInfo | null>(null);
@@ -1423,10 +1424,12 @@ export default function App() {
   };
 
   const resolveRouteFromView = (
-    view: 'home' | 'rhythm_studio' | 'library' | 'knowledge_base' | 'settings' | 'about' | 'custom_voice',
+    view: 'home' | 'rhythm_studio' | 'library' | 'knowledge_base' | 'settings' | 'about' | 'custom_voice' | 'slam_poetry' | 'writings_book',
     mode: 'single' | 'batch' | 'workspace' | 'transcription' | 'video_dubbing'
   ): AppRouteId => {
     if (view === 'rhythm_studio') return 'music_rhythm';
+    if (view === 'slam_poetry') return 'slam_poetry';
+    if (view === 'writings_book') return 'writings_book';
     if (view === 'library') return 'library';
     if (view === 'knowledge_base') return 'ai_knowledge';
     if (view === 'settings') return 'settings';
@@ -1439,7 +1442,7 @@ export default function App() {
     return 'home';
   };
 
-  const setCurrentView = (view: 'home' | 'rhythm_studio' | 'library' | 'knowledge_base' | 'settings' | 'about' | 'custom_voice') => {
+  const setCurrentView = (view: 'home' | 'rhythm_studio' | 'library' | 'knowledge_base' | 'settings' | 'about' | 'custom_voice' | 'slam_poetry' | 'writings_book') => {
     setCurrentViewState(view);
     navigateHash(resolveRouteFromView(view, homeMode));
   };
@@ -1457,6 +1460,9 @@ export default function App() {
     switch (hashRoute) {
       case 'slam_poetry':
         setCurrentViewState('slam_poetry');
+        break;
+      case 'writings_book':
+        setCurrentViewState('writings_book');
         break;
       case 'music_rhythm':
         setCurrentViewState('rhythm_studio');
@@ -4437,6 +4443,8 @@ ${item.text}`;
               <option value="custom_voice">🎙️ Ma Voix Personnalisée ({customVoices.length})</option>
               <option value="video_dubbing">🎬 Doublage Vidéo (Voix Off & Fond Sonore)</option>
               <option value="rhythm_studio">🥁 Atelier Rythmes</option>
+              <option value="slam_poetry">🪶 Slam & Poésie</option>
+              <option value="writings_book">📖 Livre des Écrits & Flow</option>
               <option value="library">📚 Bibliothèque ({Object.keys(library).length})</option>
               <option value="knowledge_base">📖 Base de Connaissance (RAG)</option>
               <option value="about">ℹ️ À propos & Vision</option>
@@ -4506,6 +4514,8 @@ ${item.text}`;
             : 'max-w-5xl'
           : interfaceMode === 'hub' && hashRoute === 'home'
           ? 'max-w-4xl flex flex-col justify-center'
+          : currentView === 'writings_book' || (interfaceMode === 'hub' && hashRoute === 'writings_book')
+          ? 'max-w-5xl'
           : currentView === 'rhythm_studio' || (currentView === 'home' && (homeMode === 'video_dubbing' || homeMode === 'transcription'))
           ? 'max-w-4xl'
           : homeMode === 'batch' && currentView === 'home'
@@ -6460,6 +6470,46 @@ ${item.text}`;
               onBackToHome={() => navigateHash('home')}
               onGoBack={goBack}
               onOpenVoiceSettings={() => navigateHash('settings')}
+            />
+          </ErrorBoundary>
+        )}
+
+        {/* LIVRE DES ÉCRITS & STUDIO FLOW MUSIC VIEW */}
+        {(currentView === 'writings_book' || (interfaceMode === 'hub' && hashRoute === 'writings_book')) && (
+          <ErrorBoundary moduleName="Livre des Écrits & Flow" onResetToHome={() => navigateHash('home')} onEmergencyBackup={() => saveSessionRecoverySnapshot(recoveryStateRef.current, { syncIdb: true })}>
+            <WritingsBookFlowStudio
+              library={library}
+              currentDraftText={text}
+              selectedProject={selectedProject}
+              apiKey={apiKey}
+              defaultVoiceName={voiceName}
+              customVoices={customVoices}
+              defaultLanguage={language}
+              defaultModel={model as 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts'}
+              defaultGender={gender}
+              defaultStyle={style}
+              onSaveToLibrary={handleSaveAnyToLibrary}
+              onSendToVocalStudio={(passage) => {
+                setText(passage);
+                if (interfaceMode === 'hub') navigateHash('vocal_single');
+                else {
+                  setCurrentView('home');
+                  setHomeMode('single');
+                }
+                showToast('Texte transféré dans le Studio Vocal.', 'success');
+              }}
+              onSendToSlamStudio={(entryTitle, passage) => {
+                const targetProj =
+                  selectedProject && selectedProject !== '__NEW__'
+                    ? selectedProject
+                    : Object.keys(library)[0] || 'Slam_Poésie';
+                handleSaveAnyToLibrary(targetProj, 'texts', entryTitle, passage, 'script');
+                setText(passage);
+                if (interfaceMode === 'hub') navigateHash('slam_poetry');
+                else setCurrentView('slam_poetry');
+                showToast(`« ${entryTitle} » enregistré dans « ${targetProj} » et ouvert pour Slam & Poésie.`, 'success');
+              }}
+              addToast={showToast}
             />
           </ErrorBoundary>
         )}
@@ -8569,6 +8619,7 @@ ${item.text}`;
               hasUpdate={appUpdate.hasUpdate}
               lastChecked={appUpdate.lastChecked}
               serverVersion={appUpdate.serverVersion}
+              serverBuildId={appUpdate.serverBuildId}
               message={appUpdate.message}
               onCheck={() => appUpdate.checkForUpdate(true)}
               onApply={appUpdate.applyUpdate}

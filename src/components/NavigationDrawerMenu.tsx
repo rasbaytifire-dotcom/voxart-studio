@@ -100,6 +100,7 @@ export const NavigationDrawerMenu: React.FC<NavigationDrawerMenuProps> = ({
       title: 'Création',
       items: [
         { route: 'slam_poetry', label: 'Slam & Poésie', icon: Feather, accent: 'text-[#f59e0b]' },
+        { route: 'writings_book', label: 'Livre des Écrits', icon: BookOpen, accent: 'text-[#a6e3a1]' },
         { route: 'music_rhythm', label: 'Atelier Rythmes', icon: Drum, accent: 'text-[#f9e2af]' },
         { route: 'music_mixer', label: 'Fond Sonore & Mix', icon: Sliders, accent: 'text-[#94e2d5]' },
       ],

@@ -5,7 +5,6 @@
 
 import http from "http";
 import express from "express";
-import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, LiveServerMessage, Modality, Type } from "@google/genai";
 import { WebSocketServer, WebSocket } from "ws";
 import multer from "multer";
@@ -200,7 +199,7 @@ async function startServer() {
   });
 
   // App version and live update verification endpoint
-  const APP_VERSION = "3.0.0";
+  const APP_VERSION = "3.1.0";
   const APP_RELEASE_TIME = Date.now();
   let resolvedBuildId = String(APP_RELEASE_TIME);
   try {
@@ -1429,6 +1428,233 @@ ${currentText || "(Aucun texte dans l'éditeur pour l'instant)"}
       });
     }
   });
+
+  // Storyteller & Google Flow Studio Agent Endpoint (Gemini Interactions API + JSON schema)
+  app.post("/api/story-agent", async (req, res) => {
+    try {
+      const {
+        instruction,
+        currentTitle = "",
+        currentText = "",
+        language = "Français",
+        moodLabel = "Berceuse & Flûte Peulh",
+        voiceSignature = null,
+        history = [],
+      } = req.body || {};
+
+      const cleanInstruction = String(instruction || "").trim();
+      if (!cleanInstruction) {
+        return res.status(400).json({ error: "Une consigne ou idée de conte est requise." });
+      }
+
+      const effectiveKey = extractEffectiveApiKey(req);
+      if (!effectiveKey) {
+        return res.status(401).json({
+          error: "Clé API Gemini manquante. Veuillez configurer votre clé API dans les Paramètres ou Settings > Secrets.",
+          isKeyError: true,
+        });
+      }
+
+      const effectiveAi = getEffectiveAi(effectiveKey);
+
+      const historySummary = Array.isArray(history)
+        ? history
+            .slice(-6)
+            .map((h: any) => `${h.role === "user" ? "Auteur" : "Agent"}: ${String(h.content || "").slice(0, 400)}`)
+            .join("\n")
+        : "";
+
+      const voiceStrategy =
+        voiceSignature?.strategy === "voxart_instrumental_bed"
+          ? "voxart_instrumental_bed"
+          : "flow_voice_signature";
+      const voiceSigLabel = String(voiceSignature?.label || "").trim();
+      const voiceSigEn = String(voiceSignature?.signatureEn || "").trim();
+
+      const voiceDirectiveBlock =
+        voiceStrategy === "voxart_instrumental_bed"
+          ? `=== STRATÉGIE D'HARMONISATION VOCALE : LIT INSTRUMENTAL PUR POUR VOIX VOXART ===
+- L'auteur souhaite la même voix exacte à 100 % sur toutes ses productions en posant sa propre Voix Personnalisée VoxArt (${voiceSigLabel || "Voix Studio"}) par-dessus l'audio généré dans Flow Music.
+- En conséquence, \`flowMusicPrompt\` DOIT demander à Google Flow Music une piste **100 % instrumentale acoustique** (purely acoustic instrumental chamber bed, solo instrumental performance only, wide open 300 Hz - 3.5 kHz vocal frequency pocket for external narrator voiceover), SANS voix générée par Flow Music, tout en détaillant le scénario du conte comme guide d'émotion et de dynamique.`
+          : `=== STRATÉGIE D'HARMONISATION VOCALE : SIGNATURE VOCALE FIXE DANS FLOW MUSIC ===
+- L'auteur veut harmoniser la voix directement générée par Google Flow Music sur toutes ses créations grâce à cette **Signature Vocale Fixe** :
+  * Profil : ${voiceSigLabel || "Narrateur Griot RidiaLArt"}
+  * Descriptif canonique à inclure mot pour mot dans \`flowMusicPrompt\` : \`Vocal Signature (Fixed Series Identity): ${voiceSigEn || "deep warm West African male griot narrator voice, close dry fireside studio mic presence, calm measured storytelling cadence (~112 WPM) with breathing pauses"}\`
+- Tu DOIS placer cette ligne \`Vocal Signature (Fixed Series Identity): ...\` en tête du bloc musical de \`flowMusicPrompt\` afin que Google Flow Music conserve la même identité vocale d'un morceau à l'autre.`;
+
+      const systemInstruction = `Tu es l'Agent Conteur & Réalisateur Sonore endogène du Studio RidiaLArt-Vision (VoxArt Studio / Keman AI).
+
+=== DOCTRINE ENDOGÈNE OBLIGATOIRE (STUDIO RIDIALART-VISION) ===
+1. LES 4 ÉTAPES CANONIQUES IMMUABLES :
+   Si le conte ou l'utilisateur évoque la méthode, les fondations ou les étapes de RidiaLArt-Vision, il est STRICTEMENT INTERDIT d'inventer d'autres étapes. Tu dois respecter mot pour mot et dans l'ordre exact cette progression :
+   - Étape 1 : **L'Observation & Patrimoine** (s'asseoir auprès des anciens et des artisans, écouter la facture réelle des instruments et des gestes).
+   - Étape 2 : **L'Esquisse & Déconstruction abstraite** (épurer les rythmes, les lignes de force et les géométries tissées Manjak / Bogolan).
+   - Étape 3 : **La Synesthésie & Polyrythmie plastique** (traduire le son, le timbre et le tempo en relief, matière et lumière : bois de vène, calebasse, cuir repoussé de Ngaye Mékhé, Bazin damassé indigo, ocre, bronze martelé).
+   - Étape 4 : **La Transposition numérique & Montage** (transposer cette mémoire vivante dans l'atelier numérique souverain RidiaLArt-Vision et la voix de VoxArt).
+
+2. ANCRAGE GÉOGRAPHIQUE, MATIÈRE & ORALITÉ SÉNÉGALAISE (ZÉRO CLICHÉ) :
+   - Ancre le récit dans des lieux sénégalais précis et dignes : **Saint-Louis, Gorée, Dakar, Saly / Ngaparou, le Sine, le Ferlo ou la Casamance**, et des lumières authentiques (lumière rasante ocre du matin *Leweul*, crépuscule doré *Niarel*, nuit bleu cobalt et lanterne ambrée *Tarhis*).
+   - Bannir les clichés panafricains vagues ("savane générique", "dunes génériques") ainsi que toute esthétique importée (aucun kintsugi japonais, aucun circuit imprimé dessiné sur le bois ou le tissu, aucun néon sci-fi).
+   - Oralité de griot calibrée pour la voix off : phrases cadencées pour une lecture calme (108-118 mots/min), césures respiratoires explicites (\`[silence 1.5s]\` entre les grands tableaux ou étapes, \`[pause]\`, \`[respiration]\`), et 1 à 3 mots ou proverbes wolof authentiques bien orthographiés (*kémaan*, *xalam*, *mbubb*, *ñañeru*, *jamm*, *bambali*).
+
+3. ORGANOLOGIE SÉNÉGALAISE AUTHENTIQUE :
+   - Nommer uniquement nos vrais instruments selon l'atmosphère : **Kora (21 cordes sur calebasse)**, **Xalam (luth en pirogue)**, **Riti / Ñañeru (vièle monocorde peule mélancolique)**, **Balafon en bois de vène**, **Flûte peule (Tambin / Serndu)**, **Tama parlant** ou **Sabar**.
+
+${voiceDirectiveBlock}
+
+=== STRUCTURE DU CONTE & MIXAGE VOXART ===
+4. Architecture en 4 temps dans \`vocalStructure\` :
+   - **1. Ouverture / Accroche** : appel calme au coin du feu, intro musicale pure 4-6s puis entrée douce de la voix proche du micro.
+   - **2. Développement / Tableaux** : mise en scène sensorielle (matières, lieux, instruments), ducking stable -11 dB à -13 dB.
+   - **3. Cœur / Révélation** : point d'orgue intime (ou les 4 étapes canoniques s'il s'agit du studio), pauses de 1.5s avant chaque articulation.
+   - **4. Chute / Résonance** : bénédiction ou morale apaisée, relâchement progressif et outro musicale 5-6s.
+
+=== INSTRUCTIONS STRICTES POUR \`flowMusicPrompt\` (GOOGLE FLOW MUSIC) ===
+5. Le champ \`flowMusicPrompt\` DOIT suivre ce format strict et optimisé pour éviter toute dérive pop/lounge ou batterie électronique dans Google Flow Music :
+   - RÈGLE ANTI-DÉRIVE (100 % POSITIF) : Ne jamais écrire les mots "drums", "beat", "batterie", "pop", "lo-fi", "chill" ou "synth" même sous forme négative ("no drums" / "sans batterie"), car les générateurs musicaux y réagissent par inadvertance. Décrire uniquement des timbres acoustiques secs et chambristes.
+   - BLOC A — DIRECTION MUSICALE STRICTE (en anglais précis pour Flow Music) :
+     \`Style & Acoustic Direction: Dry intimate West African acoustic chamber storytelling underscore, 68-74 BPM. Strictly acoustic solo 21-string calabash kora plucked gently, sparse melancholic bowed riti fiddle, warm wooden balafon harmonic resonance, soft Tambin wooden flute breaths. Open-air courtyard evening acoustics, wide clear midrange space (300 Hz - 3.5 kHz) reserved for intimate spoken narrator voiceover.\` (adapter les 2-3 instruments selon la demande tout en restant 100 % acoustique sec).
+   - BLOC B — IDENTITÉ VOCALE & STRUCTURE TEMPORELLE :
+     Intégrer selon le mode soit la ligne \`Vocal Signature (Fixed Series Identity): ...\` soit la consigne \`Purely Acoustic Instrumental Bed (for VoxArt external voiceover)\`, suivie de \`[Intro - 6s gentle solo acoustic kora & tambin breath]\`, les transitions de pauses instrumentales, et \`[Outro - 6s warm acoustic kora fade out]\`.
+   - BLOC C — TEXTE COMPLET DU CONTE INTÉGRÉ :
+     Inclure l'intégralité du texte \`storyText\` (comme narration guidée si mode voix Flow, ou comme canevas émotionnel instrumental si mode lit pur) avec balises scéniques sobres.
+
+6. Détection d'action :
+   - Créer/adapter un conte : \`action = "create_story"\`.
+   - Sauvegarder dans le livre : \`action = "save_to_book"\` (conserve/mets à jour \`storyTitle\` et \`storyText\`).
+   - "envoi vers gf" / "google flow" / "flow music" : \`action = "send_to_gf"\`.
+   - Les deux : \`action = "save_and_send_gf"\`.
+   - Ajustement prompt/mix seul : \`action = "update_prompt"\`.
+   - Question libre : \`action = "chat"\`.
+   - Si un texte existe déjà (\`currentText\`) et que l'utilisateur demande uniquement "envoi vers gf" ou "sauvegarde dans le livre", préserve intégralement son texte sans le tronquer (tu peux seulement corriger d'éventuels écarts doctrinaux si demandé).`;
+
+      const userPrompt = [
+        `Langue souhaitée : ${language}`,
+        `Ambiance musicale actuelle : ${moodLabel}`,
+        voiceSigLabel ? `Profil vocal sélectionné : ${voiceSigLabel} (stratégie : ${voiceStrategy})` : "",
+        currentTitle ? `Titre actuel ouvert dans le livre : "${currentTitle}"` : "Aucun titre ouvert actuellement.",
+        currentText ? `Texte actuel dans le livre :\n"""\n${String(currentText).slice(0, 3500)}\n"""` : "Le texte actuel est vide.",
+        historySummary ? `Historique récent :\n${historySummary}` : "",
+        `Consigne de l'auteur : "${cleanInstruction}"`,
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+
+      const interaction = await effectiveAi.interactions.create({
+        model: "gemini-helium",
+        input: userPrompt,
+        system_instruction: systemInstruction,
+        generation_config: {
+          temperature: 0.35,
+        },
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              assistantMessage: {
+                type: "string",
+                description: "Réponse concise et claire de l'agent en français expliquant ce qu'il a créé, aligné sur RidiaLArt-Vision, ou préparé pour Google Flow Music.",
+              },
+              action: {
+                type: "string",
+                description: "Une valeur parmi : create_story, save_to_book, send_to_gf, save_and_send_gf, update_prompt, chat",
+              },
+              storyTitle: {
+                type: "string",
+                description: "Titre poétique du conte (court et évocateur, ancré au Sénégal).",
+              },
+              storyText: {
+                type: "string",
+                description: "Texte complet du conte conforme à la doctrine RidiaLArt-Vision (4 étapes exactes Observation -> Esquisse -> Synesthésie -> Transposition si évoquées), ancré dans la matérialité sénégalaise, avec [silence 1.5s], [pause] et [respiration] pour voix off posée.",
+              },
+              vocalStructure: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    section: { type: "string", description: "Nom de l'étape narrative (ex: 1. Ouverture du Conte)" },
+                    tone: { type: "string", description: "Intonation et présence vocale (ex: Voix proche, grave et posée de griot)" },
+                    cue: { type: "string", description: "Indication de débit et pauses (ex: 110 mots/min · silence 1.5s avant la révélation)" },
+                    duckingNote: { type: "string", description: "Action du ducking et du lit acoustique (ex: Intro 5s puis baisse -12 dB sous la voix)" },
+                    text: { type: "string", description: "Extrait correspondant du conte" },
+                  },
+                  required: ["section", "tone", "cue", "duckingNote", "text"],
+                },
+              },
+              flowMusicPrompt: {
+                type: "string",
+                description: "Prompt strict prêt pour Google Flow Music incluant l'identité vocale harmonisée (ou le mode lit instrumental pur VoxArt), l'acoustique sèche 100 % positive en anglais, la structure intro/pauses/ducking/outro et le texte complet du conte.",
+              },
+              recommendedBpm: {
+                type: "number",
+                description: "Tempo lent conseillé entre 66 et 82 BPM pour un conte.",
+              },
+              recommendedDuckingDb: {
+                type: "number",
+                description: "Atténuation recommandée du fond musical en dB négatifs (ex: -12).",
+              },
+            },
+            required: [
+              "assistantMessage",
+              "action",
+              "storyTitle",
+              "storyText",
+              "vocalStructure",
+              "flowMusicPrompt",
+              "recommendedBpm",
+              "recommendedDuckingDb",
+            ],
+          },
+        },
+      });
+
+      const rawJson = interaction.output_text?.trim();
+      if (!rawJson) {
+        throw new Error("Réponse vide reçue du modèle Gemini.");
+      }
+
+      const parsed = JSON.parse(rawJson);
+      // Garde-fou : s'assurer que la Signature Vocale Fixe et le texte complet du conte sont bien présents dans flowMusicPrompt
+      if (parsed && typeof parsed.flowMusicPrompt === "string") {
+        let finalFlow = parsed.flowMusicPrompt.trim();
+        if (voiceStrategy === "flow_voice_signature" && voiceSigEn && !finalFlow.includes("Vocal Signature")) {
+          finalFlow = `Vocal Signature (Fixed Series Identity): ${voiceSigEn}\n${finalFlow}`;
+        }
+        if (typeof parsed.storyText === "string" && parsed.storyText.trim().length > 40) {
+          const snippetCheck = parsed.storyText.trim().slice(0, 35);
+          if (!finalFlow.includes(snippetCheck)) {
+            finalFlow = `${finalFlow}\n\n[Conte narré — Voix grave proche du micro, fond acoustique discret]\n${parsed.storyText.trim()}\n\n[Outro — 6s warm acoustic kora & tambin fade out]`;
+          }
+        }
+        parsed.flowMusicPrompt = finalFlow;
+      }
+      return res.json(parsed);
+    } catch (err: any) {
+      const msg = String(err?.message || err || "");
+      const status = Number(err?.status) || 500;
+      console.warn("Story Agent Error:", msg);
+
+      if (msg.includes("API_KEY_INVALID") || msg.includes("API key not valid") || status === 400 || status === 403) {
+        return res.status(status === 403 ? 403 : 400).json({
+          error: "Clé API Gemini invalide ou refusée. Vérifiez votre clé dans Settings > Secrets ou les Paramètres.",
+          isKeyError: true,
+        });
+      }
+      if (msg.includes("RESOURCE_EXHAUSTED") || status === 429) {
+        return res.status(429).json({
+          error: "Quota Gemini temporairement atteint (429). Réessayez dans un instant ou utilisez une clé avec facturation dans Settings > Secrets.",
+          isQuota: true,
+        });
+      }
+      return res.status(500).json({
+        error: msg || "Erreur lors de l'exécution de l'Agent Conteur.",
+      });
+    }
+  });
+
 
 
   // Transcribe audio/video endpoint with 100MB video/audio support
@@ -3632,17 +3858,31 @@ RÈGLES STRICTES :
     return next(err);
   });
 
-  // Setup Vite middleware with HMR disabled to avoid WebSocket disconnects in iframe/proxy
-  const vite = await createViteServer({
-    server: {
-      middlewareMode: true,
-      allowedHosts: true,
-      hmr: false,
-    },
-    appType: 'spa',
-  });
+  const fs = (await import("fs")).default;
+  const distDir = path.join(__dirname, "dist");
+  const distIndex = path.join(distDir, "index.html");
+  const isProd = process.env.NODE_ENV === "production";
 
-  app.use(vite.middlewares);
+  if (isProd && fs.existsSync(distIndex)) {
+    app.use(express.static(distDir));
+    app.get("*", (req, res, next) => {
+      if (req.path.startsWith("/api")) return next();
+      return res.sendFile(distIndex);
+    });
+  } else {
+    // Setup Vite middleware with HMR disabled to avoid WebSocket disconnects in iframe/proxy
+    const { createServer: createViteServer } = await import("vite");
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        hmr: false,
+      },
+      appType: 'spa',
+    });
+
+    app.use(vite.middlewares);
+  }
 
   const server = http.createServer(app);
   server.requestTimeout = 300000;
