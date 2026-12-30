@@ -6,24 +6,35 @@ import android.animation.ObjectAnimator;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.DownloadManager;
+import android.app.KeyguardManager;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.ClipData;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.ImageDecoder;
 import android.graphics.drawable.AnimatedImageDrawable;
 import android.graphics.drawable.Drawable;
+import android.hardware.biometrics.BiometricManager;
+import android.hardware.biometrics.BiometricPrompt;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.util.Base64;
@@ -42,6 +53,7 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Button;
 import android.widget.ImageView;
 import android.widget.Toast;
 
@@ -50,6 +62,7 @@ import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
+import androidx.core.content.FileProvider;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
@@ -63,6 +76,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -77,6 +91,13 @@ public class MainActivity extends AppCompatActivity {
     private ValueCallback<Uri[]> filePathCallback;
     private static final int FILE_CHOOSER_RESULT_CODE = 1001;
     private static final int PERMISSION_REQUEST_CODE = 2001;
+    private static final int CONFIRM_CREDENTIALS_REQUEST_CODE = 3001;
+    private static final String EXPORT_CHANNEL_ID = "voxart_exports";
+    private static final String PREFS_NAME = "voxart_native_prefs";
+    private static final String PREF_APP_LOCK = "app_lock_enabled";
+    private static final long APP_LOCK_RELOCK_MS = 30_000L;
+
+    private static WeakReference<MainActivity> sActiveInstance = new WeakReference<>(null);
 
     private static final String APP_URL = "https://voxstudio-ai-text-to-audio-pwa.ai.studio";
     private static final String ALLOWED_PRIMARY_HOST = "voxstudio-ai-text-to-audio-pwa.ai.studio";
@@ -84,11 +105,18 @@ public class MainActivity extends AppCompatActivity {
 
     private volatile boolean trustedOriginActive = true;
     private volatile boolean isImmersiveFullscreen = false;
+    private volatile boolean isMediaPlaybackActive = false;
     private volatile boolean pageLoadedOnce = false;
+    private volatile Uri lastSavedUri = null;
+    private volatile String lastSavedMime = null;
+    private volatile String lastSavedName = null;
     private volatile String pendingShareMetaJson = null;
     private volatile String pendingShareId = null;
     private final Map<String, File> pendingShareFiles = new ConcurrentHashMap<>();
     private View kemanSplashOverlay;
+    private View appLockOverlay;
+    private boolean appLockUnlocked = false;
+    private long lastPausedAtMs = 0L;
     private AnimatedImageDrawable kemanAnimatedDrawable;
     private AnimatorSet kemanFallbackAnimator;
     private final Handler splashHandler = new Handler(Looper.getMainLooper());
@@ -96,10 +124,28 @@ public class MainActivity extends AppCompatActivity {
     private boolean splashDismissed = false;
     private final Runnable splashTimeoutRunnable = this::hideKemanSplash;
 
+    static void dispatchMediaControlFromService(final String action) {
+        MainActivity act = sActiveInstance != null ? sActiveInstance.get() : null;
+        if (act == null) return;
+        final String safeAction = action != null ? action.replaceAll("[^a-z]", "") : "toggle";
+        if ("stop".equals(safeAction)) {
+            act.isMediaPlaybackActive = false;
+        }
+        act.runOnUiThread(() -> {
+            if (act.webView != null && act.trustedOriginActive) {
+                act.webView.evaluateJavascript(
+                        "(function(){try{if(window.__voxartMediaControl)window.__voxartMediaControl('" + safeAction + "');}catch(e){}})();",
+                        null
+                );
+            }
+        });
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        sActiveInstance = new WeakReference<>(this);
 
         Window window = getWindow();
         window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
@@ -109,7 +155,13 @@ public class MainActivity extends AppCompatActivity {
         setContentView(R.layout.activity_main);
 
         webView = findViewById(R.id.webview);
+        appLockOverlay = findViewById(R.id.app_lock_overlay);
+        Button unlockBtn = findViewById(R.id.app_lock_unlock_btn);
+        if (unlockBtn != null) {
+            unlockBtn.setOnClickListener(v -> triggerBiometricOrCredentialPrompt("Déverrouiller VoxArt Studio"));
+        }
         setupKemanSplash(savedInstanceState != null);
+        ensureExportNotificationChannel();
         cleanupOldIncomingShares();
         setupWebView();
         setupBackGestureHandler();
@@ -122,6 +174,15 @@ public class MainActivity extends AppCompatActivity {
             String initialUrl = targetHash != null ? (APP_URL + "/" + targetHash) : APP_URL;
             webView.loadUrl(initialUrl);
             handleIncomingIntent(getIntent());
+        }
+
+        if (isAppLockEnabledInternal() && canUseDeviceLockInternal()) {
+            appLockUnlocked = false;
+            showAppLockOverlay(true);
+            splashHandler.postDelayed(() -> triggerBiometricOrCredentialPrompt("Déverrouiller VoxArt Studio"), 450L);
+        } else {
+            appLockUnlocked = true;
+            showAppLockOverlay(false);
         }
     }
 
@@ -249,10 +310,237 @@ public class MainActivity extends AppCompatActivity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        sActiveInstance = new WeakReference<>(this);
+        if (isAppLockEnabledInternal() && canUseDeviceLockInternal()) {
+            long awayMs = lastPausedAtMs > 0L ? (SystemClock.elapsedRealtime() - lastPausedAtMs) : 0L;
+            if (!appLockUnlocked || awayMs > APP_LOCK_RELOCK_MS) {
+                appLockUnlocked = false;
+                showAppLockOverlay(true);
+                triggerBiometricOrCredentialPrompt("Déverrouiller VoxArt Studio");
+            }
+        }
+        if (webView != null) {
+            webView.resumeTimers();
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        lastPausedAtMs = SystemClock.elapsedRealtime();
+        super.onPause();
+        // Keep WebView timers running when background audio playback is active
+        if (webView != null && isMediaPlaybackActive) {
+            webView.resumeTimers();
+        }
+    }
+
+    @Override
     protected void onDestroy() {
         splashHandler.removeCallbacksAndMessages(null);
         stopKemanSplashAnimations();
+        if (sActiveInstance != null && sActiveInstance.get() == this) {
+            sActiveInstance.clear();
+        }
         super.onDestroy();
+    }
+
+    private SharedPreferences getNativePrefs() {
+        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+    }
+
+    private boolean isAppLockEnabledInternal() {
+        return getNativePrefs().getBoolean(PREF_APP_LOCK, false);
+    }
+
+    private boolean canUseDeviceLockInternal() {
+        try {
+            KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+            if (km != null && km.isDeviceSecure()) {
+                return true;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                BiometricManager bm = getSystemService(BiometricManager.class);
+                if (bm != null) {
+                    int res = bm.canAuthenticate(
+                            BiometricManager.Authenticators.BIOMETRIC_STRONG
+                                    | BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                    );
+                    return res == BiometricManager.BIOMETRIC_SUCCESS;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    private void showAppLockOverlay(boolean show) {
+        runOnUiThread(() -> {
+            if (appLockOverlay != null) {
+                appLockOverlay.setVisibility(show ? View.VISIBLE : View.GONE);
+            }
+        });
+    }
+
+    private void triggerBiometricOrCredentialPrompt(String reason) {
+        final String safeReason = (reason != null && !reason.trim().isEmpty())
+                ? reason.trim()
+                : "Déverrouiller VoxArt Studio";
+        runOnUiThread(() -> {
+            if (!canUseDeviceLockInternal()) {
+                appLockUnlocked = true;
+                showAppLockOverlay(false);
+                return;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    BiometricPrompt.Builder builder = new BiometricPrompt.Builder(this)
+                            .setTitle("VoxArt Studio")
+                            .setSubtitle(safeReason)
+                            .setAllowedAuthenticators(
+                                    BiometricManager.Authenticators.BIOMETRIC_STRONG
+                                            | BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                            );
+                    CancellationSignal signal = new CancellationSignal();
+                    builder.build().authenticate(
+                            signal,
+                            ContextCompat.getMainExecutor(this),
+                            new BiometricPrompt.AuthenticationCallback() {
+                                @Override
+                                public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                                    appLockUnlocked = true;
+                                    showAppLockOverlay(false);
+                                    performHaptic("success");
+                                }
+
+                                @Override
+                                public void onAuthenticationError(int errorCode, CharSequence errString) {
+                                    // Keep lock overlay visible so user can retry with Unlock button
+                                }
+                            }
+                    );
+                    return;
+                } catch (Exception ignored) {
+                }
+            }
+            // Fallback for Android 7–10
+            try {
+                KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+                if (km != null && km.isDeviceSecure()) {
+                    @SuppressWarnings("deprecation")
+                    Intent intent = km.createConfirmDeviceCredentialIntent("VoxArt Studio", safeReason);
+                    if (intent != null) {
+                        startActivityForResult(intent, CONFIRM_CREDENTIALS_REQUEST_CODE);
+                        return;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            appLockUnlocked = true;
+            showAppLockOverlay(false);
+        });
+    }
+
+    private void ensureExportNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm != null && nm.getNotificationChannel(EXPORT_CHANNEL_ID) == null) {
+                NotificationChannel ch = new NotificationChannel(
+                        EXPORT_CHANNEL_ID,
+                        getString(R.string.export_channel_name),
+                        NotificationManager.IMPORTANCE_DEFAULT
+                );
+                ch.setDescription("Notifications lors de l'export d'un fichier VoxArt avec bouton Ouvrir");
+                nm.createNotificationChannel(ch);
+            }
+        }
+    }
+
+    private void recordAndNotifySavedFile(Uri uri, String fileName, String mimeType, String savedLabel) {
+        if (uri == null) return;
+        lastSavedUri = uri;
+        lastSavedMime = mimeType;
+        lastSavedName = fileName;
+        performHaptic("success");
+
+        try {
+            Intent viewIntent = new Intent(Intent.ACTION_VIEW);
+            viewIntent.setDataAndType(uri, mimeType != null && !mimeType.isEmpty() ? mimeType : "*/*");
+            viewIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+
+            PendingIntent openPi = PendingIntent.getActivity(
+                    this,
+                    (int) (System.currentTimeMillis() & 0xFFFF),
+                    Intent.createChooser(viewIntent, "Ouvrir avec"),
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+            );
+
+            Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    ? new Notification.Builder(this, EXPORT_CHANNEL_ID)
+                    : new Notification.Builder(this);
+
+            Notification notif = builder
+                    .setSmallIcon(R.mipmap.ic_launcher)
+                    .setContentTitle(fileName != null ? fileName : "Fichier VoxArt")
+                    .setContentText("Enregistré dans " + savedLabel)
+                    .setContentIntent(openPi)
+                    .setAutoCancel(true)
+                    .addAction(new Notification.Action.Builder(
+                            android.R.drawable.ic_menu_view,
+                            getString(R.string.action_open),
+                            openPi
+                    ).build())
+                    .build();
+
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm != null) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+                        || ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                        == PackageManager.PERMISSION_GRANTED) {
+                    nm.notify((int) (System.currentTimeMillis() & 0x7FFF) + 5000, notif);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private boolean openSavedUri(Uri uri, String mimeType) {
+        if (uri == null) return false;
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(uri, mimeType != null && !mimeType.isEmpty() ? mimeType : "*/*");
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(Intent.createChooser(intent, "Ouvrir avec"));
+            return true;
+        } catch (Exception e) {
+            Toast.makeText(this, "Aucune application disponible pour ouvrir ce fichier", Toast.LENGTH_SHORT).show();
+            return false;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void performHaptic(String type) {
+        try {
+            Vibrator v = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+            if (v == null || !v.hasVibrator()) return;
+            String mode = type != null ? type.toLowerCase() : "light";
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if ("success".equals(mode)) {
+                    v.vibrate(VibrationEffect.createWaveform(new long[]{0, 22, 45, 30}, new int[]{0, 120, 0, 180}, -1));
+                } else if ("error".equals(mode)) {
+                    v.vibrate(VibrationEffect.createWaveform(new long[]{0, 40, 40, 40}, new int[]{0, 200, 0, 200}, -1));
+                } else if ("medium".equals(mode) || "warning".equals(mode)) {
+                    v.vibrate(VibrationEffect.createOneShot(32, 160));
+                } else {
+                    v.vibrate(VibrationEffect.createOneShot(16, 95));
+                }
+            } else {
+                long ms = "medium".equals(mode) || "warning".equals(mode) ? 30L : ("error".equals(mode) ? 60L : 16L);
+                v.vibrate(ms);
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     private String consumeSafeTargetHash(Intent intent) {
@@ -438,7 +726,13 @@ public class MainActivity extends AppCompatActivity {
                 if (url.startsWith("blob:") || url.startsWith("data:")) {
                     String safeName = sanitizeFileName(guessedName).replace("'", "").replace("\"", "");
                     String safeMime = finalMime.replace("'", "").replace("\"", "");
-                    String target = safeMime.startsWith("image/") ? "gallery" : "downloads";
+                    String target = safeMime.startsWith("image/")
+                            ? "gallery"
+                            : safeMime.startsWith("audio/")
+                                ? "music"
+                                : safeMime.startsWith("video/")
+                                    ? "movies"
+                                    : "downloads";
                     if (url.startsWith("data:")) {
                         BlobDownloadInterface.saveDataUrlStatic(MainActivity.this, url, safeName, safeMime, target, "");
                         return;
@@ -464,8 +758,23 @@ public class MainActivity extends AppCompatActivity {
                             req.addRequestHeader("Cookie", cookies);
                         }
                         req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-                        String subDir = resolveDownloadSubFolder(finalMime, "");
-                        req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, subDir + "/" + sanitizeFileName(guessedName));
+                        String baseEnvDir;
+                        String destSubDir;
+                        String safeGuessed = sanitizeFileName(guessedName);
+                        if (finalMime.startsWith("image/")) {
+                            baseEnvDir = Environment.DIRECTORY_PICTURES;
+                            destSubDir = "VoxArt/" + safeGuessed;
+                        } else if (finalMime.startsWith("audio/")) {
+                            baseEnvDir = Environment.DIRECTORY_MUSIC;
+                            destSubDir = "VoxArt/" + safeGuessed;
+                        } else if (finalMime.startsWith("video/")) {
+                            baseEnvDir = Environment.DIRECTORY_MOVIES;
+                            destSubDir = "VoxArt/" + safeGuessed;
+                        } else {
+                            baseEnvDir = Environment.DIRECTORY_DOWNLOADS;
+                            destSubDir = resolveDownloadSubFolder(finalMime, "") + "/" + safeGuessed;
+                        }
+                        req.setDestinationInExternalPublicDir(baseEnvDir, destSubDir);
                         DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
                         if (dm != null) {
                             dm.enqueue(req);
@@ -628,6 +937,15 @@ public class MainActivity extends AppCompatActivity {
             }
         }
 
+        private static String stripExtension(String fileName) {
+            if (fileName == null) return "VoxArt";
+            int dot = fileName.lastIndexOf('.');
+            if (dot > 0) {
+                return fileName.substring(0, dot).trim();
+            }
+            return fileName.trim();
+        }
+
         private String writeStreamToStorage(
                 File sourceTmpFile,
                 byte[] directBytes,
@@ -639,12 +957,17 @@ public class MainActivity extends AppCompatActivity {
             String cleanMime = mimeFromExtension(fileName, mimeType);
             String finalName = ensureNonBinFileName(fileName, cleanMime);
             String safeProject = sanitizePathSegment(projectFolder);
+            String mediaTitle = stripExtension(finalName);
+
             boolean isGalleryImage = cleanMime.startsWith("image/") || ("gallery".equalsIgnoreCase(saveTarget) && cleanMime.startsWith("image/"));
+            boolean isMusicAudio = cleanMime.startsWith("audio/") || ("music".equalsIgnoreCase(saveTarget) && cleanMime.startsWith("audio/"));
+            boolean isMoviesVideo = cleanMime.startsWith("video/") || ("movies".equalsIgnoreCase(saveTarget) && cleanMime.startsWith("video/"));
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 ContentValues values = new ContentValues();
                 Uri collection;
                 String relativePath;
+                String labelPrefix;
 
                 if (isGalleryImage) {
                     relativePath = safeProject.isEmpty()
@@ -653,44 +976,102 @@ public class MainActivity extends AppCompatActivity {
                     values.put(MediaStore.Images.Media.DISPLAY_NAME, finalName);
                     values.put(MediaStore.Images.Media.MIME_TYPE, cleanMime);
                     values.put(MediaStore.Images.Media.RELATIVE_PATH, relativePath);
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 1);
                     collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+                    labelPrefix = "Galerie";
+                } else if (isMusicAudio) {
+                    relativePath = safeProject.isEmpty()
+                            ? Environment.DIRECTORY_MUSIC + "/VoxArt"
+                            : Environment.DIRECTORY_MUSIC + "/VoxArt/" + safeProject;
+                    values.put(MediaStore.Audio.Media.DISPLAY_NAME, finalName);
+                    values.put(MediaStore.Audio.Media.TITLE, mediaTitle.isEmpty() ? finalName : mediaTitle);
+                    values.put(MediaStore.Audio.Media.ARTIST, "VoxArt Studio");
+                    values.put(MediaStore.Audio.Media.ALBUM, safeProject.isEmpty() ? "VoxArt Studio" : safeProject);
+                    values.put(MediaStore.Audio.Media.IS_MUSIC, 1);
+                    values.put(MediaStore.Audio.Media.MIME_TYPE, cleanMime);
+                    values.put(MediaStore.Audio.Media.RELATIVE_PATH, relativePath);
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                    collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
+                    labelPrefix = "Musique";
+                } else if (isMoviesVideo) {
+                    relativePath = safeProject.isEmpty()
+                            ? Environment.DIRECTORY_MOVIES + "/VoxArt"
+                            : Environment.DIRECTORY_MOVIES + "/VoxArt/" + safeProject;
+                    values.put(MediaStore.Video.Media.DISPLAY_NAME, finalName);
+                    values.put(MediaStore.Video.Media.TITLE, mediaTitle.isEmpty() ? finalName : mediaTitle);
+                    values.put(MediaStore.Video.Media.MIME_TYPE, cleanMime);
+                    values.put(MediaStore.Video.Media.RELATIVE_PATH, relativePath);
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                    collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+                    labelPrefix = "Vidéos";
                 } else {
                     String subFolder = resolveDownloadSubFolder(cleanMime, safeProject);
                     relativePath = Environment.DIRECTORY_DOWNLOADS + "/" + subFolder;
                     values.put(MediaStore.Downloads.DISPLAY_NAME, finalName);
                     values.put(MediaStore.Downloads.MIME_TYPE, cleanMime);
                     values.put(MediaStore.Downloads.RELATIVE_PATH, relativePath);
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 1);
                     collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+                    labelPrefix = "";
                 }
 
                 Uri uri = context.getContentResolver().insert(collection, values);
                 if (uri != null) {
-                    try (OutputStream os = context.getContentResolver().openOutputStream(uri)) {
-                        if (os != null) {
-                            if (sourceTmpFile != null) {
-                                try (FileInputStream fis = new FileInputStream(sourceTmpFile)) {
-                                    byte[] buf = new byte[65536];
-                                    int read;
-                                    while ((read = fis.read(buf)) != -1) {
-                                        os.write(buf, 0, read);
+                    try {
+                        try (OutputStream os = context.getContentResolver().openOutputStream(uri)) {
+                            if (os != null) {
+                                if (sourceTmpFile != null) {
+                                    try (FileInputStream fis = new FileInputStream(sourceTmpFile)) {
+                                        byte[] buf = new byte[65536];
+                                        int read;
+                                        while ((read = fis.read(buf)) != -1) {
+                                            os.write(buf, 0, read);
+                                        }
                                     }
+                                } else if (directBytes != null) {
+                                    os.write(directBytes);
                                 }
-                            } else if (directBytes != null) {
-                                os.write(directBytes);
                             }
                         }
+                        ContentValues done = new ContentValues();
+                        done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                        context.getContentResolver().update(uri, done, null, null);
+                    } catch (Exception writeErr) {
+                        try {
+                            context.getContentResolver().delete(uri, null, null);
+                        } catch (Exception ignored) {
+                        }
+                        throw writeErr;
                     }
                 }
-                return isGalleryImage
-                        ? "Galerie (" + relativePath + "/" + finalName + ")"
+                String savedLabel = !labelPrefix.isEmpty()
+                        ? labelPrefix + " (" + relativePath + "/" + finalName + ")"
                         : relativePath + "/" + finalName;
+                if (uri != null && activity != null) {
+                    activity.recordAndNotifySavedFile(uri, finalName, cleanMime, savedLabel);
+                }
+                return savedLabel;
             } else {
-                File baseDir = isGalleryImage
-                        ? Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
-                        : Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-                String subFolder = isGalleryImage
-                        ? (safeProject.isEmpty() ? "VoxArt" : "VoxArt/" + safeProject)
-                        : resolveDownloadSubFolder(cleanMime, safeProject);
+                File baseDir;
+                String subFolder;
+                String labelPrefix;
+                if (isGalleryImage) {
+                    baseDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES);
+                    subFolder = safeProject.isEmpty() ? "VoxArt" : "VoxArt/" + safeProject;
+                    labelPrefix = "Galerie (Pictures/";
+                } else if (isMusicAudio) {
+                    baseDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC);
+                    subFolder = safeProject.isEmpty() ? "VoxArt" : "VoxArt/" + safeProject;
+                    labelPrefix = "Musique (Music/";
+                } else if (isMoviesVideo) {
+                    baseDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES);
+                    subFolder = safeProject.isEmpty() ? "VoxArt" : "VoxArt/" + safeProject;
+                    labelPrefix = "Vidéos (Movies/";
+                } else {
+                    baseDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                    subFolder = resolveDownloadSubFolder(cleanMime, safeProject);
+                    labelPrefix = "";
+                }
                 File dir = new File(baseDir, subFolder);
                 if (!dir.exists()) {
                     dir.mkdirs();
@@ -714,10 +1095,122 @@ public class MainActivity extends AppCompatActivity {
                     }
                 }
                 MediaScannerConnection.scanFile(context, new String[]{ outFile.getAbsolutePath() }, new String[]{ cleanMime }, null);
-                return isGalleryImage
-                        ? "Galerie (Images/" + subFolder + "/" + finalName + ")"
+                String savedLabel = !labelPrefix.isEmpty()
+                        ? labelPrefix + subFolder + "/" + finalName + ")"
                         : "Téléchargements/" + subFolder + "/" + finalName;
+                if (activity != null) {
+                    try {
+                        Uri fileUri = FileProvider.getUriForFile(
+                                context,
+                                context.getPackageName() + ".fileprovider",
+                                outFile
+                        );
+                        activity.recordAndNotifySavedFile(fileUri, finalName, cleanMime, savedLabel);
+                    } catch (Exception ignored) {
+                    }
+                }
+                return savedLabel;
             }
+        }
+
+        @JavascriptInterface
+        public String getNativeCapabilitiesVersion() {
+            return "1.5.0";
+        }
+
+        @JavascriptInterface
+        public boolean openLastSavedFile() {
+            if (!checkTrustedCaller()) return false;
+            final Uri uri = activity.lastSavedUri;
+            final String mime = activity.lastSavedMime;
+            if (uri == null) return false;
+            activity.runOnUiThread(() -> activity.openSavedUri(uri, mime));
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean haptic(String type) {
+            if (!checkTrustedCaller()) return false;
+            activity.performHaptic(type);
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean setKeepScreenOn(final boolean enabled) {
+            if (!checkTrustedCaller()) return false;
+            activity.runOnUiThread(() -> {
+                Window w = activity.getWindow();
+                if (w == null) return;
+                if (enabled) {
+                    w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                } else {
+                    w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                }
+            });
+            return true;
+        }
+
+        @JavascriptInterface
+        public void updateMediaPlayback(String title, String subtitle, boolean isPlaying) {
+            if (!checkTrustedCaller()) return;
+            activity.isMediaPlaybackActive = isPlaying;
+            try {
+                Intent i = new Intent(activity, VoxArtMediaService.class);
+                i.setAction(VoxArtMediaService.ACTION_UPDATE);
+                i.putExtra(VoxArtMediaService.EXTRA_TITLE, title != null ? title : "VoxArt Studio");
+                i.putExtra(VoxArtMediaService.EXTRA_SUBTITLE, subtitle != null ? subtitle : "Lecture audio");
+                i.putExtra(VoxArtMediaService.EXTRA_PLAYING, isPlaying);
+                if (isPlaying && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    ContextCompat.startForegroundService(activity, i);
+                } else {
+                    activity.startService(i);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        @JavascriptInterface
+        public void stopMediaPlayback() {
+            if (!checkTrustedCaller()) return;
+            activity.isMediaPlaybackActive = false;
+            try {
+                Intent i = new Intent(activity, VoxArtMediaService.class);
+                i.setAction(VoxArtMediaService.ACTION_STOP);
+                activity.startService(i);
+            } catch (Exception ignored) {
+            }
+        }
+
+        @JavascriptInterface
+        public boolean canUseAppLock() {
+            if (!checkTrustedCaller()) return false;
+            return activity.canUseDeviceLockInternal();
+        }
+
+        @JavascriptInterface
+        public boolean isAppLockEnabled() {
+            if (!checkTrustedCaller()) return false;
+            return activity.isAppLockEnabledInternal();
+        }
+
+        @JavascriptInterface
+        public boolean setAppLockEnabled(boolean enabled) {
+            if (!checkTrustedCaller()) return false;
+            if (enabled && !activity.canUseDeviceLockInternal()) {
+                return false;
+            }
+            activity.getNativePrefs().edit().putBoolean(PREF_APP_LOCK, enabled).apply();
+            if (!enabled) {
+                activity.appLockUnlocked = true;
+                activity.showAppLockOverlay(false);
+            }
+            return true;
+        }
+
+        @JavascriptInterface
+        public void authenticateNow() {
+            if (!checkTrustedCaller()) return;
+            activity.triggerBiometricOrCredentialPrompt("Confirmer votre identité");
         }
 
         @JavascriptInterface
@@ -1117,6 +1610,9 @@ public class MainActivity extends AppCompatActivity {
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
             needed.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS);
+        }
 
         List<String> toRequest = new ArrayList<>();
         for (String perm : needed) {
@@ -1133,6 +1629,14 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == CONFIRM_CREDENTIALS_REQUEST_CODE) {
+            if (resultCode == Activity.RESULT_OK) {
+                appLockUnlocked = true;
+                showAppLockOverlay(false);
+                performHaptic("success");
+            }
+            return;
+        }
         if (requestCode == FILE_CHOOSER_RESULT_CODE) {
             if (filePathCallback == null) return;
             Uri[] results = null;

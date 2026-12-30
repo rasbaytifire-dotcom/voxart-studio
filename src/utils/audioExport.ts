@@ -206,7 +206,7 @@ export function sanitizeNativeMimeType(filename: string, mimeType?: string): str
   return base || 'application/octet-stream';
 }
 
-export type AndroidSaveTarget = 'downloads' | 'gallery';
+export type AndroidSaveTarget = 'downloads' | 'gallery' | 'music' | 'movies';
 
 export interface AndroidBlobDownloaderBridge {
   saveBase64?: (base64Data: string, fileName: string, mimeType: string) => void;
@@ -228,6 +228,16 @@ export interface AndroidBlobDownloaderBridge {
   ) => boolean;
   appendChunkedSave?: (transferId: string, base64Chunk: string) => boolean;
   finishChunkedSave?: (transferId: string) => boolean;
+  getNativeCapabilitiesVersion?: () => string;
+  openLastSavedFile?: () => boolean;
+  haptic?: (type: string) => boolean;
+  setKeepScreenOn?: (enabled: boolean) => boolean;
+  updateMediaPlayback?: (title: string, subtitle: string, isPlaying: boolean) => void;
+  stopMediaPlayback?: () => void;
+  canUseAppLock?: () => boolean;
+  isAppLockEnabled?: () => boolean;
+  setAppLockEnabled?: (enabled: boolean) => boolean;
+  authenticateNow?: () => void;
 }
 
 export function getAndroidBlobDownloader(): AndroidBlobDownloaderBridge | null {
@@ -291,7 +301,15 @@ export async function saveBlobViaAndroidBridge(
     (filename || 'VoxArt_Export.mp3').replace(/[\\/:*?"<>|\r\n]+/g, '_').trim() ||
     'VoxArt_Export.mp3';
   const cleanMime = sanitizeNativeMimeType(safeName, mimeType || blob.type);
-  const saveTarget = options?.saveTarget || (cleanMime.startsWith('image/') ? 'gallery' : 'downloads');
+  const saveTarget: AndroidSaveTarget =
+    options?.saveTarget ||
+    (cleanMime.startsWith('image/')
+      ? 'gallery'
+      : cleanMime.startsWith('audio/')
+        ? 'music'
+        : cleanMime.startsWith('video/')
+          ? 'movies'
+          : 'downloads');
   const projectFolder = (options?.projectFolder || '').replace(/[\\/:*?"<>|\r\n]+/g, '_').trim();
 
   try {

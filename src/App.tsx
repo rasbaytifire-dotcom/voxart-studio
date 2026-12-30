@@ -127,6 +127,11 @@ import { SlamPoetryEditor } from './components/SlamPoetryEditor';
 import { WritingsBookFlowStudio } from './components/WritingsBookFlowStudio';
 import { LiteraryExpertAssistant } from './components/LiteraryExpertAssistant';
 import { TextToneBadge } from './components/TextToneBadge';
+import { NativeOptionsPanel } from './components/NativeOptionsPanel';
+import {
+  autoExportLibraryItemIfEnabled,
+  installGlobalNativeAudioBridge,
+} from './utils/nativeFeatures';
 import { 
   TRADITIONAL_RHYTHM_PRESETS, 
   DEFAULT_SOUNDSCAPES, 
@@ -1756,6 +1761,11 @@ export default function App() {
     setIsHeaderHidden(false);
   }, [hashRoute, currentView, interfaceMode, isFullscreen]);
 
+  // Install global Android lock-screen / MediaSession audio bridge & Wake Lock preference
+  useEffect(() => {
+    installGlobalNativeAudioBridge();
+  }, []);
+
   useEffect(() => {
     if (typeof window === 'undefined') return;
     let lastY = window.scrollY || 0;
@@ -2087,10 +2097,26 @@ export default function App() {
           handleSaveAnyToLibrary(targetProj, 'audios', cleanName, dataUrl);
         } else {
           const content = await dest.file.text();
-          handleSaveAnyToLibrary(targetProj, 'texts', dest.file.name, content);
+          const isSrt =
+            /\.(srt|vtt)$/i.test(dest.file.name || '') ||
+            /\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}/.test(content);
+          handleSaveAnyToLibrary(
+            targetProj,
+            'texts',
+            dest.file.name,
+            content,
+            isSrt ? 'sous_titres' : undefined
+          );
         }
       } else if (dest.text) {
-        handleSaveAnyToLibrary(targetProj, 'texts', `Partage_${new Date().toISOString().slice(11, 16).replace(':', 'h')}`, dest.text);
+        const isSrt = /\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}/.test(dest.text);
+        handleSaveAnyToLibrary(
+          targetProj,
+          'texts',
+          `Partage_${new Date().toISOString().slice(11, 16).replace(':', 'h')}${isSrt ? '.srt' : ''}`,
+          dest.text,
+          isSrt ? 'sous_titres' : undefined
+        );
       }
       setCurrentView('library');
       showToast(`Enregistré dans le projet « ${targetProj} » !`, 'success');
@@ -3576,7 +3602,13 @@ export default function App() {
     if (!updatedLib[project][category]) {
       updatedLib[project][category] = [];
     }
-    const resolvedSub = inferMediaSubCategory(category, name, subCategory);
+    const detectedSub: MediaSubCategory | undefined =
+      subCategory ||
+      (category === 'texts' &&
+      /\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}/.test(data || '')
+        ? 'sous_titres'
+        : undefined);
+    const resolvedSub = inferMediaSubCategory(category, name, detectedSub);
     const id = Date.now() + Math.floor(Math.random() * 1000);
     if (category === 'texts') {
       updatedLib[project].texts.push({
@@ -3614,6 +3646,7 @@ export default function App() {
       });
     }
     void saveLibraryToStorage(updatedLib);
+    void autoExportLibraryItemIfEnabled(project, category, name, data);
   };
 
   const handleSaveRhythmToLibrary = (
@@ -6870,10 +6903,45 @@ ${item.text}`;
                 void saveLibraryToStorage(updated);
               }
             }}
-            onDownloadTextSrt={(content, filename) => {
-              const srt = generateSRT(content);
+            onDownloadTextSrt={(content, filename, projectName) => {
+              const srtRe = /\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}/;
+              const srt = srtRe.test(content || '') ? content : generateSRT(content);
+              const baseName = (filename || 'sous_titres').replace(/\.(txt|srt|vtt)$/i, '').trim() || 'sous_titres';
+              const srtFileName = `${baseName}.srt`;
               const blob = new Blob([srt], { type: 'application/x-subrip;charset=utf-8' });
-              void triggerSafeDownload(blob, `${filename}.srt`);
+              void triggerSafeDownload(blob, srtFileName);
+
+              if (projectName && library[projectName]) {
+                const updated = { ...library };
+                const existingTexts = [...(updated[projectName].texts || [])];
+                const existingIdx = existingTexts.findIndex(
+                  (t) => t.name.toLowerCase() === srtFileName.toLowerCase()
+                );
+                const nowIso = new Date().toISOString();
+                if (existingIdx >= 0) {
+                  existingTexts[existingIdx] = {
+                    ...existingTexts[existingIdx],
+                    content: srt,
+                    subCategory: 'sous_titres',
+                    createdAt: nowIso,
+                  };
+                } else {
+                  existingTexts.push({
+                    id: Date.now() + Math.floor(Math.random() * 1000),
+                    name: srtFileName,
+                    content: srt,
+                    subCategory: 'sous_titres',
+                    createdAt: nowIso,
+                  });
+                }
+                updated[projectName] = {
+                  ...updated[projectName],
+                  texts: existingTexts,
+                  updatedAt: nowIso,
+                };
+                void saveLibraryToStorage(updated);
+                showToast(`« ${srtFileName} » enregistré dans la rubrique SRT et téléchargé !`, 'success');
+              }
             }}
             onUploadVideo={handleVideoUpload}
             onWatchVideo={(url, title) => setActiveVideoModal({ url, title })}
@@ -7786,6 +7854,9 @@ ${item.text}`;
                 </button>
               </div>
             </div>
+
+            {/* Options natives Android & Mobile (export auto, arrière-plan, écran, haptique, verrouillage, cache) */}
+            <NativeOptionsPanel onToast={showToast} />
 
             {/* Filtre par type dans la Bibliothèque */}
             {(() => {

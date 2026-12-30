@@ -5,4 +5,10 @@
     <string name="shortcut_dubbing">Doublage Vidéo</string>
     <string name="shortcut_slam">Slam &amp; Poésie</string>
     <string name="shortcut_writings">Livre des Écrits</string>
+    <string name="quick_tile_label">VoxArt Studio</string>
+    <string name="media_channel_name">Lecture audio VoxArt</string>
+    <string name="export_channel_name">Fichiers enregistrés</string>
+    <string name="action_open">Ouvrir</string>
+    <string name="lock_title">VoxArt verrouillé</string>
+    <string name="lock_unlock">Déverrouiller</string>
 </resources>

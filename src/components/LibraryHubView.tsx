@@ -191,7 +191,7 @@ interface LibraryHubViewProps {
   onRenameText: (projectName: string, idx: number) => void;
   onShareText: (content: string, filename: string) => Promise<void> | void;
   onDeleteText: (projectName: string, idx: number) => void;
-  onDownloadTextSrt: (content: string, filename: string) => void;
+  onDownloadTextSrt: (content: string, filename: string, projectName?: string) => void;
   onUploadVideo: (projectName: string, e: React.ChangeEvent<HTMLInputElement>) => void;
   onWatchVideo: (url: string, title: string) => void;
   onDeleteVideo: (projectName: string, idx: number) => void;
@@ -2066,7 +2066,7 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      onDownloadTextSrt(activeText.content, activeText.name);
+                      onDownloadTextSrt(activeText.content, activeText.name, selectedProject);
                       setSelectedTextIdx(null);
                     }}
                     className="min-h-[48px] px-3 rounded-xl bg-[#181825] border border-[#313244] flex items-center justify-center gap-2 text-xs font-semibold text-[#fab387] cursor-pointer"
@@ -3770,7 +3770,7 @@ export const LibraryHubView: React.FC<LibraryHubViewProps> = ({
                           const outName = /\.srt$/i.test(file.name) ? file.name : `${file.name}.srt`;
                           void triggerSafeDownload(blob, outName);
                         } else {
-                          onDownloadTextSrt(file.item.content, file.name);
+                          onDownloadTextSrt(file.item.content, file.name, file.projectName);
                         }
                         setSelectedFlatFile(null);
                       }}

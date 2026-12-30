@@ -29,6 +29,7 @@ import {
   saveBlobViaAndroidBridge,
 } from '../utils/audioExport';
 import { playTaskCompletedSound } from '../utils/soundNotifications';
+import { openLastExportedFile } from '../utils/nativeFeatures';
 
 interface DownloadReadyModalProps {
   onToast?: (msg: string, type?: 'info' | 'success' | 'error' | 'warning') => void;
@@ -159,7 +160,11 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
   if (!payload || !blobUrl) return null;
 
   const lower = effectiveFilename.toLowerCase();
-  const isVideo = lower.endsWith('.mp4') || payload.mimeType.startsWith('video/');
+  const isVideo =
+    lower.endsWith('.mp4') ||
+    lower.endsWith('.webm') ||
+    lower.endsWith('.mov') ||
+    payload.mimeType.startsWith('video/');
   const isImage =
     lower.endsWith('.png') ||
     lower.endsWith('.jpg') ||
@@ -179,18 +184,23 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
     if (apkSaveBusy) return;
     setApkSaveBusy(true);
     try {
+      const saveTarget = isImage ? 'gallery' : isAudio ? 'music' : isVideo ? 'movies' : 'downloads';
       const saved = await saveBlobViaAndroidBridge(
         payload.blob,
         effectiveFilename,
         cleanNativeMime,
-        { saveTarget: isImage ? 'gallery' : 'downloads' }
+        { saveTarget }
       );
       if (saved) {
         setApkSavedName(effectiveFilename);
         onToast?.(
           isImage
             ? `Photo enregistrée dans la Galerie (Pictures/VoxArt/${effectiveFilename}) !`
-            : `Enregistré dans Téléchargements/VoxArt/${effectiveFilename} !`,
+            : isAudio
+              ? `Audio enregistré dans Musique (Music/VoxArt/${effectiveFilename}) !`
+              : isVideo
+                ? `Vidéo enregistrée dans la Galerie (Movies/VoxArt/${effectiveFilename}) !`
+                : `Enregistré dans Téléchargements/VoxArt/${effectiveFilename} !`,
           'success'
         );
       } else {
@@ -200,7 +210,7 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
       const msg =
         err instanceof Error && err.message
           ? err.message
-          : "Impossible d'enregistrer le fichier dans Téléchargements/VoxArt.";
+          : "Impossible d'enregistrer le fichier sur le téléphone.";
       onToast?.(msg, 'error');
     } finally {
       setApkSaveBusy(false);
@@ -358,13 +368,34 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
         )}
 
         {apkSavedName && (
-          <div className="px-3 py-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-xs text-emerald-200 flex items-center gap-2 font-semibold">
-            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-            <span className="truncate">
-              {isImage
-                ? `Enregistré dans la Galerie : Pictures / VoxArt / ${apkSavedName}`
-                : `Enregistré : Téléchargements / VoxArt / ${apkSavedName}`}
-            </span>
+          <div className="px-3 py-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-xs text-emerald-200 flex items-center justify-between gap-2 font-semibold">
+            <div className="flex items-center gap-2 min-w-0">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span className="truncate">
+                {isImage
+                  ? `Galerie : Pictures / VoxArt / ${apkSavedName}`
+                  : isAudio
+                    ? `Musique : Music / VoxArt / ${apkSavedName}`
+                    : isVideo
+                      ? `Vidéos : Movies / VoxArt / ${apkSavedName}`
+                      : `Téléchargements / VoxArt / ${apkSavedName}`}
+              </span>
+            </div>
+            {hasAndroidBridge && (
+              <button
+                type="button"
+                onClick={() => {
+                  const ok = openLastExportedFile();
+                  if (!ok) {
+                    onToast?.("Ouverture directe disponible après mise à jour de l'APK (1.5+).", 'info');
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500 text-[#11111b] font-bold text-[11px] shrink-0 cursor-pointer hover:brightness-110"
+              >
+                <ExternalLink className="w-3 h-3" />
+                Ouvrir
+              </button>
+            )}
           </div>
         )}
 
@@ -388,7 +419,11 @@ export const DownloadReadyModal: React.FC<DownloadReadyModalProps> = ({ onToast 
                   <span>
                     {isImage
                       ? `Enregistrer dans la Galerie (Pictures/VoxArt)`
-                      : `Enregistrer dans Téléchargements/VoxArt (.${extLabel.toLowerCase()})`}
+                      : isAudio
+                        ? `Enregistrer dans Musique (Music/VoxArt)`
+                        : isVideo
+                          ? `Enregistrer dans Vidéos / Galerie (Movies/VoxArt)`
+                          : `Enregistrer dans Téléchargements/VoxArt (.${extLabel.toLowerCase()})`}
                   </span>
                 </>
               )}
