@@ -37,7 +37,7 @@ Si vous souhaitez une application APK installée immédiatement sur votre écran
 
 1. Installez l'application gratuite **Hermit: Lite Apps Browser** depuis le Google Play Store.
 2. Ouvrez Hermit et touchez le bouton **Créer une Lite App (+)**.
-3. Entrez l'URL : `https://ais-pre-i3grmt5zrq7cmfq7wtekw6-386454114574.europe-west2.run.app`
+3. Entrez l'URL : `https://voxstudio-ai-text-to-audio-pwa.ai.studio`
 4. Nommez l'application **VoxArt Studio** et validez.
 5. Hermit crée instantanément un conteneur APK autonome sur votre écran d'accueil, avec support complet du micro, de l'audio et des notifications !
 

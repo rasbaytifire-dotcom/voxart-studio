@@ -10,6 +10,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.graphics.Bitmap;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
@@ -66,7 +67,8 @@ public class MainActivity extends AppCompatActivity {
     private static final int FILE_CHOOSER_RESULT_CODE = 1001;
     private static final int PERMISSION_REQUEST_CODE = 2001;
 
-    private static final String APP_URL = "https://ais-pre-i3grmt5zrq7cmfq7wtekw6-386454114574.europe-west2.run.app";
+    private static final String APP_URL = "https://voxstudio-ai-text-to-audio-pwa.ai.studio";
+    private static final String ALLOWED_PRIMARY_HOST = "voxstudio-ai-text-to-audio-pwa.ai.studio";
     private static final String ALLOWED_HOST_SUFFIX = ".europe-west2.run.app";
 
     private volatile boolean trustedOriginActive = true;
@@ -118,14 +120,37 @@ public class MainActivity extends AppCompatActivity {
                 return false;
             }
             String lowerHost = host.toLowerCase();
-            return lowerHost.endsWith(ALLOWED_HOST_SUFFIX)
+            return lowerHost.equals(ALLOWED_PRIMARY_HOST)
+                    || lowerHost.endsWith(ALLOWED_HOST_SUFFIX)
                     || "localhost".equals(lowerHost)
                     || "127.0.0.1".equals(lowerHost);
         } catch (Exception e) {
             return false;
         }
     }
-
+    private boolean isAuthBridgeUrl(String url) {
+        if (url == null || url.isEmpty()) return false;
+        try {
+            Uri uri = Uri.parse(url);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (!"https".equalsIgnoreCase(scheme) || host == null) {
+                return false;
+            }
+            String lowerHost = host.toLowerCase();
+            return "aistudio.google.com".equals(lowerHost)
+                    || "makersuite.google.com".equals(lowerHost)
+                    || "accounts.google.com".equals(lowerHost)
+                    || "accounts.youtube.com".equals(lowerHost)
+                    || "myaccount.google.com".equals(lowerHost)
+                    || "oauth2.googleapis.com".equals(lowerHost)
+                    || "apis.google.com".equals(lowerHost)
+                    || "ssl.gstatic.com".equals(lowerHost)
+                    || "www.gstatic.com".equals(lowerHost);
+        } catch (Exception e) {
+            return false;
+        }
+    }
     @SuppressLint("SetJavaScriptEnabled")
     private void setupWebView() {
         WebSettings settings = webView.getSettings();
@@ -151,12 +176,22 @@ public class MainActivity extends AppCompatActivity {
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                super.onPageStarted(view, url, favicon);
+                trustedOriginActive = isTrustedAppUrl(url);
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
+                CookieManager.getInstance().flush();
+                boolean isCookieCheck = url != null && url.contains("/__cookie_check.html");
                 trustedOriginActive = isTrustedAppUrl(url);
-                pageLoadedOnce = true;
-                if (trustedOriginActive && pendingShareMetaJson != null) {
-                    notifyWebViewIncomingShare();
+                if (trustedOriginActive && !isCookieCheck) {
+                    pageLoadedOnce = true;
+                    if (pendingShareMetaJson != null) {
+                        notifyWebViewIncomingShare();
+                    }
                 }
             }
 
@@ -165,6 +200,11 @@ public class MainActivity extends AppCompatActivity {
                 String url = request.getUrl().toString();
                 if (isTrustedAppUrl(url)) {
                     trustedOriginActive = true;
+                    return false;
+                }
+                // Keep AI Studio / Google auth bridge navigation inside the WebView while locking out native JS bridges
+                if (isAuthBridgeUrl(url)) {
+                    trustedOriginActive = false;
                     return false;
                 }
                 // External links open in the device browser rather than inside the privileged WebView
