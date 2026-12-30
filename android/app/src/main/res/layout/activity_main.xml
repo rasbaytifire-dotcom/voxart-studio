@@ -10,54 +10,65 @@
         android:layout_height="match_parent"
         android:background="#181825" />
 
-    <!-- Animated Keman AI Startup Splash Overlay (fades out once VoxArt loads) -->
-    <LinearLayout
+    <!-- Fullscreen Animated Keman AI Startup Splash Overlay -->
+    <FrameLayout
         android:id="@+id/keman_splash_overlay"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:background="#181825"
+        android:background="#000000"
         android:clickable="true"
-        android:focusable="true"
-        android:gravity="center"
-        android:orientation="vertical"
-        android:padding="32dp">
+        android:focusable="true">
 
         <ImageView
             android:id="@+id/keman_splash_logo"
-            android:layout_width="184dp"
-            android:layout_height="184dp"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
             android:contentDescription="Logo animé Keman AI"
+            android:paddingHorizontal="8dp"
             android:scaleType="fitCenter"
             android:src="@drawable/keman_seal_static" />
 
-        <TextView
-            android:layout_width="wrap_content"
+        <LinearLayout
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="20dp"
-            android:letterSpacing="0.04"
-            android:text="VoxArt Studio"
-            android:textColor="#CDD6F4"
-            android:textSize="24sp"
-            android:textStyle="bold" />
+            android:layout_gravity="bottom|center_horizontal"
+            android:layout_marginBottom="40dp"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:paddingHorizontal="24dp">
 
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:letterSpacing="0.08"
-            android:text="KEMAN AI · RIDIALART-VISION"
-            android:textColor="#FBBF24"
-            android:textSize="11sp"
-            android:textStyle="bold" />
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:letterSpacing="0.06"
+                android:shadowColor="#000000"
+                android:shadowDx="0"
+                android:shadowDy="2"
+                android:shadowRadius="8"
+                android:text="VoxArt Studio"
+                android:textColor="#CDD6F4"
+                android:textSize="22sp"
+                android:textStyle="bold" />
 
-        <ProgressBar
-            android:id="@+id/keman_splash_progress"
-            style="?android:attr/progressBarStyleSmall"
-            android:layout_width="28dp"
-            android:layout_height="28dp"
-            android:layout_marginTop="28dp"
-            android:indeterminate="true"
-            android:indeterminateTint="#FBBF24" />
-    </LinearLayout>
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:letterSpacing="0.12"
+                android:text="KEMAN AI · RIDIALART-VISION"
+                android:textColor="#FBBF24"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+
+            <ProgressBar
+                android:id="@+id/keman_splash_progress"
+                style="?android:attr/progressBarStyleSmall"
+                android:layout_width="24dp"
+                android:layout_height="24dp"
+                android:layout_marginTop="16dp"
+                android:indeterminate="true"
+                android:indeterminateTint="#FBBF24" />
+        </LinearLayout>
+    </FrameLayout>
 
 </FrameLayout>

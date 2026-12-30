@@ -103,8 +103,8 @@ public class MainActivity extends AppCompatActivity {
 
         Window window = getWindow();
         window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-        window.setStatusBarColor(0xFF181825);
-        window.setNavigationBarColor(0xFF11111B);
+        window.setStatusBarColor(savedInstanceState != null ? 0xFF181825 : 0xFF000000);
+        window.setNavigationBarColor(savedInstanceState != null ? 0xFF11111B : 0xFF000000);
 
         setContentView(R.layout.activity_main);
 
@@ -118,7 +118,9 @@ public class MainActivity extends AppCompatActivity {
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState);
         } else {
-            webView.loadUrl(APP_URL);
+            String targetHash = consumeSafeTargetHash(getIntent());
+            String initialUrl = targetHash != null ? (APP_URL + "/" + targetHash) : APP_URL;
+            webView.loadUrl(initialUrl);
             handleIncomingIntent(getIntent());
         }
     }
@@ -171,13 +173,13 @@ public class MainActivity extends AppCompatActivity {
             }
         }
         // Max fallback so the splash never blocks the user even on very slow mobile data
-        splashHandler.postDelayed(splashTimeoutRunnable, 9000L);
+        splashHandler.postDelayed(splashTimeoutRunnable, 10000L);
     }
 
     private void scheduleHideKemanSplash() {
         if (splashDismissed || kemanSplashOverlay == null) return;
         long elapsed = SystemClock.elapsedRealtime() - splashShownAtMs;
-        long minWait = Math.max(0L, 1200L - elapsed);
+        long minWait = Math.max(0L, 3200L - elapsed);
         splashHandler.removeCallbacks(splashTimeoutRunnable);
         splashHandler.postDelayed(this::hideKemanSplash, minWait);
     }
@@ -186,9 +188,14 @@ public class MainActivity extends AppCompatActivity {
         if (splashDismissed || kemanSplashOverlay == null) return;
         splashDismissed = true;
         splashHandler.removeCallbacks(splashTimeoutRunnable);
+        Window window = getWindow();
+        if (window != null) {
+            window.setStatusBarColor(0xFF181825);
+            window.setNavigationBarColor(0xFF11111B);
+        }
         kemanSplashOverlay.animate()
                 .alpha(0f)
-                .setDuration(420L)
+                .setDuration(650L)
                 .withEndAction(() -> {
                     kemanSplashOverlay.setVisibility(View.GONE);
                     stopKemanSplashAnimations();
@@ -248,10 +255,30 @@ public class MainActivity extends AppCompatActivity {
         super.onDestroy();
     }
 
+    private String consumeSafeTargetHash(Intent intent) {
+        if (intent == null) return null;
+        String raw = intent.getStringExtra(VoxArtQuickWidgetProvider.EXTRA_TARGET_HASH);
+        if (raw == null || raw.isEmpty()) return null;
+        intent.removeExtra(VoxArtQuickWidgetProvider.EXTRA_TARGET_HASH);
+        String trimmed = raw.trim();
+        if (trimmed.matches("^#/[a-z0-9\\-/]*$")) {
+            return trimmed;
+        }
+        return null;
+    }
+
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        String targetHash = consumeSafeTargetHash(intent);
+        if (targetHash != null && webView != null) {
+            if (pageLoadedOnce && trustedOriginActive) {
+                webView.evaluateJavascript("window.location.hash='" + targetHash + "';", null);
+            } else {
+                webView.loadUrl(APP_URL + "/" + targetHash);
+            }
+        }
         handleIncomingIntent(intent);
     }
 

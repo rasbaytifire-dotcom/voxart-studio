@@ -1,3 +1,8 @@
 <resources>
     <string name="app_name">VoxArt Studio</string>
+    <string name="widget_quick_label">VoxArt — Accès rapide</string>
+    <string name="shortcut_vocal">Studio Vocal</string>
+    <string name="shortcut_dubbing">Doublage Vidéo</string>
+    <string name="shortcut_slam">Slam &amp; Poésie</string>
+    <string name="shortcut_writings">Livre des Écrits</string>
 </resources>

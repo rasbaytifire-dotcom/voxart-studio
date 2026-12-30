@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher_round"
+        android:shortcutId="vocal_studio"
+        android:shortcutLongLabel="@string/shortcut_vocal"
+        android:shortcutShortLabel="@string/shortcut_vocal">
+        <intent
+            android:action="android.intent.action.MAIN"
+            android:targetClass="com.voxart.studio.MainActivity"
+            android:targetPackage="com.voxart.studio">
+            <extra
+                android:name="com.voxart.studio.EXTRA_TARGET_HASH"
+                android:value="#/vocal/studio" />
+        </intent>
+    </shortcut>
+
+    <shortcut
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher_round"
+        android:shortcutId="video_dubbing"
+        android:shortcutLongLabel="@string/shortcut_dubbing"
+        android:shortcutShortLabel="@string/shortcut_dubbing">
+        <intent
+            android:action="android.intent.action.MAIN"
+            android:targetClass="com.voxart.studio.MainActivity"
+            android:targetPackage="com.voxart.studio">
+            <extra
+                android:name="com.voxart.studio.EXTRA_TARGET_HASH"
+                android:value="#/video/doublage" />
+        </intent>
+    </shortcut>
+
+    <shortcut
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher_round"
+        android:shortcutId="slam_poetry"
+        android:shortcutLongLabel="@string/shortcut_slam"
+        android:shortcutShortLabel="@string/shortcut_slam">
+        <intent
+            android:action="android.intent.action.MAIN"
+            android:targetClass="com.voxart.studio.MainActivity"
+            android:targetPackage="com.voxart.studio">
+            <extra
+                android:name="com.voxart.studio.EXTRA_TARGET_HASH"
+                android:value="#/slam-poesie" />
+        </intent>
+    </shortcut>
+
+    <shortcut
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher_round"
+        android:shortcutId="writings_book"
+        android:shortcutLongLabel="@string/shortcut_writings"
+        android:shortcutShortLabel="@string/shortcut_writings">
+        <intent
+            android:action="android.intent.action.MAIN"
+            android:targetClass="com.voxart.studio.MainActivity"
+            android:targetPackage="com.voxart.studio">
+            <extra
+                android:name="com.voxart.studio.EXTRA_TARGET_HASH"
+                android:value="#/livre-ecrits" />
+        </intent>
+    </shortcut>
+</shortcuts>

@@ -85,7 +85,23 @@
                 <data android:mimeType="application/json" />
                 <data android:mimeType="application/ogg" />
             </intent-filter>
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
         </activity>
+
+        <!-- Widget d'écran d'accueil Android : Accès rapide aux rubriques VoxArt -->
+        <receiver
+            android:name=".VoxArtQuickWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_quick_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/voxart_quick_widget_info" />
+        </receiver>
     </application>
 
 </manifest>
