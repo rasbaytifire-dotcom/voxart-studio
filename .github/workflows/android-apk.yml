@@ -48,13 +48,32 @@ jobs:
           fi
           sudo chown -R "$(id -u):$(id -g)" "$HOME/.android" 2>/dev/null || true
           rm -f android/app/voxart-debug.keystore
-          keytool -genkeypair -v -keystore android/app/voxart-debug.keystore \
-            -storepass android -alias androiddebugkey -keypass android \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=VoxArt Studio,O=RidiaLArt,C=SN"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "Utilisation de la clé de signature fixe (secret GitHub ANDROID_KEYSTORE_BASE64)."
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > android/app/voxart-debug.keystore
+            echo "### Clé de signature fixe active" >> "$GITHUB_STEP_SUMMARY"
+            echo "Cet APK est signé avec votre clé fixe (\`ANDROID_KEYSTORE_BASE64\`) : il s'installe en mise à jour par-dessus l'ancien sans désinstallation ni perte de données." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Aucun secret ANDROID_KEYSTORE_BASE64 défini : génération d'une clé temporaire."
+            keytool -genkeypair -v -keystore android/app/voxart-debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=VoxArt Studio,O=RidiaLArt,C=SN"
+            echo "### Clé de signature temporaire utilisée" >> "$GITHUB_STEP_SUMMARY"
+            echo "Pour permettre les mises à jour directes par-dessus l'APK installé sans jamais perdre vos données locales, créez une clé une seule fois puis ajoutez son base64 dans les secrets GitHub du dépôt sous le nom \`ANDROID_KEYSTORE_BASE64\` (secrets optionnels : \`ANDROID_KEYSTORE_PASSWORD\`, \`ANDROID_KEY_ALIAS\`, \`ANDROID_KEY_PASSWORD\`)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
 
       - name: Build APK with Gradle
         working-directory: ./android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -o pipefail
           gradle assembleDebug --no-daemon --console=plain 2>&1 | tee ../gradle-build.log

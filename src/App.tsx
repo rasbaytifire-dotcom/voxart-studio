@@ -1591,9 +1591,88 @@ export default function App() {
     }
   };
 
-  // Listen to Web Share Target (?shared=1 / SW messages) & File Handlers (window.launchQueue)
+  // Listen to Web Share Target (?shared=1 / SW messages), File Handlers (window.launchQueue), & Native Android APK Intents
   useEffect(() => {
     let active = true;
+    let androidShareInFlight = false;
+
+    const decodeBase64ToBytes = (b64: string): Uint8Array => {
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) {
+        out[i] = bin.charCodeAt(i);
+      }
+      return out;
+    };
+
+    const checkAndroidShare = async () => {
+      if (androidShareInFlight || !active) return;
+      const bridge = (
+        window as unknown as {
+          AndroidIncomingShare?: {
+            getPendingShareMeta?: () => string;
+            readShareFileChunk?: (fileId: string, offset: number, length: number) => string;
+            clearPendingShare?: (shareId: string) => void;
+          };
+        }
+      ).AndroidIncomingShare;
+      if (!bridge || typeof bridge.getPendingShareMeta !== 'function') return;
+
+      const rawMeta = bridge.getPendingShareMeta();
+      if (!rawMeta) return;
+
+      androidShareInFlight = true;
+      try {
+        const meta = JSON.parse(rawMeta) as {
+          id?: string;
+          source?: string;
+          title?: string;
+          text?: string;
+          files?: Array<{ id: string; name: string; mime?: string; size?: number }>;
+        };
+        const files: File[] = [];
+        const CHUNK_SIZE = 512 * 1024;
+
+        for (const fMeta of meta.files || []) {
+          if (!fMeta?.id || typeof bridge.readShareFileChunk !== 'function') continue;
+          const totalSize = Number(fMeta.size || 0);
+          const parts: BlobPart[] = [];
+          let offset = 0;
+          while (offset < totalSize) {
+            const chunkB64 = bridge.readShareFileChunk(
+              fMeta.id,
+              offset,
+              Math.min(CHUNK_SIZE, totalSize - offset)
+            );
+            if (!chunkB64) break;
+            const bytes = decodeBase64ToBytes(chunkB64);
+            if (bytes.byteLength === 0) break;
+            parts.push(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
+            offset += bytes.byteLength;
+          }
+          const mime = fMeta.mime || 'application/octet-stream';
+          const blob = new Blob(parts, { type: mime });
+          files.push(new File([blob], fMeta.name || 'fichier_partage', { type: mime }));
+        }
+
+        if (typeof bridge.clearPendingShare === 'function') {
+          bridge.clearPendingShare(meta.id || '');
+        }
+
+        if (active && (files.length > 0 || meta.text || meta.title)) {
+          setIncomingPayload({
+            source: meta.source === 'open_with' ? 'open_with' : 'share_target',
+            title: meta.title || undefined,
+            text: meta.text || undefined,
+            files,
+          });
+        }
+      } catch (err) {
+        console.warn('Android incoming share read warning:', err);
+      } finally {
+        androidShareInFlight = false;
+      }
+    };
 
     const checkShareInbox = async () => {
       const items = await consumePendingShares();
@@ -1609,6 +1688,12 @@ export default function App() {
     };
 
     checkShareInbox();
+    void checkAndroidShare();
+
+    const handleAndroidShare = () => {
+      void checkAndroidShare();
+    };
+    window.addEventListener('voxart-android-share', handleAndroidShare);
 
     const handleSwMessage = (ev: MessageEvent) => {
       if (ev.data && ev.data.type === 'VOXART_INCOMING_SHARE') {
@@ -1634,6 +1719,7 @@ export default function App() {
     return () => {
       active = false;
       unregisterLaunchQueue();
+      window.removeEventListener('voxart-android-share', handleAndroidShare);
       if ('serviceWorker' in navigator) {
         navigator.serviceWorker.removeEventListener('message', handleSwMessage);
       }
@@ -8623,6 +8709,7 @@ ${item.text}`;
               message={appUpdate.message}
               onCheck={() => appUpdate.checkForUpdate(true)}
               onApply={appUpdate.applyUpdate}
+              showToast={showToast}
             />
 
             <button

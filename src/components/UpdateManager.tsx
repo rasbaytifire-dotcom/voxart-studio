@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { RefreshCw, CheckCircle2, ArrowDownCircle, Sparkles, Smartphone, RotateCcw } from 'lucide-react';
+import { RefreshCw, CheckCircle2, ArrowDownCircle, Sparkles, Smartphone, RotateCcw, Download, Upload, ShieldCheck } from 'lucide-react';
 import { safeJsonResponse } from '../services/apiAuth';
+import { exportFullLocalBackup, restoreFullLocalBackup } from '../utils/localBackup';
 
 export const APP_VERSION = "3.1.0";
 
@@ -232,7 +233,54 @@ export const UpdateSettingsSection: React.FC<{
   message: string | null;
   onCheck: () => void;
   onApply: () => void;
-}> = ({ isChecking, hasUpdate, lastChecked, serverVersion, serverBuildId, message, onCheck, onApply }) => {
+  showToast?: (msg: string, type?: 'info' | 'success' | 'error') => void;
+}> = ({ isChecking, hasUpdate, lastChecked, serverVersion, serverBuildId, message, onCheck, onApply, showToast }) => {
+  const [backupBusy, setBackupBusy] = useState<'idle' | 'export' | 'restore'>('idle');
+  const [backupFeedback, setBackupFeedback] = useState<string | null>(null);
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleExportBackup = async () => {
+    if (backupBusy !== 'idle') return;
+    setBackupBusy('export');
+    setBackupFeedback(null);
+    try {
+      const summary = await exportFullLocalBackup({ includeMediaBlobs: true });
+      const mb = (summary.sizeBytes / (1024 * 1024)).toFixed(2);
+      const locationLabel = summary.savedViaApk ? 'Téléchargements / VoxArt / Scripts' : 'vos téléchargements';
+      const skippedNote = summary.skippedBlobsCount > 0 ? ` (${summary.skippedBlobsCount} média(s) lourd(s) ignoré(s))` : '';
+      const msg = `Sauvegarde enregistrée dans ${locationLabel} : ${summary.projectsCount} projet(s), ${summary.settingsCount} réglage(s), ${summary.blobsCount} média(s) (${mb} Mo)${skippedNote}.`;
+      setBackupFeedback(msg);
+      showToast?.('Sauvegarde complète prête ! Conservez ce fichier avant toute réinstallation.', 'success');
+    } catch (err: any) {
+      const msg = err?.message || 'Impossible de créer la sauvegarde locale.';
+      setBackupFeedback(msg);
+      showToast?.(msg, 'error');
+    } finally {
+      setBackupBusy('idle');
+    }
+  };
+
+  const handleRestoreFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || backupBusy !== 'idle') return;
+    setBackupBusy('restore');
+    setBackupFeedback(null);
+    try {
+      const res = await restoreFullLocalBackup(file);
+      const msg = `Données restaurées (${res.projectsRestored} projet(s), ${res.settingsRestored} réglage(s), ${res.blobsRestored} média(s)). Rechargement...`;
+      setBackupFeedback(msg);
+      showToast?.('Sauvegarde restaurée ! Rechargement de VoxArt...', 'success');
+      window.setTimeout(() => {
+        window.location.reload();
+      }, 1200);
+    } catch (err: any) {
+      const msg = err?.message || 'Échec de la restauration du fichier.';
+      setBackupFeedback(msg);
+      showToast?.(msg, 'error');
+      setBackupBusy('idle');
+    }
+  };
   const displayVersion = serverVersion || APP_VERSION;
   const formattedBuildDate = (() => {
     const ms = serverBuildId ? Number(serverBuildId) : NaN;
@@ -325,6 +373,56 @@ export const UpdateSettingsSection: React.FC<{
           <RotateCcw className="w-3 h-3" />
           <span>Réparer le cache</span>
         </button>
+      </div>
+
+      {/* Sauvegarde & Restauration avant réinstallation APK */}
+      <div className="pt-3 mt-1 border-t border-[#313244] space-y-2.5">
+        <div className="flex items-start gap-2">
+          <div className="p-1.5 rounded-lg bg-emerald-500/10 text-emerald-400 shrink-0 mt-0.5">
+            <ShieldCheck className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <h4 className="text-xs font-bold text-[#cdd6f4]">Garder mes données locales (réinstallation APK)</h4>
+            <p className="text-[11px] text-[#a6adc8] leading-snug">
+              Sauvegardez vos projets, écrits, voix personnalisées et réglages avant de réinstaller l’APK, puis restaurez-les en un clic.
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={handleExportBackup}
+            disabled={backupBusy !== 'idle'}
+            className="min-h-[38px] py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>{backupBusy === 'export' ? 'Sauvegarde...' : 'Sauvegarder mes données'}</span>
+          </button>
+
+          <input
+            ref={restoreInputRef}
+            type="file"
+            accept=".json,application/json"
+            onChange={handleRestoreFileChange}
+            className="hidden"
+          />
+          <button
+            type="button"
+            onClick={() => restoreInputRef.current?.click()}
+            disabled={backupBusy !== 'idle'}
+            className="min-h-[38px] py-2 px-3 rounded-xl bg-[#313244] hover:bg-[#45475a] text-[#cdd6f4] border border-[#45475a] font-bold text-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            <span>{backupBusy === 'restore' ? 'Restauration...' : 'Restaurer une sauvegarde'}</span>
+          </button>
+        </div>
+
+        {backupFeedback && (
+          <p className="text-[11px] text-[#bac2de] bg-[#181825] border border-[#313244] rounded-lg p-2 leading-snug">
+            {backupFeedback}
+          </p>
+        )}
       </div>
     </div>
   );
