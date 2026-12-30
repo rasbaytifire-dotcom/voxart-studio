@@ -3864,9 +3864,86 @@ RÈGLES STRICTES :
   const isProd = process.env.NODE_ENV === "production";
 
   if (isProd && fs.existsSync(distIndex)) {
-    app.use(express.static(distDir));
+    const zlib = (await import("zlib")).default;
+    const gzipCache = new Map<string, { data: Buffer; mtimeMs: number; contentType: string; immutable: boolean }>();
+    const COMPRESSIBLE_EXT: Record<string, string> = {
+      ".js": "application/javascript; charset=UTF-8",
+      ".mjs": "application/javascript; charset=UTF-8",
+      ".css": "text/css; charset=UTF-8",
+      ".html": "text/html; charset=UTF-8",
+      ".svg": "image/svg+xml",
+      ".json": "application/json; charset=UTF-8",
+      ".webmanifest": "application/manifest+json; charset=UTF-8",
+    };
+    const HASHED_ASSET_RE = /^\/assets\/.+-[A-Za-z0-9_-]{6,}\.(js|mjs|css)$/;
+
+    app.use((req, res, next) => {
+      if (
+        (req.method !== "GET" && req.method !== "HEAD") ||
+        req.path.startsWith("/api") ||
+        req.headers.range
+      ) {
+        return next();
+      }
+      const acceptEncoding = String(req.headers["accept-encoding"] || "");
+      if (!acceptEncoding.includes("gzip")) {
+        return next();
+      }
+      const ext = path.extname(req.path).toLowerCase();
+      const contentType = COMPRESSIBLE_EXT[ext];
+      if (!contentType) {
+        return next();
+      }
+      const relPath = req.path.replace(/^\/+/, "");
+      const resolved = path.resolve(distDir, relPath);
+      if (!resolved.startsWith(distDir + path.sep) && resolved !== distIndex) {
+        return next();
+      }
+      try {
+        const stat = fs.statSync(resolved);
+        if (!stat.isFile()) return next();
+        const immutable = HASHED_ASSET_RE.test(req.path);
+        let entry = gzipCache.get(resolved);
+        if (!entry || entry.mtimeMs !== stat.mtimeMs) {
+          const raw = fs.readFileSync(resolved);
+          entry = {
+            data: zlib.gzipSync(raw, { level: 6 }),
+            mtimeMs: stat.mtimeMs,
+            contentType,
+            immutable,
+          };
+          gzipCache.set(resolved, entry);
+        }
+        res.setHeader("Content-Type", entry.contentType);
+        res.setHeader("Content-Encoding", "gzip");
+        res.setHeader("Vary", "Accept-Encoding");
+        res.setHeader(
+          "Cache-Control",
+          immutable ? "public, max-age=31536000, immutable" : "no-cache"
+        );
+        res.setHeader("Content-Length", String(entry.data.length));
+        if (req.method === "HEAD") return res.status(200).end();
+        return res.status(200).send(entry.data);
+      } catch {
+        return next();
+      }
+    });
+
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          const normalized = filePath.replace(/\\/g, "/");
+          if (normalized.endsWith("/index.html")) {
+            res.setHeader("Cache-Control", "no-cache");
+          } else if (/\/assets\/.+-[A-Za-z0-9_-]{6,}\.(js|mjs|css)$/.test(normalized)) {
+            res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+          }
+        },
+      })
+    );
     app.get("*", (req, res, next) => {
       if (req.path.startsWith("/api")) return next();
+      res.setHeader("Cache-Control", "no-cache");
       return res.sendFile(distIndex);
     });
   } else {

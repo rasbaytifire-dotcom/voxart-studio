@@ -1731,6 +1731,137 @@ export default function App() {
   const [isImmersiveExpanded, setIsImmersiveExpanded] = useState(false);
   const isFullscreen = isNativeFullscreen || isImmersiveExpanded;
   const appContainerRef = useRef<HTMLDivElement | null>(null);
+  const [isHeaderHidden, setIsHeaderHidden] = useState(false);
+
+  const toggleFullscreenRef = useRef<() => void>(() => {});
+  const navStateRef = useRef({
+    incomingPayload,
+    isFullscreen,
+    interfaceMode,
+    hashRoute,
+    currentView,
+    goBack,
+  });
+  navStateRef.current = {
+    incomingPayload,
+    isFullscreen,
+    interfaceMode,
+    hashRoute,
+    currentView,
+    goBack,
+  };
+
+  // Auto-hide header on scroll down, reveal smoothly on scroll/swipe up or route change
+  useEffect(() => {
+    setIsHeaderHidden(false);
+  }, [hashRoute, currentView, interfaceMode, isFullscreen]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let lastY = window.scrollY || 0;
+    let touchStartY = 0;
+    let touchStartX = 0;
+    let touchStartTime = 0;
+    let ignoreTouch = false;
+
+    const isInteractiveTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      return Boolean(
+        target.closest(
+          'input, textarea, select, canvas, [role="slider"], [data-no-swipe="true"]'
+        )
+      );
+    };
+
+    const handleScroll = () => {
+      if (navStateRef.current.isFullscreen) return;
+      const y = window.scrollY || 0;
+      const delta = y - lastY;
+      if (y <= 24) {
+        setIsHeaderHidden(false);
+      } else if (delta > 8 && y > 72) {
+        setIsHeaderHidden(true);
+      } else if (delta < -6) {
+        setIsHeaderHidden(false);
+      }
+      lastY = y;
+    };
+
+    const handleTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) {
+        ignoreTouch = true;
+        return;
+      }
+      ignoreTouch = isInteractiveTarget(e.target);
+      touchStartX = e.touches[0].clientX;
+      touchStartY = e.touches[0].clientY;
+      touchStartTime = Date.now();
+    };
+
+    const handleTouchMove = (e: TouchEvent) => {
+      if (ignoreTouch || e.touches.length !== 1 || navStateRef.current.isFullscreen) return;
+      const dy = e.touches[0].clientY - touchStartY;
+      const dx = Math.abs(e.touches[0].clientX - touchStartX);
+      // Finger pulling down (scrolling up) brings the header right back
+      if (dy > 32 && dy > dx * 1.3) {
+        setIsHeaderHidden(false);
+      }
+    };
+
+    const handleTouchEnd = (e: TouchEvent) => {
+      if (ignoreTouch || e.changedTouches.length !== 1) return;
+      const dx = e.changedTouches[0].clientX - touchStartX;
+      const dy = Math.abs(e.changedTouches[0].clientY - touchStartY);
+      const dt = Date.now() - touchStartTime;
+      // Native-like left-edge swipe right -> go back
+      if (touchStartX <= 32 && dx >= 75 && dx > dy * 1.6 && dt < 600) {
+        const st = navStateRef.current;
+        if (st.incomingPayload) {
+          setIncomingPayload(null);
+        } else if (st.interfaceMode === 'hub' && st.hashRoute !== 'home') {
+          st.goBack();
+        } else if (st.interfaceMode !== 'hub' && st.currentView !== 'home') {
+          setCurrentView('home');
+        }
+      }
+    };
+
+    // Bridge used by Android APK OnBackPressedCallback (edge swipe back & hardware button)
+    const win = window as unknown as { __voxartHandleBack?: () => boolean };
+    win.__voxartHandleBack = () => {
+      const st = navStateRef.current;
+      if (st.incomingPayload) {
+        setIncomingPayload(null);
+        return true;
+      }
+      if (st.isFullscreen) {
+        toggleFullscreenRef.current();
+        return true;
+      }
+      if (st.interfaceMode === 'hub' && st.hashRoute !== 'home') {
+        st.goBack();
+        return true;
+      }
+      if (st.interfaceMode !== 'hub' && st.currentView !== 'home') {
+        setCurrentView('home');
+        return true;
+      }
+      return false;
+    };
+
+    window.addEventListener('scroll', handleScroll, { passive: true });
+    window.addEventListener('touchstart', handleTouchStart, { passive: true });
+    window.addEventListener('touchmove', handleTouchMove, { passive: true });
+    window.addEventListener('touchend', handleTouchEnd, { passive: true });
+
+    return () => {
+      window.removeEventListener('scroll', handleScroll);
+      window.removeEventListener('touchstart', handleTouchStart);
+      window.removeEventListener('touchmove', handleTouchMove);
+      window.removeEventListener('touchend', handleTouchEnd);
+      delete win.__voxartHandleBack;
+    };
+  }, []);
 
   useEffect(() => {
     if (!isFullscreen) return;
@@ -1835,6 +1966,7 @@ export default function App() {
       }
     }
   }, [isFullscreen]);
+  toggleFullscreenRef.current = toggleFullscreen;
 
   const handleRouteIncomingDestination = async (dest: IncomingDestination) => {
     setIncomingPayload(null);
@@ -4374,11 +4506,13 @@ ${item.text}`;
       {/* Top Bar (totalement masquée en plein écran pour éviter toute superposition) */}
       {interfaceMode === 'hub' ? (
         <header
-          aria-hidden={hideHeaderInFullscreen}
+          aria-hidden={hideHeaderInFullscreen || isHeaderHidden}
           className={
             hideHeaderInFullscreen
               ? 'hidden'
-              : 'h-14 shrink-0 flex items-center justify-between gap-4 px-3 sm:px-4 bg-[#181825]/95 backdrop-blur-md sticky top-0 z-40 border-b border-[#313244]/60'
+              : `h-14 shrink-0 flex items-center justify-between gap-4 px-3 sm:px-4 bg-[#181825]/95 backdrop-blur-md sticky top-0 z-40 border-b border-[#313244]/60 transition-transform duration-300 ease-out will-change-transform ${
+                  isHeaderHidden ? '-translate-y-full pointer-events-none' : 'translate-y-0'
+                }`
           }
         >
           {hashRoute === 'home' ? (
@@ -4503,11 +4637,13 @@ ${item.text}`;
         </header>
       ) : (
         <div
-          aria-hidden={hideHeaderInFullscreen}
+          aria-hidden={hideHeaderInFullscreen || isHeaderHidden}
           className={
             hideHeaderInFullscreen
               ? 'hidden'
-              : 'shrink-0 flex items-center justify-between px-3 sm:px-4 py-2 bg-[#181825]/95 backdrop-blur-md sticky top-0 z-40 border-b border-[#313244]/40'
+              : `shrink-0 flex items-center justify-between px-3 sm:px-4 py-2 bg-[#181825]/95 backdrop-blur-md sticky top-0 z-40 border-b border-[#313244]/40 transition-transform duration-300 ease-out will-change-transform ${
+                  isHeaderHidden ? '-translate-y-full pointer-events-none' : 'translate-y-0'
+                }`
           }
         >
           <div className="flex items-center gap-2">

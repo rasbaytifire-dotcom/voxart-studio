@@ -1,6 +1,8 @@
 package com.voxart.studio;
 
 import android.Manifest;
+import android.animation.AnimatorSet;
+import android.animation.ObjectAnimator;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.DownloadManager;
@@ -11,17 +13,24 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
+import android.graphics.ImageDecoder;
+import android.graphics.drawable.AnimatedImageDrawable;
+import android.graphics.drawable.Drawable;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.util.Base64;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
+import android.view.animation.LinearInterpolator;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
@@ -33,8 +42,10 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.ImageView;
 import android.widget.Toast;
 
+import androidx.activity.OnBackPressedCallback;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
@@ -77,6 +88,13 @@ public class MainActivity extends AppCompatActivity {
     private volatile String pendingShareMetaJson = null;
     private volatile String pendingShareId = null;
     private final Map<String, File> pendingShareFiles = new ConcurrentHashMap<>();
+    private View kemanSplashOverlay;
+    private AnimatedImageDrawable kemanAnimatedDrawable;
+    private AnimatorSet kemanFallbackAnimator;
+    private final Handler splashHandler = new Handler(Looper.getMainLooper());
+    private long splashShownAtMs = 0L;
+    private boolean splashDismissed = false;
+    private final Runnable splashTimeoutRunnable = this::hideKemanSplash;
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -91,8 +109,10 @@ public class MainActivity extends AppCompatActivity {
         setContentView(R.layout.activity_main);
 
         webView = findViewById(R.id.webview);
+        setupKemanSplash(savedInstanceState != null);
         cleanupOldIncomingShares();
         setupWebView();
+        setupBackGestureHandler();
         checkAndRequestPermissions();
 
         if (savedInstanceState != null) {
@@ -101,6 +121,131 @@ public class MainActivity extends AppCompatActivity {
             webView.loadUrl(APP_URL);
             handleIncomingIntent(getIntent());
         }
+    }
+
+    private void setupKemanSplash(boolean skipImmediately) {
+        kemanSplashOverlay = findViewById(R.id.keman_splash_overlay);
+        if (kemanSplashOverlay == null) return;
+        if (skipImmediately) {
+            splashDismissed = true;
+            kemanSplashOverlay.setVisibility(View.GONE);
+            return;
+        }
+        splashShownAtMs = SystemClock.elapsedRealtime();
+        ImageView logo = findViewById(R.id.keman_splash_logo);
+        if (logo != null) {
+            boolean animatedLoaded = false;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                try {
+                    ImageDecoder.Source src = ImageDecoder.createSource(getResources(), R.raw.keman_seal_animated);
+                    Drawable drawable = ImageDecoder.decodeDrawable(src);
+                    logo.setImageDrawable(drawable);
+                    if (drawable instanceof AnimatedImageDrawable) {
+                        kemanAnimatedDrawable = (AnimatedImageDrawable) drawable;
+                        kemanAnimatedDrawable.setRepeatCount(AnimatedImageDrawable.REPEAT_INFINITE);
+                        kemanAnimatedDrawable.start();
+                        animatedLoaded = true;
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            if (!animatedLoaded) {
+                ObjectAnimator rot = ObjectAnimator.ofFloat(logo, "rotation", 0f, 360f);
+                rot.setDuration(8000L);
+                rot.setRepeatCount(ObjectAnimator.INFINITE);
+                rot.setInterpolator(new LinearInterpolator());
+
+                ObjectAnimator sx = ObjectAnimator.ofFloat(logo, "scaleX", 0.94f, 1.06f);
+                sx.setDuration(1400L);
+                sx.setRepeatCount(ObjectAnimator.INFINITE);
+                sx.setRepeatMode(ObjectAnimator.REVERSE);
+
+                ObjectAnimator sy = ObjectAnimator.ofFloat(logo, "scaleY", 0.94f, 1.06f);
+                sy.setDuration(1400L);
+                sy.setRepeatCount(ObjectAnimator.INFINITE);
+                sy.setRepeatMode(ObjectAnimator.REVERSE);
+
+                kemanFallbackAnimator = new AnimatorSet();
+                kemanFallbackAnimator.playTogether(rot, sx, sy);
+                kemanFallbackAnimator.start();
+            }
+        }
+        // Max fallback so the splash never blocks the user even on very slow mobile data
+        splashHandler.postDelayed(splashTimeoutRunnable, 9000L);
+    }
+
+    private void scheduleHideKemanSplash() {
+        if (splashDismissed || kemanSplashOverlay == null) return;
+        long elapsed = SystemClock.elapsedRealtime() - splashShownAtMs;
+        long minWait = Math.max(0L, 1200L - elapsed);
+        splashHandler.removeCallbacks(splashTimeoutRunnable);
+        splashHandler.postDelayed(this::hideKemanSplash, minWait);
+    }
+
+    private void hideKemanSplash() {
+        if (splashDismissed || kemanSplashOverlay == null) return;
+        splashDismissed = true;
+        splashHandler.removeCallbacks(splashTimeoutRunnable);
+        kemanSplashOverlay.animate()
+                .alpha(0f)
+                .setDuration(420L)
+                .withEndAction(() -> {
+                    kemanSplashOverlay.setVisibility(View.GONE);
+                    stopKemanSplashAnimations();
+                })
+                .start();
+    }
+
+    private void stopKemanSplashAnimations() {
+        try {
+            if (kemanAnimatedDrawable != null) {
+                kemanAnimatedDrawable.stop();
+                kemanAnimatedDrawable = null;
+            }
+            if (kemanFallbackAnimator != null) {
+                kemanFallbackAnimator.cancel();
+                kemanFallbackAnimator = null;
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void setupBackGestureHandler() {
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (webView != null && trustedOriginActive) {
+                    webView.evaluateJavascript(
+                            "(function(){try{return Boolean(window.__voxartHandleBack && window.__voxartHandleBack());}catch(e){return false;}})();",
+                            result -> {
+                                if ("true".equals(result)) {
+                                    return;
+                                }
+                                if (webView.canGoBack()) {
+                                    webView.goBack();
+                                } else {
+                                    setEnabled(false);
+                                    getOnBackPressedDispatcher().onBackPressed();
+                                    setEnabled(true);
+                                }
+                            }
+                    );
+                } else if (webView != null && webView.canGoBack()) {
+                    webView.goBack();
+                } else {
+                    setEnabled(false);
+                    getOnBackPressedDispatcher().onBackPressed();
+                    setEnabled(true);
+                }
+            }
+        });
+    }
+
+    @Override
+    protected void onDestroy() {
+        splashHandler.removeCallbacksAndMessages(null);
+        stopKemanSplashAnimations();
+        super.onDestroy();
     }
 
     @Override
@@ -170,6 +315,7 @@ public class MainActivity extends AppCompatActivity {
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
 
+        webView.setBackgroundColor(0xFF181825);
         webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
         webView.addJavascriptInterface(new BlobDownloadInterface(this), "AndroidBlobDownloader");
         webView.addJavascriptInterface(new IncomingShareInterface(this), "AndroidIncomingShare");
@@ -189,6 +335,7 @@ public class MainActivity extends AppCompatActivity {
                 trustedOriginActive = isTrustedAppUrl(url);
                 if (trustedOriginActive && !isCookieCheck) {
                     pageLoadedOnce = true;
+                    scheduleHideKemanSplash();
                     if (pendingShareMetaJson != null) {
                         notifyWebViewIncomingShare();
                     }
@@ -983,15 +1130,6 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    @SuppressWarnings("deprecation")
-    @Override
-    public void onBackPressed() {
-        if (webView.canGoBack()) {
-            webView.goBack();
-        } else {
-            super.onBackPressed();
-        }
-    }
 
     @SuppressWarnings("deprecation")
     private void applyNativeFullscreen(boolean enabled) {

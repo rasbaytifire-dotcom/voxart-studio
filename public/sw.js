@@ -2,7 +2,7 @@
  * VoxArt Studio - Service Worker for PWA Offline, Live Updates & Web Share Target
  */
 
-const CACHE_NAME = 'voxart-cache-v19-ridialart';
+const CACHE_NAME = 'voxart-cache-v20-ridialart';
 const SHARE_DB_NAME = 'voxart-share-db';
 const SHARE_DB_VERSION = 1;
 const SHARE_STORE_NAME = 'incoming_shares';
@@ -149,7 +149,72 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-First with Cache fallback strategy
+  const isHashedAsset =
+    /^\/assets\/.+-[A-Za-z0-9_-]{6,}\.(js|mjs|css|woff2?|png|jpe?g|webp|svg)$/.test(url.pathname);
+
+  // Cache-First for immutable hashed Vite bundles (instant repeat load even on slow 4G)
+  if (isHashedAsset) {
+    event.respondWith(
+      caches.match(event.request).then((cached) => {
+        if (cached) return cached;
+        return fetch(event.request).then((networkResponse) => {
+          if (networkResponse && networkResponse.status === 200) {
+            const clone = networkResponse.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone)).catch(() => {});
+          }
+          return networkResponse;
+        });
+      })
+    );
+    return;
+  }
+
+  // Navigation requests: Network-First with fast 5s timeout fallback to cached app shell
+  if (event.request.mode === 'navigate') {
+    event.respondWith(
+      (async () => {
+        const fetchWithTimeout = () =>
+          new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('network-timeout')), 5000);
+            fetch(event.request)
+              .then((resp) => {
+                clearTimeout(timer);
+                resolve(resp);
+              })
+              .catch((err) => {
+                clearTimeout(timer);
+                reject(err);
+              });
+          });
+
+        try {
+          const networkResponse = await fetchWithTimeout();
+          if (networkResponse && networkResponse.status === 200) {
+            const clone = networkResponse.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone)).catch(() => {});
+          }
+          return networkResponse;
+        } catch {
+          const cached =
+            (await caches.match(event.request)) ||
+            (await caches.match('/index.html')) ||
+            (await caches.match('/'));
+          if (cached) return cached;
+
+          return new Response(
+            '<!DOCTYPE html><html lang="fr"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>VoxArt Hors-ligne</title></head><body style="background:#181825;color:#cdd6f4;font-family:sans-serif;padding:2rem;text-align:center;"><h1>VoxArt Studio</h1><p>Connexion très lente ou absente. Vérifiez votre réseau puis rechargez.</p><button onclick="location.reload()" style="margin-top:1rem;padding:0.75rem 1.25rem;border-radius:0.75rem;border:none;background:#89b4fa;color:#11111b;font-weight:700;cursor:pointer;">Réessayer</button></body></html>',
+            {
+              status: 200,
+              headers: { 'Content-Type': 'text/html; charset=utf-8' }
+            }
+          );
+        }
+      })()
+    );
+    return;
+  }
+
+  // Other GET assets: Network-First with Cache fallback strategy
   event.respondWith(
     fetch(event.request)
       .then((networkResponse) => {
@@ -162,20 +227,6 @@ self.addEventListener('fetch', (event) => {
       .catch(async () => {
         const cached = await caches.match(event.request);
         if (cached) return cached;
-
-        if (event.request.mode === 'navigate') {
-          const fallback = await caches.match('/index.html') || await caches.match('/');
-          if (fallback) return fallback;
-
-          return new Response(
-            '<!DOCTYPE html><html lang="fr"><head><meta charset="UTF-8"><title>VoxArt Offline</title></head><body style="background:#181825;color:#cdd6f4;font-family:sans-serif;padding:2rem;text-align:center;"><h1>VoxArt Studio</h1><p>Application en mode hors-ligne. Reconnectez-vous pour actualiser.</p></body></html>',
-            {
-              status: 200,
-              headers: { 'Content-Type': 'text/html; charset=utf-8' }
-            }
-          );
-        }
-
         return new Response('Offline - asset not in cache', {
           status: 503,
           statusText: 'Service Unavailable (Offline)'
