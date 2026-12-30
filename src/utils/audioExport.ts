@@ -238,6 +238,13 @@ export interface AndroidBlobDownloaderBridge {
   isAppLockEnabled?: () => boolean;
   setAppLockEnabled?: (enabled: boolean) => boolean;
   authenticateNow?: () => void;
+  hasAllFilesAccess?: () => boolean;
+  requestAllFilesAccess?: () => void;
+  searchDeviceFiles?: (query: string) => string;
+  readDeviceTextFile?: (filePathOrUri: string) => string;
+  openDeviceFile?: (filePathOrUri: string, mimeType: string) => boolean;
+  saveTextToCustomFolder?: (textContent: string, fileName: string, folderRelativePath: string) => string;
+  saveBase64ToCustomFolder?: (base64Data: string, fileName: string, mimeType: string, folderRelativePath: string) => string;
 }
 
 export function getAndroidBlobDownloader(): AndroidBlobDownloaderBridge | null {

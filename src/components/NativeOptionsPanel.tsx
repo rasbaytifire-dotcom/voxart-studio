@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Smartphone,
   FolderSync,
@@ -8,6 +8,10 @@ import {
   Lock,
   Database,
   Trash2,
+  FolderSearch,
+  BookOpen,
+  RefreshCw,
+  CheckCircle2,
 } from 'lucide-react';
 import { getAndroidBlobDownloader } from '../utils/audioExport';
 import {
@@ -21,6 +25,15 @@ import {
   triggerHaptic,
 } from '../utils/nativeFeatures';
 import { clearRecentOfflineCache, getRecentOfflineStats } from '../utils/recentOfflineCache';
+import {
+  getKemanOfflineCacheStats,
+  syncKemanOfflineMemory,
+} from '../services/knowledgeRag';
+import {
+  hasDeviceSearchSupport,
+  hasPhoneAllFilesAccess,
+  requestPhoneAllFilesAccess,
+} from '../services/offlineKemanEngine';
 
 interface NativeOptionsPanelProps {
   onToast?: (message: string, type?: 'success' | 'info' | 'warning' | 'error') => void;
@@ -38,14 +51,36 @@ export const NativeOptionsPanel: React.FC<NativeOptionsPanelProps> = ({ onToast 
   const [cacheStats, setCacheStats] = useState<{ count: number; totalBytes: number }>(() =>
     getRecentOfflineStats()
   );
+  const [allFilesGranted, setAllFilesGranted] = useState<boolean>(() =>
+    hasPhoneAllFilesAccess()
+  );
+  const [kemanMemory, setKemanMemory] = useState<{ count: number; savedAt: number | null }>({
+    count: 0,
+    savedAt: null,
+  });
+  const [isSyncingKeman, setIsSyncingKeman] = useState(false);
 
   const isApk = Boolean(getAndroidBlobDownloader());
   const isNativeV15 = hasEnhancedNativeBridge();
+  const isNativeV16 = hasDeviceSearchSupport();
   const canLock = isApk && canUseNativeAppLock();
 
-  useEffect(() => {
+  const refreshNativeStatus = useCallback(() => {
     setCacheStats(getRecentOfflineStats());
+    setAllFilesGranted(hasPhoneAllFilesAccess());
+    void getKemanOfflineCacheStats().then(setKemanMemory).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    refreshNativeStatus();
+    const onResume = () => refreshNativeStatus();
+    window.addEventListener('focus', onResume);
+    window.addEventListener('voxart-android-resume', onResume);
+    return () => {
+      window.removeEventListener('focus', onResume);
+      window.removeEventListener('voxart-android-resume', onResume);
+    };
+  }, [refreshNativeStatus]);
 
   const updatePref = (patch: Partial<NativeFeaturePrefs>) => {
     const next = saveNativePrefs(patch);
@@ -74,6 +109,41 @@ export const NativeOptionsPanel: React.FC<NativeOptionsPanelProps> = ({ onToast 
       );
     } else {
       onToast?.('Impossible de modifier le verrouillage sur cet appareil.', 'error');
+    }
+  };
+
+  const handleRequestAllFiles = () => {
+    if (!isApk || !isNativeV16) {
+      onToast?.(
+        isApk
+          ? 'Mettez à jour l’APK Android (v1.6) pour activer l’accès complet aux dossiers.'
+          : 'Disponible uniquement dans l’application Android (APK).',
+        'info'
+      );
+      return;
+    }
+    triggerHaptic('light');
+    requestPhoneAllFilesAccess();
+  };
+
+  const handleSyncKemanMemory = async () => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      onToast?.('Connectez-vous à internet une fois pour mettre à jour la mémoire Keman AI.', 'warning');
+      return;
+    }
+    setIsSyncingKeman(true);
+    try {
+      const res = await syncKemanOfflineMemory();
+      setKemanMemory({ count: res.count, savedAt: res.savedAt });
+      triggerHaptic('success');
+      onToast?.(
+        `${res.count} fiche${res.count > 1 ? 's' : ''} Keman AI mémorisée${res.count > 1 ? 's' : ''} hors-ligne.`,
+        'success'
+      );
+    } catch {
+      onToast?.('Impossible de synchroniser la mémoire Keman AI pour le moment.', 'error');
+    } finally {
+      setIsSyncingKeman(false);
     }
   };
 
@@ -126,7 +196,7 @@ export const NativeOptionsPanel: React.FC<NativeOptionsPanelProps> = ({ onToast 
         </div>
         {isApk && (
           <span className="text-[10px] font-bold text-emerald-400">
-            {isNativeV15 ? 'APK 1.5 prêt' : 'APK détecté'}
+            {isNativeV16 ? 'APK 1.6 prêt' : isNativeV15 ? 'APK 1.5 prêt' : 'APK détecté'}
           </span>
         )}
       </div>
@@ -138,6 +208,71 @@ export const NativeOptionsPanel: React.FC<NativeOptionsPanelProps> = ({ onToast 
       </p>
 
       <div className="space-y-2">
+        <div className="w-full flex items-center justify-between gap-3 py-2.5 px-3 rounded-xl bg-[#11111b] border border-[#313244]">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <div className="mt-0.5 text-[#f59e0b] shrink-0">
+              <FolderSearch className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-[#cdd6f4] leading-snug">
+                Recherche Keman AI dans tous les dossiers du téléphone
+              </div>
+              <div className="text-[11px] text-[#a6adc8] leading-snug mt-0.5">
+                {allFilesGranted
+                  ? 'Accès complet actif : Keman AI peut lire vos écrits (.txt, .md, .srt, .json…) et retrouver vos médias dans tout le stockage, même sans internet.'
+                  : isApk
+                    ? 'Autorisez l’accès à tous les fichiers pour que Keman AI recherche vos notes, textes et documents dans tout le téléphone.'
+                    : 'Disponible dans l’application Android (APK 1.6+) pour explorer les dossiers du téléphone.'}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleRequestAllFiles}
+            className={`px-3 py-1.5 rounded-lg text-[11px] font-bold shrink-0 cursor-pointer flex items-center gap-1.5 ${
+              allFilesGranted
+                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                : 'bg-[#f59e0b] hover:bg-amber-400 text-[#11111b]'
+            }`}
+          >
+            {allFilesGranted ? (
+              <>
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>Autorisé</span>
+              </>
+            ) : (
+              <span>Autoriser</span>
+            )}
+          </button>
+        </div>
+
+        <div className="w-full flex items-center justify-between gap-3 py-2.5 px-3 rounded-xl bg-[#11111b] border border-[#313244]">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <div className="mt-0.5 text-[#89b4fa] shrink-0">
+              <BookOpen className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-[#cdd6f4] leading-snug">
+                Mémoire locale Keman AI (hors-ligne)
+              </div>
+              <div className="text-[11px] text-[#a6adc8] leading-snug mt-0.5">
+                {kemanMemory.count > 0
+                  ? `${kemanMemory.count} fiche${kemanMemory.count > 1 ? 's' : ''} culturelle${kemanMemory.count > 1 ? 's' : ''} disponible${kemanMemory.count > 1 ? 's' : ''} sans internet.`
+                  : 'Aucune fiche encore mise en cache. Synchronisez une fois en ligne pour répondre sans internet.'}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleSyncKemanMemory()}
+            disabled={isSyncingKeman}
+            className="px-3 py-1.5 rounded-lg bg-[#313244] hover:bg-[#45475a] text-[11px] font-bold text-[#cdd6f4] shrink-0 cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isSyncingKeman ? 'animate-spin' : ''}`} />
+            <span>{isSyncingKeman ? 'Sync...' : 'Synchroniser'}</span>
+          </button>
+        </div>
+
         <ToggleRow
           icon={<FolderSync className="w-4 h-4" />}
           title="Export automatique vers le téléphone"

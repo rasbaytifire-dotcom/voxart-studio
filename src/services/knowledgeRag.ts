@@ -91,7 +91,125 @@ interface CachedKnowledgeState {
 }
 
 const CACHE_TTL_MS = 30_000;
+const KEMAN_OFFLINE_DB_NAME = 'voxart_keman_offline_db';
+const KEMAN_OFFLINE_STORE = 'knowledge_store';
+const KEMAN_OFFLINE_KEY = 'indexed_chunks';
+const KEMAN_OFFLINE_META_KEY = 'voxart_keman_offline_meta';
+
 let knowledgeCache: CachedKnowledgeState | null = null;
+
+function openKemanOfflineDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('IndexedDB indisponible'));
+      return;
+    }
+    const req = indexedDB.open(KEMAN_OFFLINE_DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const dbRef = req.result;
+      if (!dbRef.objectStoreNames.contains(KEMAN_OFFLINE_STORE)) {
+        dbRef.createObjectStore(KEMAN_OFFLINE_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('Erreur IndexedDB Keman AI'));
+  });
+}
+
+async function saveKnowledgeChunksOffline(chunks: KnowledgeContextChunk[]): Promise<number> {
+  const savedAt = Date.now();
+  try {
+    const dbRef = await openKemanOfflineDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = dbRef.transaction(KEMAN_OFFLINE_STORE, 'readwrite');
+      const store = tx.objectStore(KEMAN_OFFLINE_STORE);
+      store.put({ chunks, savedAt }, KEMAN_OFFLINE_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    dbRef.close();
+  } catch {
+    // ignore storage errors
+  }
+  try {
+    localStorage.setItem(
+      KEMAN_OFFLINE_META_KEY,
+      JSON.stringify({ count: chunks.length, savedAt })
+    );
+  } catch {
+    // ignore quota
+  }
+  return savedAt;
+}
+
+async function loadKnowledgeChunksOffline(): Promise<{
+  chunks: KnowledgeContextChunk[];
+  savedAt: number | null;
+}> {
+  try {
+    const dbRef = await openKemanOfflineDb();
+    const record = await new Promise<{ chunks?: KnowledgeContextChunk[]; savedAt?: number } | null>(
+      (resolve, reject) => {
+        const tx = dbRef.transaction(KEMAN_OFFLINE_STORE, 'readonly');
+        const store = tx.objectStore(KEMAN_OFFLINE_STORE);
+        const req = store.get(KEMAN_OFFLINE_KEY);
+        req.onsuccess = () => resolve((req.result as any) || null);
+        req.onerror = () => reject(req.error);
+      }
+    );
+    dbRef.close();
+    if (record && Array.isArray(record.chunks)) {
+      return {
+        chunks: record.chunks,
+        savedAt: typeof record.savedAt === 'number' ? record.savedAt : null,
+      };
+    }
+  } catch {
+    // ignore IndexedDB fallback errors
+  }
+  return { chunks: [], savedAt: null };
+}
+
+export function getKemanOfflineMetaQuick(): { count: number; savedAt: number | null } {
+  try {
+    const raw = localStorage.getItem(KEMAN_OFFLINE_META_KEY);
+    if (!raw) return { count: 0, savedAt: null };
+    const parsed = JSON.parse(raw);
+    return {
+      count: typeof parsed?.count === 'number' ? parsed.count : 0,
+      savedAt: typeof parsed?.savedAt === 'number' ? parsed.savedAt : null,
+    };
+  } catch {
+    return { count: 0, savedAt: null };
+  }
+}
+
+export async function getKemanOfflineCacheStats(): Promise<{
+  count: number;
+  savedAt: number | null;
+}> {
+  if (knowledgeCache && knowledgeCache.chunks.length > 0) {
+    const quick = getKemanOfflineMetaQuick();
+    return {
+      count: knowledgeCache.chunks.length,
+      savedAt: quick.savedAt || knowledgeCache.fetchedAt,
+    };
+  }
+  const offline = await loadKnowledgeChunksOffline();
+  if (offline.chunks.length > 0) {
+    return { count: offline.chunks.length, savedAt: offline.savedAt };
+  }
+  return getKemanOfflineMetaQuick();
+}
+
+export async function syncKemanOfflineMemory(): Promise<{
+  count: number;
+  savedAt: number;
+}> {
+  const chunks = await loadKnowledgeChunks(true);
+  const savedAt = await saveKnowledgeChunksOffline(chunks);
+  return { count: chunks.length, savedAt };
+}
 
 export function invalidateKnowledgeCache(): void {
   knowledgeCache = null;
@@ -326,8 +444,19 @@ export async function loadKnowledgeChunks(forceRefresh = false): Promise<Knowled
     return knowledgeCache.chunks;
   }
 
-  if (!isCloudOnline()) {
-    return knowledgeCache?.chunks || [];
+  const networkOnline =
+    isCloudOnline() && (typeof navigator === 'undefined' || navigator.onLine !== false);
+
+  if (!networkOnline) {
+    if (knowledgeCache && knowledgeCache.chunks.length > 0) {
+      return knowledgeCache.chunks;
+    }
+    const offline = await loadKnowledgeChunksOffline();
+    if (offline.chunks.length > 0) {
+      knowledgeCache = { chunks: offline.chunks, fetchedAt: Date.now() };
+      return offline.chunks;
+    }
+    return [];
   }
 
   try {
@@ -368,10 +497,19 @@ export async function loadKnowledgeChunks(forceRefresh = false): Promise<Knowled
       chunks: items,
       fetchedAt: Date.now(),
     };
+    void saveKnowledgeChunksOffline(items);
     return items;
   } catch (err) {
     console.warn('Knowledge RAG fetch warning:', err);
-    return knowledgeCache?.chunks || [];
+    if (knowledgeCache && knowledgeCache.chunks.length > 0) {
+      return knowledgeCache.chunks;
+    }
+    const offline = await loadKnowledgeChunksOffline();
+    if (offline.chunks.length > 0) {
+      knowledgeCache = { chunks: offline.chunks, fetchedAt: Date.now() };
+      return offline.chunks;
+    }
+    return [];
   }
 }
 
@@ -421,7 +559,10 @@ export async function retrieveKnowledgeContext(
   }
 
   let queryEmbedding: number[] | null = null;
-  const hasRealEmbeddings = chunks.some((c) => !isFallbackUniformVector(c.embedding));
+  const canCallEmbedApi =
+    isCloudOnline() && (typeof navigator === 'undefined' || navigator.onLine !== false);
+  const hasRealEmbeddings =
+    canCallEmbedApi && chunks.some((c) => !isFallbackUniformVector(c.embedding));
 
   if (hasRealEmbeddings) {
     try {

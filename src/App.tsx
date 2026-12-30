@@ -9215,7 +9215,10 @@ ${item.text}`;
       {interfaceMode === 'classic' && (
         <AIAgentChat 
           currentText={text} 
+          currentAudioUrl={currentAudioUrl}
           apiKey={apiKey} 
+          library={library}
+          onSaveToLibrary={handleSaveAnyToLibrary}
           onOpenSettings={() => setCurrentView('settings')} 
           addToast={showToast} 
           onTransferToVocalStudio={handleTransferFromAgent}

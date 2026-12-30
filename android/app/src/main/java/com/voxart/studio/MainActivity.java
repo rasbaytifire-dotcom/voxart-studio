@@ -37,6 +37,7 @@ import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.util.Base64;
 import android.view.View;
 import android.view.Window;
@@ -70,6 +71,7 @@ import androidx.core.view.WindowInsetsControllerCompat;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -77,9 +79,16 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.lang.ref.WeakReference;
+import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -323,6 +332,16 @@ public class MainActivity extends AppCompatActivity {
         }
         if (webView != null) {
             webView.resumeTimers();
+            if (pageLoadedOnce && trustedOriginActive) {
+                webView.post(() -> {
+                    if (trustedOriginActive && webView != null) {
+                        webView.evaluateJavascript(
+                                "window.dispatchEvent(new Event('voxart-android-resume'));",
+                                null
+                        );
+                    }
+                });
+            }
         }
     }
 
@@ -1115,7 +1134,652 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public String getNativeCapabilitiesVersion() {
-            return "1.5.0";
+            return "1.6.1";
+        }
+
+        private boolean hasAllFilesAccessInternal() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                return Environment.isExternalStorageManager();
+            }
+            return ContextCompat.checkSelfPermission(activity, Manifest.permission.READ_EXTERNAL_STORAGE)
+                    == PackageManager.PERMISSION_GRANTED;
+        }
+
+        @JavascriptInterface
+        public boolean hasAllFilesAccess() {
+            if (!checkTrustedCaller()) return false;
+            return hasAllFilesAccessInternal();
+        }
+
+        @JavascriptInterface
+        public void requestAllFilesAccess() {
+            if (!checkTrustedCaller()) return;
+            activity.runOnUiThread(() -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    try {
+                        Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+                        intent.setData(Uri.parse("package:" + activity.getPackageName()));
+                        activity.startActivity(intent);
+                        return;
+                    } catch (Exception ignored) {
+                    }
+                    try {
+                        Intent fallback = new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
+                        activity.startActivity(fallback);
+                    } catch (Exception e) {
+                        Toast.makeText(activity, "Ouvrez Paramètres > Applications > VoxArt Studio > Autoriser l'accès à tous les fichiers.", Toast.LENGTH_LONG).show();
+                    }
+                } else {
+                    List<String> perms = new ArrayList<>();
+                    perms.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+                    if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+                        perms.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+                    }
+                    ActivityCompat.requestPermissions(activity, perms.toArray(new String[0]), PERMISSION_REQUEST_CODE);
+                }
+            });
+        }
+
+        private static String normalizeSearchText(String input) {
+            if (input == null) return "";
+            String nfd = Normalizer.normalize(input, Normalizer.Form.NFD);
+            return nfd.replaceAll("\\p{M}+", "").toLowerCase(Locale.ROOT);
+        }
+
+        private static String fileExtLower(String name) {
+            if (name == null) return "";
+            int dot = name.lastIndexOf('.');
+            if (dot < 0 || dot >= name.length() - 1) return "";
+            return name.substring(dot + 1).toLowerCase(Locale.ROOT);
+        }
+
+        private static boolean isReadableTextExt(String ext) {
+            return "txt".equals(ext) || "md".equals(ext) || "srt".equals(ext)
+                    || "vtt".equals(ext) || "json".equals(ext) || "csv".equals(ext)
+                    || "lrc".equals(ext) || "log".equals(ext);
+        }
+
+        private static String classifyKindFromExt(String ext) {
+            if (isReadableTextExt(ext)) return "text";
+            if ("mp3".equals(ext) || "wav".equals(ext) || "m4a".equals(ext)
+                    || "ogg".equals(ext) || "aac".equals(ext) || "flac".equals(ext)) return "audio";
+            if ("mp4".equals(ext) || "mov".equals(ext) || "webm".equals(ext)
+                    || "mkv".equals(ext) || "3gp".equals(ext)) return "video";
+            if ("jpg".equals(ext) || "jpeg".equals(ext) || "png".equals(ext)
+                    || "webp".equals(ext)) return "image";
+            if ("pdf".equals(ext)) return "document";
+            return "";
+        }
+
+        private static String readBoundedUtf8(InputStream is, int maxBytes) throws Exception {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int total = 0;
+            int read;
+            while (total < maxBytes && (read = is.read(buf, 0, Math.min(buf.length, maxBytes - total))) != -1) {
+                out.write(buf, 0, read);
+                total += read;
+            }
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        }
+
+        private static String extractSnippet(String rawText, List<String> tokens) {
+            if (rawText == null || rawText.trim().isEmpty()) return "";
+            String clean = rawText.replace('\r', ' ').replace('\n', ' ').replaceAll("\\s+", " ").trim();
+            String norm = normalizeSearchText(clean);
+            int matchPos = -1;
+            for (String t : tokens) {
+                int idx = norm.indexOf(t);
+                if (idx >= 0) {
+                    matchPos = idx;
+                    break;
+                }
+            }
+            if (matchPos < 0) {
+                return clean.length() > 220 ? clean.substring(0, 220) + "…" : clean;
+            }
+            int start = Math.max(0, matchPos - 70);
+            int end = Math.min(clean.length(), start + 230);
+            String slice = clean.substring(start, end);
+            return (start > 0 ? "…" : "") + slice + (end < clean.length() ? "…" : "");
+        }
+
+        @JavascriptInterface
+        public String searchDeviceFiles(String queryStr) {
+            if (!checkTrustedCaller()) {
+                return "{\"allFilesGranted\":false,\"scannedFiles\":0,\"results\":[]}";
+            }
+            final boolean allFilesGranted = hasAllFilesAccessInternal();
+            final String trimmedQuery = queryStr != null ? queryStr.trim() : "";
+            final String normQuery = normalizeSearchText(trimmedQuery);
+            final List<String> tokens = new ArrayList<>();
+            if (!normQuery.isEmpty()) {
+                for (String part : normQuery.split("[^a-z0-9]+")) {
+                    if (part.length() >= 2) {
+                        tokens.add(part);
+                    }
+                }
+                if (tokens.isEmpty() && normQuery.length() >= 1) {
+                    tokens.add(normQuery);
+                }
+            }
+
+            final Set<String> skipDirs = new HashSet<>(Arrays.asList(
+                    "android", ".thumbnails", ".trash", ".trashed", ".git",
+                    "node_modules", "__pycache__", ".cache", "cache"
+            ));
+
+            final List<JSONObject> matches = new ArrayList<>();
+            final Set<String> seenKeys = new HashSet<>();
+            final int[] scannedCount = new int[]{0};
+
+            File extRoot = null;
+            String rootCanonical = "";
+            try {
+                extRoot = Environment.getExternalStorageDirectory();
+                if (extRoot != null) {
+                    rootCanonical = extRoot.getCanonicalPath();
+                }
+            } catch (Exception ignored) {
+            }
+
+            final long deadlineMs = SystemClock.elapsedRealtime() + 2500L;
+            final int maxFilesToScan = 1800;
+
+            if (extRoot != null && extRoot.exists() && extRoot.canRead()) {
+                List<File> stack = new ArrayList<>();
+                stack.add(extRoot);
+                while (!stack.isEmpty()
+                        && scannedCount[0] < maxFilesToScan
+                        && SystemClock.elapsedRealtime() < deadlineMs) {
+                    File dir = stack.remove(stack.size() - 1);
+                    File[] children = dir.listFiles();
+                    if (children == null) continue;
+                    for (File f : children) {
+                        if (scannedCount[0] >= maxFilesToScan || SystemClock.elapsedRealtime() >= deadlineMs) {
+                            break;
+                        }
+                        String name = f.getName();
+                        if (name == null || name.isEmpty()) continue;
+                        if (f.isDirectory()) {
+                            String lowerDir = name.toLowerCase(Locale.ROOT);
+                            if (lowerDir.startsWith(".") || skipDirs.contains(lowerDir)) {
+                                continue;
+                            }
+                            stack.add(f);
+                            continue;
+                        }
+
+                        scannedCount[0]++;
+                        String ext = fileExtLower(name);
+                        String kind = classifyKindFromExt(ext);
+                        if (kind.isEmpty()) continue;
+
+                        String absPath = f.getAbsolutePath();
+                        String relPath = absPath;
+                        if (!rootCanonical.isEmpty() && absPath.startsWith(rootCanonical)) {
+                            relPath = absPath.substring(rootCanonical.length());
+                            if (relPath.startsWith(File.separator)) {
+                                relPath = relPath.substring(1);
+                            }
+                        }
+                        String normName = normalizeSearchText(name);
+                        String normRel = normalizeSearchText(relPath);
+
+                        double score = 0.0;
+                        if (tokens.isEmpty()) {
+                            score = 1.0 + Math.min(1.0, f.lastModified() / 1e13);
+                        } else {
+                            for (String t : tokens) {
+                                if (normName.contains(t)) score += 3.0;
+                                else if (normRel.contains(t)) score += 1.4;
+                            }
+                        }
+
+                        String snippet = "";
+                        boolean isText = isReadableTextExt(ext);
+                        if (isText && f.length() > 0 && f.length() <= 262144L) {
+                            try (FileInputStream fis = new FileInputStream(f)) {
+                                String body = readBoundedUtf8(fis, 65536);
+                                String normBody = normalizeSearchText(body);
+                                int bodyHits = 0;
+                                for (String t : tokens) {
+                                    if (normBody.contains(t)) {
+                                        bodyHits++;
+                                    }
+                                }
+                                if (bodyHits > 0) {
+                                    score += bodyHits * 2.5;
+                                    snippet = extractSnippet(body, tokens);
+                                } else if (score > 0 || tokens.isEmpty()) {
+                                    snippet = extractSnippet(body, Collections.emptyList());
+                                }
+                            } catch (Exception ignored) {
+                            }
+                        }
+
+                        if (score > 0.0) {
+                            try {
+                                String folderName = "";
+                                int slash = relPath.lastIndexOf('/');
+                                if (slash > 0) {
+                                    folderName = relPath.substring(0, slash);
+                                }
+                                JSONObject obj = new JSONObject();
+                                obj.put("name", name);
+                                obj.put("path", absPath);
+                                obj.put("uri", "");
+                                obj.put("relativePath", relPath);
+                                obj.put("folder", folderName);
+                                obj.put("ext", ext);
+                                obj.put("kind", kind);
+                                obj.put("mimeType", mimeFromExtension(name, "application/octet-stream"));
+                                obj.put("size", f.length());
+                                obj.put("lastModified", f.lastModified());
+                                obj.put("snippet", snippet);
+                                obj.put("score", Math.round(score * 100.0) / 100.0);
+                                obj.put("matchSource", "filesystem");
+                                seenKeys.add(normRel);
+                                matches.add(obj);
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
+                }
+            }
+
+            // MediaStore fallback / enrichment when allFiles not granted or few results found
+            if (!allFilesGranted || matches.size() < 8) {
+                Uri[] mediaCollections = new Uri[]{
+                        MediaStore.Files.getContentUri("external"),
+                        MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                };
+                String[] projection = new String[]{
+                        MediaStore.MediaColumns._ID,
+                        MediaStore.MediaColumns.DISPLAY_NAME,
+                        MediaStore.MediaColumns.MIME_TYPE,
+                        MediaStore.MediaColumns.SIZE,
+                        MediaStore.MediaColumns.DATE_MODIFIED,
+                        MediaStore.MediaColumns.RELATIVE_PATH
+                };
+                for (Uri collectionUri : mediaCollections) {
+                    if (matches.size() >= 36) break;
+                    try (Cursor cursor = activity.getContentResolver().query(
+                            collectionUri,
+                            projection,
+                            null,
+                            null,
+                            MediaStore.MediaColumns.DATE_MODIFIED + " DESC"
+                    )) {
+                        if (cursor == null) continue;
+                        int idIdx = cursor.getColumnIndex(MediaStore.MediaColumns._ID);
+                        int nameIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME);
+                        int mimeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE);
+                        int sizeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE);
+                        int modIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED);
+                        int relIdx = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH);
+                        int checked = 0;
+                        while (cursor.moveToNext() && checked < 450 && matches.size() < 36) {
+                            checked++;
+                            String name = nameIdx >= 0 ? cursor.getString(nameIdx) : null;
+                            if (name == null || name.isEmpty()) continue;
+                            String relFolder = relIdx >= 0 ? cursor.getString(relIdx) : "";
+                            if (relFolder == null) relFolder = "";
+                            String relPath = (relFolder + name).replace("//", "/");
+                            String dedupKey = normalizeSearchText(relPath);
+                            if (seenKeys.contains(dedupKey)) continue;
+
+                            String ext = fileExtLower(name);
+                            String kind = classifyKindFromExt(ext);
+                            if (kind.isEmpty()) continue;
+
+                            double score = 0.0;
+                            String normName = normalizeSearchText(name);
+                            String normRel = normalizeSearchText(relPath);
+                            if (tokens.isEmpty()) {
+                                score = 0.9;
+                            } else {
+                                for (String t : tokens) {
+                                    if (normName.contains(t)) score += 2.6;
+                                    else if (normRel.contains(t)) score += 1.2;
+                                }
+                            }
+                            if (score <= 0.0) continue;
+
+                            long id = idIdx >= 0 ? cursor.getLong(idIdx) : -1L;
+                            String itemUri = id >= 0 ? Uri.withAppendedPath(collectionUri, String.valueOf(id)).toString() : "";
+                            String mime = mimeIdx >= 0 ? cursor.getString(mimeIdx) : "";
+                            if (mime == null || mime.isEmpty()) {
+                                mime = mimeFromExtension(name, "application/octet-stream");
+                            }
+                            long size = sizeIdx >= 0 ? cursor.getLong(sizeIdx) : 0L;
+                            long modSec = modIdx >= 0 ? cursor.getLong(modIdx) : 0L;
+
+                            String snippet = "";
+                            if (isReadableTextExt(ext) && size > 0 && size <= 262144L && !itemUri.isEmpty()) {
+                                try (InputStream is = activity.getContentResolver().openInputStream(Uri.parse(itemUri))) {
+                                    if (is != null) {
+                                        String body = readBoundedUtf8(is, 32768);
+                                        snippet = extractSnippet(body, tokens);
+                                    }
+                                } catch (Exception ignored) {
+                                }
+                            }
+
+                            JSONObject obj = new JSONObject();
+                            obj.put("name", name);
+                            obj.put("path", "");
+                            obj.put("uri", itemUri);
+                            obj.put("relativePath", relPath);
+                            obj.put("folder", relFolder.replaceAll("/$", ""));
+                            obj.put("ext", ext);
+                            obj.put("kind", kind);
+                            obj.put("mimeType", mime);
+                            obj.put("size", size);
+                            obj.put("lastModified", modSec * 1000L);
+                            obj.put("snippet", snippet);
+                            obj.put("score", Math.round(score * 100.0) / 100.0);
+                            obj.put("matchSource", "mediastore");
+                            seenKeys.add(dedupKey);
+                            matches.add(obj);
+                        }
+                    } catch (SecurityException ignored) {
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+
+            Collections.sort(matches, new Comparator<JSONObject>() {
+                @Override
+                public int compare(JSONObject a, JSONObject b) {
+                    double sa = a.optDouble("score", 0.0);
+                    double sb = b.optDouble("score", 0.0);
+                    int cmp = Double.compare(sb, sa);
+                    if (cmp != 0) return cmp;
+                    return Long.compare(b.optLong("lastModified", 0L), a.optLong("lastModified", 0L));
+                }
+            });
+
+            JSONArray outArr = new JSONArray();
+            int limitCount = Math.min(18, matches.size());
+            for (int i = 0; i < limitCount; i++) {
+                outArr.put(matches.get(i));
+            }
+
+            try {
+                JSONObject res = new JSONObject();
+                res.put("allFilesGranted", allFilesGranted);
+                res.put("scannedFiles", scannedCount[0]);
+                res.put("results", outArr);
+                return res.toString();
+            } catch (Exception e) {
+                return "{\"allFilesGranted\":" + allFilesGranted + ",\"scannedFiles\":0,\"results\":[]}";
+            }
+        }
+
+        @JavascriptInterface
+        public String readDeviceTextFile(String filePathOrUri) {
+            if (!checkTrustedCaller() || filePathOrUri == null || filePathOrUri.trim().isEmpty()) {
+                return "";
+            }
+            String target = filePathOrUri.trim();
+            try {
+                if (target.startsWith("content://")) {
+                    try (InputStream is = activity.getContentResolver().openInputStream(Uri.parse(target))) {
+                        if (is == null) return "";
+                        return readBoundedUtf8(is, 131072);
+                    }
+                }
+                File extRoot = Environment.getExternalStorageDirectory();
+                if (extRoot == null) return "";
+                String rootCanonical = extRoot.getCanonicalPath();
+                File f = new File(target);
+                String targetCanonical = f.getCanonicalPath();
+                if (!targetCanonical.startsWith(rootCanonical + File.separator)) {
+                    return "";
+                }
+                if (!f.exists() || !f.isFile() || !f.canRead()) {
+                    return "";
+                }
+                try (FileInputStream fis = new FileInputStream(f)) {
+                    return readBoundedUtf8(fis, 131072);
+                }
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public boolean openDeviceFile(String filePathOrUri, String mimeType) {
+            if (!checkTrustedCaller() || filePathOrUri == null || filePathOrUri.trim().isEmpty()) {
+                return false;
+            }
+            final String target = filePathOrUri.trim();
+            final String cleanMime = (mimeType != null && !mimeType.trim().isEmpty()) ? mimeType.trim() : "*/*";
+            try {
+                if (target.startsWith("content://")) {
+                    final Uri contentUri = Uri.parse(target);
+                    activity.runOnUiThread(() -> activity.openSavedUri(contentUri, cleanMime));
+                    return true;
+                }
+                File extRoot = Environment.getExternalStorageDirectory();
+                if (extRoot == null) return false;
+                String rootCanonical = extRoot.getCanonicalPath();
+                File f = new File(target);
+                String targetCanonical = f.getCanonicalPath();
+                if (!targetCanonical.startsWith(rootCanonical + File.separator) || !f.exists() || !f.isFile()) {
+                    return false;
+                }
+                final Uri fileUri = FileProvider.getUriForFile(
+                        context,
+                        context.getPackageName() + ".fileprovider",
+                        f
+                );
+                activity.runOnUiThread(() -> activity.openSavedUri(fileUri, cleanMime));
+                return true;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        private String sanitizeCustomRelativeFolder(String rawFolder, String mimeType) {
+            String trimmed = rawFolder != null ? rawFolder.trim().replace('\\', '/') : "";
+            if (trimmed.isEmpty()) {
+                if (mimeType != null && mimeType.startsWith("audio/")) {
+                    return "Music/VoxArt";
+                }
+                return "Documents/VoxArt";
+            }
+            String[] rawParts = trimmed.split("/");
+            List<String> cleanParts = new ArrayList<>();
+            for (int i = 0; i < rawParts.length; i++) {
+                String seg = sanitizePathSegment(rawParts[i]);
+                if (seg.isEmpty() || ".".equals(seg) || "..".equals(seg)) continue;
+                if (i == 0) {
+                    String normFirst = normalizeSearchText(seg);
+                    if ("telechargements".equals(normFirst) || "telechargement".equals(normFirst) || "downloads".equals(normFirst)) {
+                        seg = Environment.DIRECTORY_DOWNLOADS;
+                    } else if ("musique".equals(normFirst) || "musiques".equals(normFirst) || "audio".equals(normFirst) || "audios".equals(normFirst)) {
+                        seg = Environment.DIRECTORY_MUSIC;
+                    } else if ("videos".equals(normFirst) || "video".equals(normFirst)) {
+                        seg = Environment.DIRECTORY_MOVIES;
+                    } else if ("images".equals(normFirst) || "image".equals(normFirst) || "galerie".equals(normFirst) || "photos".equals(normFirst)) {
+                        seg = Environment.DIRECTORY_PICTURES;
+                    } else if ("documents".equals(normFirst) || "document".equals(normFirst) || "docs".equals(normFirst)) {
+                        seg = Environment.DIRECTORY_DOCUMENTS;
+                    }
+                }
+                cleanParts.add(seg);
+            }
+            if (cleanParts.isEmpty()) {
+                return mimeType != null && mimeType.startsWith("audio/") ? "Music/VoxArt" : "Documents/VoxArt";
+            }
+            return String.join("/", cleanParts);
+        }
+
+        private String saveBytesToCustomFolderInternal(byte[] bytes, String fileName, String mimeType, String folderRelativePath) {
+            if (bytes == null) {
+                return "{\"ok\":false,\"error\":\"Données vides.\"}";
+            }
+            try {
+                String cleanMime = mimeFromExtension(fileName, mimeType);
+                String safeName = sanitizePathSegment(ensureNonBinFileName(fileName, cleanMime));
+                if (safeName.isEmpty()) {
+                    safeName = "VoxArt_Document" + extensionFromMime(cleanMime);
+                }
+                String cleanFolder = sanitizeCustomRelativeFolder(folderRelativePath, cleanMime);
+
+                // Direct filesystem write when All-Files Access is granted (or Android <= 9)
+                if (hasAllFilesAccessInternal() || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    File extRoot = Environment.getExternalStorageDirectory();
+                    if (extRoot != null) {
+                        String rootCanonical = extRoot.getCanonicalPath();
+                        File targetDir = new File(extRoot, cleanFolder);
+                        if (!targetDir.exists()) {
+                            targetDir.mkdirs();
+                        }
+                        File outFile = new File(targetDir, safeName);
+                        String targetCanonical = outFile.getCanonicalPath();
+                        if (!targetCanonical.startsWith(rootCanonical + File.separator)) {
+                            return "{\"ok\":false,\"error\":\"Dossier cible non autorisé.\"}";
+                        }
+                        try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                            fos.write(bytes);
+                        }
+                        MediaScannerConnection.scanFile(
+                                context,
+                                new String[]{ outFile.getAbsolutePath() },
+                                new String[]{ cleanMime },
+                                null
+                        );
+                        String relPath = cleanFolder + "/" + safeName;
+                        if (activity != null) {
+                            try {
+                                Uri fileUri = FileProvider.getUriForFile(
+                                        context,
+                                        context.getPackageName() + ".fileprovider",
+                                        outFile
+                                );
+                                activity.recordAndNotifySavedFile(fileUri, safeName, cleanMime, relPath);
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        JSONObject ok = new JSONObject();
+                        ok.put("ok", true);
+                        ok.put("path", outFile.getAbsolutePath());
+                        ok.put("relativePath", relPath);
+                        ok.put("savedLocation", relPath);
+                        ok.put("mimeType", cleanMime);
+                        return ok.toString();
+                    }
+                }
+
+                // Scoped MediaStore fallback on Android 10+ when All-Files is not yet granted
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    String scopedRel = cleanFolder;
+                    boolean isSupportedScopedRoot =
+                            scopedRel.startsWith(Environment.DIRECTORY_DOWNLOADS)
+                            || scopedRel.startsWith(Environment.DIRECTORY_DOCUMENTS)
+                            || scopedRel.startsWith(Environment.DIRECTORY_MUSIC)
+                            || scopedRel.startsWith(Environment.DIRECTORY_PICTURES)
+                            || scopedRel.startsWith(Environment.DIRECTORY_MOVIES);
+                    if (!isSupportedScopedRoot) {
+                        scopedRel = (cleanMime.startsWith("audio/") ? Environment.DIRECTORY_MUSIC : Environment.DIRECTORY_DOCUMENTS)
+                                + "/" + scopedRel;
+                    }
+
+                    Uri collection = cleanMime.startsWith("audio/")
+                            ? MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                            : cleanMime.startsWith("video/")
+                                ? MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                                : cleanMime.startsWith("image/")
+                                    ? MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                                    : MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeName);
+                    values.put(MediaStore.MediaColumns.MIME_TYPE, cleanMime);
+                    values.put(MediaStore.MediaColumns.RELATIVE_PATH, scopedRel);
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+
+                    Uri uri = context.getContentResolver().insert(collection, values);
+                    if (uri != null) {
+                        try (OutputStream out = context.getContentResolver().openOutputStream(uri)) {
+                            if (out == null) {
+                                context.getContentResolver().delete(uri, null, null);
+                                return "{\"ok\":false,\"error\":\"Flux d'écriture indisponible.\"}";
+                            }
+                            out.write(bytes);
+                        }
+                        values.clear();
+                        values.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                        context.getContentResolver().update(uri, values, null, null);
+
+                        String relPath = scopedRel + "/" + safeName;
+                        if (activity != null) {
+                            activity.recordAndNotifySavedFile(uri, safeName, cleanMime, relPath);
+                        }
+                        JSONObject ok = new JSONObject();
+                        ok.put("ok", true);
+                        ok.put("path", "");
+                        ok.put("uri", uri.toString());
+                        ok.put("relativePath", relPath);
+                        ok.put("savedLocation", relPath);
+                        ok.put("mimeType", cleanMime);
+                        return ok.toString();
+                    }
+                }
+
+                String savedLabel = writeStreamToStorage(null, bytes, safeName, cleanMime, "downloads", cleanFolder);
+                JSONObject ok = new JSONObject();
+                ok.put("ok", true);
+                ok.put("path", "");
+                ok.put("relativePath", savedLabel);
+                ok.put("savedLocation", savedLabel);
+                ok.put("mimeType", cleanMime);
+                return ok.toString();
+            } catch (Exception e) {
+                try {
+                    JSONObject err = new JSONObject();
+                    err.put("ok", false);
+                    err.put("error", e.getMessage() != null ? e.getMessage() : "Erreur d'écriture.");
+                    return err.toString();
+                } catch (Exception ignored) {
+                    return "{\"ok\":false,\"error\":\"Erreur d'écriture.\"}";
+                }
+            }
+        }
+
+        @JavascriptInterface
+        public String saveTextToCustomFolder(String textContent, String fileName, String folderRelativePath) {
+            if (!checkTrustedCaller()) {
+                return "{\"ok\":false,\"error\":\"Origine non autorisée.\"}";
+            }
+            byte[] bytes = (textContent != null ? textContent : "").getBytes(StandardCharsets.UTF_8);
+            String targetName = (fileName != null && !fileName.trim().isEmpty()) ? fileName.trim() : "VoxArt_Note.txt";
+            if (!targetName.contains(".")) {
+                targetName = targetName + ".txt";
+            }
+            return saveBytesToCustomFolderInternal(bytes, targetName, "text/plain; charset=utf-8", folderRelativePath);
+        }
+
+        @JavascriptInterface
+        public String saveBase64ToCustomFolder(String base64Data, String fileName, String mimeType, String folderRelativePath) {
+            if (!checkTrustedCaller()) {
+                return "{\"ok\":false,\"error\":\"Origine non autorisée.\"}";
+            }
+            if (base64Data == null || base64Data.trim().isEmpty()) {
+                return "{\"ok\":false,\"error\":\"Contenu vide.\"}";
+            }
+            String cleanBase64 = base64Data;
+            int commaIdx = base64Data.indexOf(",");
+            if (commaIdx >= 0) {
+                cleanBase64 = base64Data.substring(commaIdx + 1);
+            }
+            byte[] bytes = Base64.decode(cleanBase64, Base64.DEFAULT);
+            return saveBytesToCustomFolderInternal(bytes, fileName, mimeType, folderRelativePath);
         }
 
         @JavascriptInterface
@@ -1611,8 +2275,14 @@ public class MainActivity extends AppCompatActivity {
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
             needed.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
         }
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2) {
+            needed.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             needed.add(Manifest.permission.POST_NOTIFICATIONS);
+            needed.add(Manifest.permission.READ_MEDIA_AUDIO);
+            needed.add(Manifest.permission.READ_MEDIA_VIDEO);
+            needed.add(Manifest.permission.READ_MEDIA_IMAGES);
         }
 
         List<String> toRequest = new ArrayList<>();

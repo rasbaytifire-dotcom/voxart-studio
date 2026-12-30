@@ -8,11 +8,25 @@ import {
   Bot, Send, Sparkles, Image as ImageIcon, Film, Music, Volume2, 
   Save, Copy, Check, RefreshCw, Paperclip, X, Mic, RotateCcw,
   Square, Settings, FolderPlus, BookOpen, ThumbsUp, ThumbsDown, MessageSquarePlus, LogIn, LogOut,
-  Globe, ExternalLink
+  Globe, ExternalLink, FolderSearch, WifiOff, FileText, Unlock
 } from 'lucide-react';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { authFetch, apiAuthStore, safeJsonResponse } from '../services/apiAuth';
-import { retrieveKnowledgeContext } from '../services/knowledgeRag';
+import { loadKnowledgeChunks, retrieveKnowledgeContext } from '../services/knowledgeRag';
+import {
+  answerWithOfflineKeman,
+  gatherLocalDocumentsForOnlineChat,
+  hasDeviceSearchSupport,
+  hasPhoneAllFilesAccess,
+  isNaturalDocumentSearchOrReadQuery,
+  openPhoneFile,
+  readPhoneDocumentText,
+  requestPhoneAllFilesAccess,
+  tryExecuteChatSaveCommand,
+  type LocalDocumentPromptContext,
+  type OfflineDeviceFileResult,
+  type OfflineKemanTrace,
+} from '../services/offlineKemanEngine';
 import { useFirebaseAuth } from '../firebase';
 import { submitKemanFeedback, submitKnowledgeProposal } from '../services/kemanModeration';
 import { KEMAN_SEAL_IMAGE_URL, KEMAN_SEAL_ANIMATED_GIF_URL } from '../utils/kemanSeal';
@@ -50,6 +64,7 @@ interface ChatMessage {
   content: string;
   attachment?: KemanMediaAttachment;
   agentTrace?: AgentTraceInfo;
+  offlineTrace?: OfflineKemanTrace;
 }
 
 interface UnifiedStudioWorkspaceProps {
@@ -78,6 +93,7 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
   library,
   onSaveToLibrary,
   isGenerating,
+  currentAudioUrl,
   onSpeakText,
   onTransferToVocalStudio,
   onSwitchToStudio
@@ -116,6 +132,34 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
   const [correctionNote, setCorrectionNote] = useState('');
   const [alsoProposeCard, setAlsoProposeCard] = useState(true);
   const [isSubmittingFeedback, setIsSubmittingFeedback] = useState(false);
+  const [isOffline, setIsOffline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine === false : false
+  );
+  const [allFilesGranted, setAllFilesGranted] = useState<boolean>(() =>
+    hasPhoneAllFilesAccess()
+  );
+  const hasApkSearch = hasDeviceSearchSupport();
+
+  useEffect(() => {
+    const syncNetworkAndPerms = () => {
+      setIsOffline(typeof navigator !== 'undefined' ? navigator.onLine === false : false);
+      setAllFilesGranted(hasPhoneAllFilesAccess());
+    };
+    syncNetworkAndPerms();
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+      void loadKnowledgeChunks().catch(() => {});
+    }
+    window.addEventListener('online', syncNetworkAndPerms);
+    window.addEventListener('offline', syncNetworkAndPerms);
+    window.addEventListener('focus', syncNetworkAndPerms);
+    window.addEventListener('voxart-android-resume', syncNetworkAndPerms);
+    return () => {
+      window.removeEventListener('online', syncNetworkAndPerms);
+      window.removeEventListener('offline', syncNetworkAndPerms);
+      window.removeEventListener('focus', syncNetworkAndPerms);
+      window.removeEventListener('voxart-android-resume', syncNetworkAndPerms);
+    };
+  }, []);
 
   const toggleKnowledgeBase = () => {
     setUseKnowledgeBase(prev => {
@@ -358,6 +402,84 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
     }
   };
 
+  const getLatestOfflineDeviceFiles = (): OfflineDeviceFileResult[] => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const files = messages[i]?.offlineTrace?.deviceFiles;
+      if (Array.isArray(files) && files.length > 0) {
+        return files;
+      }
+    }
+    return [];
+  };
+
+  const runLocalOfflineSearch = async (
+    queryText: string,
+    historyMessages: ChatMessage[],
+    reason: 'offline' | 'network_fallback' = 'offline'
+  ) => {
+    const offlineResult = await answerWithOfflineKeman({
+      query: queryText,
+      library,
+      useKnowledgeBase,
+      protocolStep,
+      reason,
+      previousDeviceFiles: getLatestOfflineDeviceFiles(),
+    });
+    setAllFilesGranted(offlineResult.offlineTrace.allFilesGranted);
+    setMessages([
+      ...historyMessages,
+      {
+        role: 'model',
+        content: offlineResult.reply,
+        agentTrace: offlineResult.agentTrace,
+        offlineTrace: offlineResult.offlineTrace,
+      },
+    ]);
+  };
+
+  const handleSearchPhoneFoldersClick = async () => {
+    const q = input.trim();
+    if (!q && !hasApkSearch) {
+      addToast('Écrivez un mot-clé (ex: poème, conte, Dakar…) pour fouiller votre mémoire locale et vos projets.', 'info');
+      textareaRef.current?.focus();
+      return;
+    }
+    const userMessage: ChatMessage = {
+      role: 'user',
+      content: q ? `Rechercher dans mes dossiers & mémoire : ${q}` : 'Rechercher mes documents récents sur le téléphone',
+    };
+    const nextMessages = [...messages, userMessage];
+    setMessages(nextMessages);
+    if (q) setInput('');
+    setIsLoading(true);
+    try {
+      await runLocalOfflineSearch(q, nextMessages, 'offline');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleImportDeviceFile = (file: OfflineDeviceFileResult, toStudio: boolean) => {
+    if (file.kind !== 'text') {
+      const opened = openPhoneFile(file);
+      if (!opened) {
+        addToast('Impossible d’ouvrir ce fichier directement.', 'error');
+      }
+      return;
+    }
+    const textBody = readPhoneDocumentText(file).trim();
+    if (!textBody) {
+      addToast('Lecture impossible. Vérifiez l’autorisation "Tous les dossiers" ou que le fichier est en UTF-8.', 'error');
+      return;
+    }
+    if (toStudio) {
+      handleTransfer(textBody);
+      return;
+    }
+    const cleanTitle = file.name.replace(/\.[^.]+$/, '') || 'Document_Telephone';
+    openSaveDialog(cleanTitle, textBody, 'texts');
+  };
+
   const handleSend = async (textToSend?: string) => {
     const query = (textToSend !== undefined ? textToSend : input).trim();
     if ((!query && !attachment) || isLoading) return;
@@ -373,6 +495,43 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
     if (textToSend === undefined) setInput('');
     setAttachment(null);
     setIsLoading(true);
+
+    // 1. Direct natural-language save command ("sauvegarde ce texte/audio dans ...")
+    if (query && !attachment) {
+      try {
+        const saveOutcome = await tryExecuteChatSaveCommand({
+          query,
+          messages,
+          currentText,
+          currentAudioUrl,
+          library,
+          onSaveToLibrary,
+        });
+        if (saveOutcome.handled && saveOutcome.reply) {
+          setMessages([
+            ...newMessages,
+            {
+              role: 'model',
+              content: saveOutcome.reply,
+              ...(saveOutcome.offlineTrace ? { offlineTrace: saveOutcome.offlineTrace } : {}),
+            },
+          ]);
+          setIsLoading(false);
+          return;
+        }
+      } catch {
+        // continue normal flow if save helper throws
+      }
+    }
+
+    if ((typeof navigator !== 'undefined' && navigator.onLine === false) && !attachment) {
+      try {
+        await runLocalOfflineSearch(query, newMessages, 'offline');
+      } finally {
+        setIsLoading(false);
+      }
+      return;
+    }
 
     const effectiveKey = (apiKey && apiKey.trim()) || apiAuthStore.getKey();
 
@@ -400,6 +559,37 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
         }
       }
 
+      let localDocumentsContext: LocalDocumentPromptContext[] = [];
+      let attachedOfflineTrace: OfflineKemanTrace | undefined;
+      if (query && !attachment && isNaturalDocumentSearchOrReadQuery(query)) {
+        try {
+          const docBundle = await gatherLocalDocumentsForOnlineChat(
+            query,
+            library,
+            getLatestOfflineDeviceFiles()
+          );
+          localDocumentsContext = docBundle.localDocuments;
+          setAllFilesGranted(docBundle.allFilesGranted);
+          if (
+            docBundle.deviceFiles.length > 0 ||
+            docBundle.libraryMatches.length > 0 ||
+            (docBundle.isApkBridge && !docBundle.allFilesGranted)
+          ) {
+            attachedOfflineTrace = {
+              isOfflineReply: true,
+              allFilesGranted: docBundle.allFilesGranted,
+              isApkBridge: docBundle.isApkBridge,
+              scannedDeviceFiles: docBundle.deviceFiles.length,
+              deviceFiles: docBundle.deviceFiles,
+              libraryMatches: docBundle.libraryMatches,
+              ragMatches: [],
+            };
+          }
+        } catch {
+          localDocumentsContext = [];
+        }
+      }
+
       const res = await authFetch('/api/chat', {
         method: 'POST',
         headers: {
@@ -409,6 +599,7 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
           messages: newMessages,
           currentText: currentText,
           knowledgeContext,
+          localDocumentsContext,
           enableWebSearch,
           protocolStep,
           apiKey: effectiveKey
@@ -426,13 +617,24 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
           role: 'model',
           content: data.reply,
           agentTrace: data.agentTrace,
+          ...(attachedOfflineTrace ? { offlineTrace: attachedOfflineTrace } : {}),
         }
       ]);
     } catch (err: any) {
       console.error("Chat error:", err);
-      const rawMsg = err.message || "Impossible de joindre l'agent IA.";
+      const rawMsg = err?.message || "Impossible de joindre l'agent IA.";
       const isQuota = rawMsg.includes("quota") || rawMsg.includes("RESOURCE_EXHAUSTED") || rawMsg.includes("429");
-      
+      const isOfflineOrNetwork =
+        (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+        err?.name === 'TypeError' ||
+        /failed to fetch|networkerror|network request failed|impossible de joindre|connexion|offline|internet/i.test(rawMsg);
+
+      if (isOfflineOrNetwork && !attachment && query) {
+        await runLocalOfflineSearch(query, newMessages, 'network_fallback');
+        addToast('Mode hors-ligne : recherche effectuée dans la mémoire locale et le téléphone.', 'info');
+        return;
+      }
+
       const displayMsg = isQuota
         ? "⚠️ Le quota journalier gratuit de l'API Google Gemini est temporairement atteint. Vous pouvez renseigner votre propre clé API Gemini (gratuite sur aistudio.google.com) dans les Paramètres pour continuer immédiatement sans limite."
         : `Désolé, une erreur est survenue: ${rawMsg}`;
@@ -551,6 +753,12 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
           <div>
             <span className="text-xs font-bold text-[#cdd6f4]">Keman AI</span>
             <span className="text-[10px] text-[#a6adc8] ml-2 font-mono">par RidiaLArt</span>
+            {isOffline && (
+              <span className="ml-2 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/35 text-[10px] font-bold">
+                <WifiOff className="w-2.5 h-2.5" />
+                Hors-ligne
+              </span>
+            )}
           </div>
         </div>
 
@@ -601,6 +809,17 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
           >
             <Globe className="w-3.5 h-3.5" />
             <span>{enableWebSearch ? 'Web ON' : 'Web OFF'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleSearchPhoneFoldersClick()}
+            className="px-2 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25 transition-all"
+            title={hasApkSearch
+              ? 'Rechercher hors-ligne dans tous les dossiers du téléphone, vos projets et la mémoire Keman AI'
+              : 'Rechercher hors-ligne dans vos projets VoxArt et la mémoire locale Keman AI'}
+          >
+            <FolderSearch className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">Dossiers</span>
           </button>
           {onSwitchToStudio && (
              <button
@@ -811,6 +1030,117 @@ export const UnifiedStudioWorkspace: React.FC<UnifiedStudioWorkspaceProps> = ({
                       </button>
                     )}
                   </div>
+
+                  {/* Résultats locaux hors-ligne (dossiers du téléphone & projets) */}
+                  {msg.role === 'model' && msg.offlineTrace && (
+                    <div className="p-2.5 rounded-xl bg-[#181825] border border-amber-500/30 space-y-2 text-[11px]">
+                      {msg.offlineTrace.isApkBridge && !allFilesGranted && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg bg-amber-500/10 border border-amber-500/30">
+                          <span className="text-amber-200 text-[11px]">
+                            Autorisez l&apos;accès à tous les dossiers pour lire vos écrits partout sur le téléphone.
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              requestPhoneAllFilesAccess();
+                              addToast('Activez "Autoriser l’accès à tous les fichiers" puis revenez dans VoxArt.', 'info');
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#11111b] font-bold text-[10px] shrink-0"
+                          >
+                            <Unlock className="w-3 h-3" />
+                            <span>Autoriser tous les dossiers</span>
+                          </button>
+                        </div>
+                      )}
+
+                      {msg.offlineTrace.deviceFiles.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="text-[10px] font-bold text-amber-300 uppercase tracking-wide">
+                            Fichiers trouvés sur le téléphone ({msg.offlineTrace.deviceFiles.length})
+                          </div>
+                          {msg.offlineTrace.deviceFiles.slice(0, 8).map((df, dIdx) => (
+                            <div
+                              key={`${df.relativePath}_${dIdx}`}
+                              className="p-2 rounded-lg bg-[#11111b] border border-[#313244] space-y-1"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <FileText className="w-3.5 h-3.5 text-[#89b4fa] shrink-0" />
+                                  <span className="font-bold text-[#cdd6f4] truncate">{df.name}</span>
+                                </div>
+                                <span className="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded bg-[#1e1e2e] text-[#a6adc8] shrink-0">
+                                  {df.ext || df.kind}
+                                </span>
+                              </div>
+                              <div className="text-[10px] text-[#6c7086] truncate">
+                                {df.relativePath}
+                              </div>
+                              {df.snippet && (
+                                <div className="text-[10px] text-[#a6adc8] italic line-clamp-2">
+                                  « {df.snippet} »
+                                </div>
+                              )}
+                              <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                                {df.kind === 'text' && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleImportDeviceFile(df, false)}
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#a6e3a1]/20 hover:bg-[#a6e3a1]/30 text-[#a6e3a1] border border-[#a6e3a1]/30 text-[10px] font-bold"
+                                    >
+                                      <FolderPlus className="w-3 h-3" />
+                                      <span>Importer dans un projet</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleImportDeviceFile(df, true)}
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#89b4fa]/20 hover:bg-[#89b4fa]/30 text-[#89b4fa] border border-[#89b4fa]/30 text-[10px] font-bold"
+                                    >
+                                      <Mic className="w-3 h-3" />
+                                      <span>Studio Vocal</span>
+                                    </button>
+                                  </>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => openPhoneFile(df)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#313244] hover:bg-[#45475a] text-[#cdd6f4] text-[10px] font-semibold"
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                  <span>Ouvrir</span>
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {msg.offlineTrace.libraryMatches.some((m) => m.category === 'texts' && m.data) && (
+                        <div className="space-y-1">
+                          <div className="text-[10px] font-bold text-[#89b4fa] uppercase tracking-wide">
+                            Scripts VoxArt trouvés
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {msg.offlineTrace.libraryMatches
+                              .filter((m) => m.category === 'texts' && m.data)
+                              .slice(0, 4)
+                              .map((m, mIdx) => (
+                                <button
+                                  key={`${m.project}_${m.name}_${mIdx}`}
+                                  type="button"
+                                  onClick={() => handleTransfer(m.data)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#89b4fa]/15 hover:bg-[#89b4fa]/25 text-[#cdd6f4] border border-[#89b4fa]/30 text-[10px]"
+                                  title={`Envoyer "${m.name}" (${m.project}) dans le Studio Vocal`}
+                                >
+                                  <Mic className="w-3 h-3 text-[#89b4fa]" />
+                                  <span className="truncate max-w-[160px]">{m.name}</span>
+                                </button>
+                              ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* Traçabilité obligatoire : Base interne validée vs Sources Web externes */}
                   {msg.role === 'model' && msg.agentTrace && (

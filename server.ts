@@ -1053,7 +1053,7 @@ Retourne un JSON strict :
   // AI Agent Chat Endpoint powered by Gemini with RAG priority, Web Search grounding, 4-Step Protocol & Traceability
   app.post("/api/chat", async (req, res) => {
     try {
-      const { messages, currentText, mode, literaryContext, knowledgeContext, enableWebSearch, protocolStep } = req.body;
+      const { messages, currentText, mode, literaryContext, knowledgeContext, localDocumentsContext, enableWebSearch, protocolStep } = req.body;
       const effectiveKey = extractEffectiveApiKey(req);
 
       if (!effectiveKey) {
@@ -1180,9 +1180,28 @@ ${ctxDetails ? `\nParamètres souhaités par l'auteur :\n${ctxDetails}` : ''}`;
 
       const webSources: Array<{ url: string; title?: string }> = [];
       let webBriefingText = '';
+      const safeLocalDocs = Array.isArray(localDocumentsContext)
+        ? localDocumentsContext
+            .filter((d: any) => d && typeof d.content === 'string' && d.content.trim())
+            .slice(0, 4)
+            .map((d: any, idx: number) => {
+              const title = typeof d.title === 'string' && d.title.trim() ? d.title.trim().slice(0, 140) : `Document local #${idx + 1}`;
+              const pathLabel = typeof d.path === 'string' && d.path.trim() ? d.path.trim().slice(0, 220) : title;
+              const body = d.content.trim().slice(0, 12000);
+              return `[Document local #${idx + 1} — ${title} (${pathLabel})]\n${body}`;
+            })
+        : [];
+
+      const localDocumentsSection = safeLocalDocs.length > 0
+        ? `\n\n=== DOCUMENTS DU TÉLÉPHONE & PROJETS VOXART LUS LOCALEMENT ===\nL'utilisateur t'a demandé de consulter ou de rédiger un rapport à partir de ces documents présents sur son appareil. Lis-les attentivement, réponds fidèlement à leur contenu et cite exactement le nom du document et son dossier :\n\n${safeLocalDocs.join('\n\n')}`
+        : '';
+
       const toolsInvoked: string[] = [];
       if (Array.isArray(knowledgeContext)) {
         toolsInvoked.push('rag_search');
+      }
+      if (safeLocalDocs.length > 0) {
+        toolsInvoked.push('device_documents_read');
       }
 
       if (needsExternalWeb) {
@@ -1277,13 +1296,13 @@ ${ctxDetails ? `\nParamètres souhaités par l'auteur :\n${ctxDetails}` : ''}`;
       };
 
       const systemInstruction = isLiteraryExpert
-        ? `${LITERARY_POETRY_EXPERT_PROMPT}${knowledgeSection}
+        ? `${LITERARY_POETRY_EXPERT_PROMPT}${knowledgeSection}${localDocumentsSection}
 
 Texte actuellement dans l'éditeur de l'auteur :
 ---
 ${currentText || "(Éditeur vide pour l'instant)"}
 ---`
-        : `${RIDIALART_DOCTRINE_PROMPT}${protocolStepDirective}${knowledgeSection}${webSection}${traceabilityAndCriticDirective}
+        : `${RIDIALART_DOCTRINE_PROMPT}${protocolStepDirective}${knowledgeSection}${localDocumentsSection}${webSection}${traceabilityAndCriticDirective}
 
 Contexte actuel de l'éditeur :
 ---
